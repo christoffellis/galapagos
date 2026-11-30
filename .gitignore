@@ -1,0 +1,57 @@
+# ---- Unity generated ----
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+/Data/
+/Assets/Plugins/Editor/JetBrains*
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+sysinfo.txt
+crashlytics-build.properties
+*.apk
+*.aab
+*.unitypackage
+*.app
+
+# Unity crash-recovery scene backups
+/Assets/_Recovery/
+/Assets/_Recovery.meta
+
+# ML-Agents runtime timers
+/Assets/ML-Agents/
+/Assets/ML-Agents.meta
+
+# ---- IDE / generated solution ----
+*.csproj
+*.sln
+*.slnx
+*.suo
+*.user
+*.userprefs
+.vs/
+.vscode/
+.idea/
+.claude/settings.local.json
+
+# ---- Training / simulation output (large, regenerable) ----
+# ML-Agents results (Dogfight + ships)
+/results/
+/Assets/Results~/
+# Evolution sim runs (Tools > Evolution Replay)
+/EvoRuns/
+# Life sim runs
+/Assets/Scripts/Life/runs~/
+# MoonLamp STL exports
+/MoonLampExport/
+
+# ---- Backups ----
+*.zip
+*.bak
+*.orig
