@@ -1,0 +1,1494 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace EvolutionReplay
+{
+    /// <summary>The sim's food plants, drawn instanced so each one can change as the replay plays:
+    /// fruit comes and goes as it is eaten and regrows, a trampled plant withers, a worn-out one dies back
+    /// to a bare stump, and a new one sprouts and grows in.
+    /// Kinds: bush, tree (tall: needs reach or wings), island, kelp, thorn (dry country), nut (hard shells).
+    /// On runs where plants evolve, every plant's genes set how it looks: height, leaf colour (lineages drift
+    /// apart), cold-hardy plants turn dark and needle-leaved, thorns bristle, wind-seeded plants carry pale
+    /// seed puffs, and the fruit's colour and size follow its sweetness. Plants flower before they fruit.
+    /// Habitat forms: wetroot plants stand on stilt roots ringed by reeds (mangroves), broad-leaved jungle plants
+    /// spread huge drooping leaves (trees trail vines), succulents turn waxy blue-green and become cactus
+    /// columns, baobab-like bottle trunks or prickly-pear pads.
+    /// Meshes are built lazily for each look in use and cached.</summary>
+    public sealed class EvoPlants
+    {
+        readonly ReplayData data;
+        readonly EvoWorld world;
+        RenderParams rp;
+        const int Variants = 3, HueBins = 16;
+        enum Style { Bush, Tree, Island, Kelp, Thorn, Nut }
+        readonly Style[] styleOf;                          // per bush kind index
+        readonly Dictionary<int, Mesh> bodyCache = new Dictionary<int, Mesh>(), fruitCache = new Dictionary<int, Mesh>();
+        /// <summary>Authored parts (crowns, trunks, bush bodies, fruit) the plants are assembled from; null: primitives only.</summary>
+        public EvoParts parts;
+        readonly Dictionary<Mesh, List<Matrix4x4>> batch = new Dictionary<Mesh, List<Matrix4x4>>(), batchFar = new Dictionary<Mesh, List<Matrix4x4>>();
+        RenderParams rpFar;
+        // performance (planet): plants past the horizon or far away aren't drawn; beyond NearDist they use a simpler
+        // shared look (no thorns, puffs, roots, big leaves or fruit) and cast no shadow; new looks are built a few per frame
+        public float NearDist = 70f, MaxDist = 240f;
+        /// <summary>Within this, fruit, nuts and seed pods use their detailed models (beyond, the cheap "_Far" ones).</summary>
+        public float FruitCloseDist = 18f;
+        const int BuildsPerFrame = 6;
+        int builds;
+        readonly Matrix4x4[] chunk = new Matrix4x4[1023];
+        public int drawn, deadCount;
+        /// <summary>Ground kept bare (the player's home, SimRun.HOME_CLEAR): no plant is drawn inside, dead or alive.</summary>
+        public readonly List<(Vector3 p, float r2)> clearings = new List<(Vector3, float)>();
+        readonly Mesh damMesh = DamMesh();
+        readonly int giH, giTh, giSu, giCo, giWi, giLh, giFh, giWr, giBl, giSc, giRu;
+
+        // each style's starting genes (as in sim.py): height, leaf hue, fruit hue, thorns
+        static readonly float[] DefH = { 0.6f, 2.0f, 0.6f, 0.6f, 0.7f, 1.0f };
+        static readonly float[] DefLeaf = { 0.31f, 0.33f, 0.30f, 0.38f, 0.24f, 0.27f };
+        static readonly float[] DefFruit = { 0.97f, 0.08f, 0.90f, 0.15f, 0.78f, 0.07f };
+        static readonly float[] DefThorn = { 0.05f, 0f, 0f, 0f, 1f, 0f };
+
+        /// <summary>The visible traits of a plant, binned so plants that look alike share a mesh.</summary>
+        struct Look
+        {
+            public int leaf, cold, thorn, wind, fruit, sugar, wet, broad, succ, run;
+            public float hRel;                     // height relative to its kind's start
+            public int BodyKey(int s, int v, int state) => ((((((((((s * Variants + v) * 3 + state) * HueBins + leaf) * 3 + cold) * 3 + thorn) * 2 + wind) * 2 + wet) * 2 + broad) * 2 + succ) * 2 + run);
+            // fruit sits on the canopy, so everything that changes the canopy's shape is in its key
+            public int FruitKey(int s, int v, int level) => (((((s * Variants + v) * 5 + level) * HueBins + fruit) * 3 + sugar) * 3 + cold) * 4 + succ * 2 + broad;
+        }
+
+        // leaf hue differences are exaggerated so lineages that have drifted apart are easy to tell apart
+        static int LeafBin(float hue) => Mathf.Clamp(Mathf.FloorToInt(Mathf.Repeat(0.31f + (hue - 0.31f) * 2.2f, 1f) * HueBins), 0, HueBins - 1);
+        static int HueBin(float hue) => Mathf.Clamp(Mathf.FloorToInt(Mathf.Repeat(hue, 1f) * HueBins), 0, HueBins - 1);
+
+        static Look DefaultLook(Style st)
+        {
+            int s = (int)st;
+            return new Look { leaf = LeafBin(DefLeaf[s]), cold = 0, thorn = DefThorn[s] > 0.6f ? 2 : 0, wind = 0,
+                              fruit = HueBin(DefFruit[s]), sugar = 1, hRel = 1f };
+        }
+
+        Look LookOf(in ReplayData.PlantLife l, Style st)
+        {
+            float h = data.PlantGene(l, giH), th = data.PlantGene(l, giTh), su = data.PlantGene(l, giSu);
+            float co = data.PlantGene(l, giCo), wi = data.PlantGene(l, giWi);
+            return new Look
+            {
+                leaf = LeafBin(data.PlantGene(l, giLh)), fruit = HueBin(data.PlantGene(l, giFh)),
+                cold = co < 0.33f ? 0 : co < 0.66f ? 1 : 2,
+                thorn = th < 0.25f ? 0 : th < 0.65f ? 1 : 2,
+                wind = wi > 0.55f && st != Style.Kelp ? 1 : 0,
+                sugar = su < 0.8f ? 0 : su < 1.35f ? 1 : 2,
+                hRel = Mathf.Clamp(h / DefH[(int)st], 0.4f, 3f),
+                wet = giWr >= 0 && st != Style.Kelp && data.PlantGene(l, giWr) > 0.5f ? 1 : 0,
+                broad = giBl >= 0 && data.PlantGene(l, giBl) > 0.5f ? 1 : 0,
+                succ = giSc >= 0 && st != Style.Kelp && data.PlantGene(l, giSc) > (st == Style.Thorn ? 0.85f : 0.5f) ? 1 : 0,
+                run = giRu >= 0 && st != Style.Kelp && data.PlantGene(l, giRu) > 0.5f ? 1 : 0,
+            };
+        }
+
+        /// <summary>A beaver-style dam: logs and sticks heaped across the stream (local x along the stream).</summary>
+        static Mesh DamMesh()
+        {
+            var mb = new EvoWorld.MeshBuilder();
+            var rng = new System.Random(77);
+            var log = Prim.Cylinder(5); var stone = Prim.Icosphere(0);
+            Color bark = EvoPalette.Bark, pale = EvoPalette.BarkDead;
+            for (int q = 0; q < 9; q++)
+            {
+                float z = (q - 4) * 0.55f, y = 0.25f + (q % 3) * 0.22f;
+                float len = 2.2f + (float)rng.NextDouble() * 1.4f;
+                mb.Add(log, Matrix4x4.TRS(new Vector3((float)(rng.NextDouble() - 0.5) * 0.8f, y, z * 0.6f),
+                                          Quaternion.Euler(0, 75 + (float)rng.NextDouble() * 30, 90 + (float)(rng.NextDouble() - 0.5) * 20),
+                                          new Vector3(0.16f, len, 0.16f)), q % 4 == 0 ? pale : bark, rng, 0.1f);
+            }
+            for (int q = 0; q < 6; q++)
+                mb.Add(stone, Matrix4x4.TRS(new Vector3((float)(rng.NextDouble() - 0.5) * 1.4f, 0.1f, (q - 2.5f) * 0.7f), Quaternion.Euler(q * 30, q * 50, 0), new Vector3(0.4f, 0.25f, 0.35f)),
+                       EvoPalette.Stone, rng, 0.12f, 0.1f);
+            return mb.ToMesh("Dam");
+        }
+
+        public EvoPlants(ReplayData data, EvoWorld world, Material mat)
+        {
+            this.data = data; this.world = world;
+            mat.enableInstancing = true;
+            rp = new RenderParams(mat) { shadowCastingMode = ShadowCastingMode.On, receiveShadows = true,
+                                         worldBounds = new Bounds(Vector3.zero, Vector3.one * 1e5f) };
+            rpFar = new RenderParams(mat) { shadowCastingMode = ShadowCastingMode.Off, receiveShadows = true,
+                                            worldBounds = new Bounds(Vector3.zero, Vector3.one * 1e5f) };
+            styleOf = new Style[data.bushKinds.Count];
+            for (int k = 0; k < styleOf.Length; k++)
+                styleOf[k] = data.bushKinds[k] switch
+                {
+                    "tree" => Style.Tree, "island" => Style.Island, "kelp" => Style.Kelp,
+                    "thorn" => Style.Thorn, "nut" => Style.Nut, _ => Style.Bush,
+                };
+            var gn = data.plantGeneNames;
+            giH = gn.IndexOf("height"); giTh = gn.IndexOf("thorns"); giSu = gn.IndexOf("sugar"); giCo = gn.IndexOf("cold");
+            giWi = gn.IndexOf("wind"); giLh = gn.IndexOf("leaf_hue"); giFh = gn.IndexOf("fruit_hue");
+            giWr = gn.IndexOf("wetroot"); giBl = gn.IndexOf("broadleaf"); giSc = gn.IndexOf("succulent"); giRu = gn.IndexOf("runners");
+            if (giH < 0 || giTh < 0 || giSu < 0 || giCo < 0 || giWi < 0 || giLh < 0 || giFh < 0) giH = -1;
+        }
+
+        Mesh BodyMesh(Style st, int v, int state, in Look lk, bool far)
+        {
+            int key = lk.BodyKey((int)st, v, state) * 2 + (far ? 1 : 0);
+            if (bodyCache.TryGetValue(key, out var m)) return m;
+            if (builds >= BuildsPerFrame)                    // out of build budget this frame: the kind's plain look for now
+            {
+                var dl = DefaultLook(st); int dk = dl.BodyKey((int)st, v, state) * 2 + (far ? 1 : 0);
+                if (!bodyCache.TryGetValue(dk, out m)) bodyCache[dk] = m = Body(st, v, state, dl, far);
+                return m;
+            }
+            builds++;
+            return bodyCache[key] = Body(st, v, state, lk, far);
+        }
+
+        Mesh FruitMesh(Style st, int v, int level, in Look lk, bool close)
+        {
+            int key = lk.FruitKey((int)st, v, level) * 2 + (close ? 1 : 0);
+            if (fruitCache.TryGetValue(key, out var m)) return m;
+            if (builds >= BuildsPerFrame) return close ? FruitMesh(st, v, level, lk, false) : null;   // the cheap one meanwhile
+            builds++;
+            return fruitCache[key] = Fruit(st, v, level, lk, close);
+        }
+
+        // ------------------------------------------------------------ colours
+        static Color LeafColour(Style st, in Look lk)
+        {
+            float sat, val;
+            switch (st)
+            {
+                case Style.Tree: sat = 0.62f; val = 0.44f; break;
+                case Style.Island: sat = 0.58f; val = 0.62f; break;
+                case Style.Kelp: sat = 0.6f; val = 0.48f; break;
+                case Style.Thorn: sat = 0.45f; val = 0.38f; break;
+                case Style.Nut: sat = 0.58f; val = 0.5f; break;
+                default: sat = 0.62f; val = 0.56f; break;
+            }
+            float hue = (lk.leaf + 0.5f) / HueBins;
+            hue = Mathf.Repeat(hue + (0.45f - hue) * 0.12f * lk.cold, 1f);            // hardy: toward blue-green...
+            val *= 1f - 0.13f * lk.cold; sat *= 1f - 0.08f * lk.cold;                    // ...and darker
+            if (lk.succ == 1) { hue = Mathf.Repeat(hue + (0.43f - hue) * 0.5f, 1f); sat *= 0.55f; val = Mathf.Min(1f, val * 1.2f); }   // waxy
+            if (lk.broad == 1) { sat = Mathf.Min(1f, sat * 1.15f); val *= 0.9f; }                                                      // lush, glossy
+            return EvoPalette.SnapHue(hue, sat, val);
+        }
+
+        static Color FruitColour(Style st, in Look lk)
+        {
+            float hue = (lk.fruit + 0.5f) / HueBins;
+            if (st == Style.Nut) return EvoPalette.Snap(Color.HSVToRGB(hue, 0.55f + 0.05f * lk.sugar, 0.45f + 0.06f * lk.sugar));
+            return EvoPalette.Snap(Color.HSVToRGB(hue, 0.72f + 0.06f * lk.sugar, 0.78f + 0.08f * lk.sugar));   // sweeter: richer, glossier
+        }
+
+        static Color FlowerColour(in Look lk)
+        {
+            float hue = Mathf.Repeat((lk.fruit + 0.5f) / HueBins + 0.06f, 1f);
+            return EvoPalette.Snap(Color.HSVToRGB(hue, 0.42f, 1f));
+        }
+
+        static readonly Color Bark = EvoPalette.Bark, ThornCol = EvoPalette.Thorn, Fluff = EvoPalette.Mist;
+
+        static Color Wilt(Color c, int state) =>
+            state == 0 ? c : state == 1 ? EvoPalette.Snap(Color.Lerp(c, EvoPalette.Wilted, 0.6f)) : EvoPalette.Dead;
+
+        // ------------------------------------------------------------ shapes (local: ground at y = 0)
+        // the art style (Shaders/EvoStyle.hlsl): canopies, trunks and conifer tiers are soft rounded clumps like the
+        // creatures; leaves, thorns and blades stay crisp
+        static readonly Prim Blob = Prim.Icosphere(2).Smooth(), Gem = Prim.Icosphere(0), Trunk = Prim.Cylinder(7).Smooth(),
+                             Blade = Prim.Cone(3), Spire = Prim.Cone(8).Smooth(), Spike = Prim.Cone(4), Stalk = Prim.Cylinder(3);
+
+        /// <summary>An authored part by name (its far version when far), or the primitive it stands in for.</summary>
+        Prim Part(string name, bool far, Prim fallback) => parts != null ? parts.Get(name, far, fallback) : fallback;
+
+        // ------------------------------------------------------------ form: what a plant is made of, and where its canopy is
+        /// <summary>How a piece of the body is coloured.</summary>
+        enum Tone { Leaf, Bark, Dead, Thorn, Pale }
+
+        struct Piece
+        {
+            public string part; public Prim fallback; public Matrix4x4 m; public Tone tone;
+            public float shade, jitter, wobble;
+        }
+
+        /// <summary>A leafy mass of the canopy as an ellipsoid (plant space, y up).</summary>
+        struct Mass { public Vector3 c, r; }
+
+        /// <summary>A plant's structure for one look: the pieces its body is built from, its canopy masses, its trunk and
+        /// how far it spreads. The body, every mod (thorns, seed puffs, jungle leaves, vines, stilt roots, runners) and the
+        /// fruit and flowers all come from the same Form, so they sit on the canopy that is actually drawn.</summary>
+        sealed class Form
+        {
+            public readonly List<Piece> pieces = new List<Piece>();
+            public readonly List<Mass> canopy = new List<Mass>();
+            public float trunkTop, trunkR = 0.12f;      // height the trunk reaches (0: none) and its radius at the base
+            public float foot = 0.6f;                    // how far the plant spreads over the ground
+            public Vector3 centre;
+            public float size = 1f;                      // a typical canopy radius (mods scale with it)
+            public float unit = 1f;                      // L-trees: Form units per planet unit (EvoPlants.LTreeUnit)
+
+            public void Add(string part, Prim fallback, Vector3 at, Quaternion q, Vector3 s, Tone tone, float shade = 1f, float jitter = 0.1f, float wobble = 0f)
+                => pieces.Add(new Piece { part = part, fallback = fallback, m = Matrix4x4.TRS(at, q, s), tone = tone, shade = shade, jitter = jitter, wobble = wobble });
+
+            /// <summary>A leafy piece in the unit sphere (crowns, lobes): it is also a canopy mass.</summary>
+            public void Leafy(string part, Prim fallback, Vector3 at, float yaw, Vector3 s, float shade = 1f, float jitter = 0.1f, float wobble = 0.1f)
+            {
+                Add(part, fallback, at, Quaternion.Euler(0, yaw, 0), s, Tone.Leaf, shade, jitter, wobble);
+                canopy.Add(new Mass { c = at, r = s });
+            }
+
+            public void Mass(Vector3 c, Vector3 r) => canopy.Add(new Mass { c = c, r = r });
+
+            public void Done()
+            {
+                if (canopy.Count == 0) { centre = new Vector3(0, Mathf.Max(0.3f, trunkTop), 0); size = 0.5f; return; }
+                Vector3 sum = Vector3.zero; float w = 0f, reach = 0f, rad = 0f;
+                foreach (var m in canopy)
+                {
+                    float vol = m.r.x * m.r.y * m.r.z;
+                    sum += m.c * vol; w += vol;
+                    reach = Mathf.Max(reach, new Vector2(m.c.x, m.c.z).magnitude + Mathf.Max(m.r.x, m.r.z));
+                    rad = Mathf.Max(rad, Mathf.Max(m.r.x, m.r.z));
+                }
+                centre = sum / Mathf.Max(1e-5f, w);
+                foot = Mathf.Max(foot, reach);
+                size = Mathf.Max(0.3f, Mathf.Max(rad, reach * 0.7f));
+            }
+
+            /// <summary>The outer surface of the canopy seen from its centre along dir, and its normal there.</summary>
+            public Vector3 Surface(Vector3 dir, out Vector3 nrm)
+            {
+                dir.Normalize();
+                float best = -1f; nrm = dir;
+                foreach (var m in canopy)
+                {
+                    // ray against the ellipsoid, in the space where it is a unit sphere: take the far hit
+                    var o = Div(centre - m.c, m.r); var d = Div(dir, m.r);
+                    float a = Vector3.Dot(d, d), b = 2f * Vector3.Dot(o, d), c = Vector3.Dot(o, o) - 1f, disc = b * b - 4f * a * c;
+                    if (disc < 0f) continue;
+                    float t = (-b + Mathf.Sqrt(disc)) / (2f * a);
+                    if (t <= best) continue;
+                    best = t;
+                    var p = centre + dir * t;
+                    nrm = Div(Div(p - m.c, m.r), m.r).normalized;
+                }
+                return best > 0f ? centre + dir * best : centre + dir * size * 0.5f;
+            }
+
+            static Vector3 Div(Vector3 a, Vector3 b) => new Vector3(a.x / b.x, a.y / b.y, a.z / b.z);
+        }
+
+        /// <summary>Directions spread evenly round a band of the sphere (y from yMin to yMax), a golden-angle spiral.</summary>
+        static Vector3 Spread(int q, int n, float yMin, float yMax, float phase)
+        {
+            float y = Mathf.Lerp(yMin, yMax, (q + 0.5f) / n), a = q * 2.39996f + phase, rr = Mathf.Sqrt(Mathf.Max(0f, 1f - y * y));
+            return new Vector3(Mathf.Cos(a) * rr, y, Mathf.Sin(a) * rr);
+        }
+
+        bool Has(string part) => parts != null && parts.Get(part) != null;
+
+        /// <summary>Turn a directional part (authored reaching along the ground) to reach along `toward`.</summary>
+        static Quaternion Reach(Prim p, Vector3 toward)
+        {
+            toward.y = 0f;
+            if (toward.sqrMagnitude < 1e-6f) toward = Vector3.right;
+            return Quaternion.FromToRotation(p.reach, toward.normalized);
+        }
+
+        Vector3 ThornScale(float len) => Has("Thorn") ? new Vector3(len * 0.8f, len, len * 0.8f) : new Vector3(0.06f, len, 0.06f);
+
+        Form FormOf(Style st, int variant, int state, in Look lk)
+        {
+            var f = new Form();
+            float r = variant / (float)Variants + 0.1f, shrink = state == 1 ? 0.82f : 1f;
+            bool dead = state == 2;
+            switch (st)
+            {
+                case Style.Kelp:
+                {
+                    if (dead) break;   // dead kelp is just gone
+                    var rng = new System.Random(1000 + variant * 7);
+                    for (int q = 0; q < 4; q++)
+                    {
+                        float ox = (float)(rng.NextDouble() - 0.5) * 1.6f, oz = (float)(rng.NextDouble() - 0.5) * 1.6f;
+                        f.Add(null, Blade, new Vector3(ox, 0, oz), Quaternion.Euler((float)(rng.NextDouble() - 0.5) * 20, (float)rng.NextDouble() * 360, 0),
+                              new Vector3(0.22f, shrink, 0.22f), Tone.Leaf, 1f, 0.06f);
+                    }
+                    f.Mass(new Vector3(0, 0.55f, 0), new Vector3(0.9f, 0.5f, 0.9f));
+                    break;
+                }
+                case Style.Tree:
+                {
+                    float s = 1.6f + r * 0.6f;
+                    bool conifer = lk.cold == 2 || (lk.cold == 1 && variant == 0);
+                    string trunk = !dead && conifer ? "Trunk_Conifer" : !dead && lk.broad == 1 ? "Trunk_Parasol" : "Trunk_Broadleaf";
+                    float tw = trunk == "Trunk_Parasol" ? 0.21f : trunk == "Trunk_Conifer" ? 0.23f : 0.26f;
+                    f.Add(trunk, Trunk, new Vector3(0, 1.1f * s, 0), Quaternion.Euler(0, r * 120f, 0), new Vector3(tw, 1.1f * s, tw), dead ? Tone.Dead : Tone.Bark);
+                    f.trunkTop = 2.2f * s; f.trunkR = tw * 1.3f;
+                    if (lk.succ == 1 && !dead)      // bottle trunk (baobab): the trunk swells to store water
+                    {
+                        float h = 1.1f * s;
+                        f.Add("Trunk_Bottle", Blob, new Vector3(0, h * 0.9f, 0), Quaternion.Euler(0, variant * 70f, 0), new Vector3(0.7f, h * 0.95f, 0.7f), Tone.Pale, 1f, 0.08f, 0.04f);
+                        f.trunkR = 0.7f;
+                    }
+                    if (dead)
+                    {
+                        for (int q = 0; q < 3; q++)   // bare branches
+                            f.Add(null, Spike, new Vector3(0, (1.5f + q * 0.35f) * s, 0), Quaternion.Euler(50, q * 120, 0), new Vector3(0.07f, 0.9f * s, 0.07f), Tone.Dead);
+                        f.Mass(new Vector3(0, 2.2f * s, 0), new Vector3(0.8f, 0.6f, 0.8f) * s);
+                        break;
+                    }
+                    if (conifer)
+                        for (int q = 0; q < 3; q++)      // stacked scalloped tiers (unit cone: base at its origin)
+                        {
+                            float w = (1.25f - q * 0.3f) * s * shrink, h = 1.3f * s * shrink;
+                            var at = new Vector3(0, (1.4f + q * 0.85f) * s, 0);
+                            f.Add("Crown_Conifer", Spire, at, Quaternion.Euler(0, q * 37, 0), new Vector3(w, h, w), Tone.Leaf, 1f, 0.12f, 0.06f);
+                            f.Mass(at + Vector3.up * h * 0.38f, new Vector3(w * 0.72f, h * 0.48f, w * 0.72f));
+                        }
+                    else if (lk.broad == 1)
+                    {
+                        // parasol: a wide flat canopy on a tall stem, clumps round the rim
+                        f.Leafy("Crown_Flat", Blob, new Vector3(0, 2.75f * s, 0), r * 90f, new Vector3(1.9f, 0.42f, 1.9f) * s * shrink, 1f, 0.1f, 0.06f);
+                        for (int q = 0; q < 6; q++)
+                        {
+                            float a = q * 1.047f + r * 3;
+                            f.Leafy("Crown_Lobe", Blob, new Vector3(Mathf.Cos(a) * 1.55f * s, 2.62f * s, Mathf.Sin(a) * 1.55f * s), a * 57f,
+                                    new Vector3(0.8f, 0.34f, 0.8f) * s * shrink, 0.94f + 0.12f * ((q * 0.618f) % 1f), 0.1f, 0.08f);
+                        }
+                    }
+                    else
+                    {
+                        // a crown of clumps: one big heart and smaller lobes of different sizes and shades
+                        f.Leafy("Crown_Round", Blob, new Vector3(0, 2.55f * s, 0), r * 90, Vector3.one * (1.0f * s * shrink));
+                        for (int q = 0; q < 6; q++)
+                        {
+                            float a = q * 2.399f + r * 6, el = (q % 3) * 0.35f - 0.25f, o = 0.85f * s;
+                            float sz = (0.5f + 0.25f * ((q * 0.618f + r) % 1f)) * s * shrink;
+                            var at = new Vector3(Mathf.Cos(a) * Mathf.Cos(el) * o, 2.55f * s + Mathf.Sin(el) * o, Mathf.Sin(a) * Mathf.Cos(el) * o);
+                            f.Leafy("Crown_Lobe", Blob, at, a * 57f, Vector3.one * sz, 0.9f + 0.18f * ((q * 0.37f) % 1f), 0.1f, 0.12f);
+                        }
+                    }
+                    break;
+                }
+                case Style.Nut:
+                {
+                    // short thick trunk, broad flat umbrella crown (narrower and taller in hardy lineages)
+                    f.Add("Trunk_Broadleaf", Trunk, new Vector3(0, 0.75f, 0), Quaternion.Euler(0, r * 90, 0), new Vector3(0.38f, 0.75f, 0.38f), dead ? Tone.Dead : Tone.Bark);
+                    f.trunkTop = 1.5f; f.trunkR = 0.48f;
+                    if (lk.succ == 1 && !dead)
+                    {
+                        f.Add("Trunk_Bottle", Blob, new Vector3(0, 0.68f, 0), Quaternion.Euler(0, variant * 70f, 0), new Vector3(0.75f, 0.71f, 0.75f), Tone.Pale, 1f, 0.08f, 0.04f);
+                        f.trunkR = 0.75f;
+                    }
+                    if (dead)
+                    {
+                        for (int q = 0; q < 4; q++)
+                            f.Add(null, Spike, new Vector3(0, 1.4f, 0), Quaternion.Euler(65, q * 90 + 20, 0), new Vector3(0.08f, 1.1f, 0.08f), Tone.Dead);
+                        f.Mass(new Vector3(0, 1.8f, 0), new Vector3(1f, 0.5f, 1f));
+                        break;
+                    }
+                    float wide = lk.cold == 2 ? 0.75f : 1f, tall = lk.cold == 2 ? 1.5f : 1f;
+                    for (int q = 0; q < 4; q++)
+                    {
+                        float a = q * 1.57f + r * 3;
+                        f.Leafy("Crown_Lobe", Blob, new Vector3(Mathf.Cos(a) * 0.9f * wide, 1.85f, Mathf.Sin(a) * 0.9f * wide), a * 57f,
+                                new Vector3(1.35f * wide, 0.55f * tall, 1.35f * wide) * shrink, 1f, 0.12f, 0.1f);
+                    }
+                    f.Leafy("Crown_Flat", Blob, new Vector3(0, 2.15f, 0), r * 90f, new Vector3(1.4f * wide, 0.6f * tall, 1.4f * wide) * shrink, 1.05f, 0.12f, 0.1f);
+                    break;
+                }
+                case Style.Thorn:
+                {
+                    // low dark shrub bristling with long thorns (how many: its thorn gene)
+                    if (!dead && lk.succ == 1)
+                        for (int q = 0; q < 6; q++)      // prickly pear: flat paddle pads growing from each other
+                        {
+                            float a = q * 2.3f + r * 4, y = 0.45f + (q % 3) * 0.42f, o = q == 0 ? 0f : 0.45f;
+                            var at = new Vector3(Mathf.Cos(a) * o, y, Mathf.Sin(a) * o);
+                            var rot = Quaternion.Euler(0, -a * Mathf.Rad2Deg, (q % 2 == 0 ? 1 : -1) * 18f) * Quaternion.Euler(0, 90f, 0);
+                            if (Has("PricklyPad")) f.Add("PricklyPad", Blob, at, rot, Vector3.one * shrink, Tone.Leaf, 1f, 0.08f);
+                            else f.Add(null, Blob, at, rot, new Vector3(0.4f, 0.5f, 0.14f) * shrink, Tone.Leaf, 1f, 0.1f, 0.03f);
+                            f.Mass(at, new Vector3(0.38f, 0.5f, 0.38f) * shrink);
+                        }
+                    else if (!dead)
+                        f.Leafy("Crown_Lobe", Blob, new Vector3(0, 0.5f, 0), r * 90, new Vector3(1.0f, 0.65f, 1.0f) * shrink, 1f, 0.12f, 0.15f);
+                    else f.Mass(new Vector3(0, 0.5f, 0), new Vector3(0.7f, 0.5f, 0.7f));
+                    int spikes = dead ? 9 : 5 + 5 * lk.thorn;
+                    for (int q = 0; q < spikes; q++)
+                    {
+                        float a = q * 2.4f + r * 5, tilt = 35 + (q % 3) * 22;
+                        f.Add("Thorn", Spike, new Vector3(Mathf.Cos(a) * 0.3f, 0.45f + (q % 3) * 0.12f, Mathf.Sin(a) * 0.3f),
+                              Quaternion.Euler(0, -a * Mathf.Rad2Deg + 90, 0) * Quaternion.Euler(tilt, 0, 0), ThornScale(0.95f + 0.25f * (q % 2)), dead ? Tone.Dead : Tone.Thorn);
+                    }
+                    f.foot = 1.0f;
+                    break;
+                }
+                default:   // bush, island
+                {
+                    bool isl = st == Style.Island;
+                    float sc = isl ? 1.2f : 1f;
+                    if (dead)
+                    {
+                        for (int q = 0; q < 6; q++)
+                            f.Add(null, Spike, new Vector3(0, 0.05f, 0), Quaternion.Euler(30 + (q % 2) * 20, q * 60 + r * 40, 0), new Vector3(0.05f, 0.75f, 0.05f), Tone.Dead, 1f, 0.12f);
+                        f.Mass(new Vector3(0, 0.45f, 0), new Vector3(0.6f, 0.4f, 0.6f));
+                        break;
+                    }
+                    if (lk.succ == 1)
+                    {
+                        // a cactus: a ribbed column with arms
+                        var yaw = Quaternion.Euler(0, variant * 70f, 0);
+                        if (Has("Cactus")) f.Add("Cactus", Trunk, Vector3.zero, yaw, new Vector3(sc, sc * shrink, sc), Tone.Leaf, 1f, 0.06f);
+                        else CactusPieces(f, variant, sc, shrink);
+                        f.Mass(new Vector3(0, 1.1f * sc * shrink, 0), new Vector3(0.36f, 1.1f * shrink, 0.36f) * sc);
+                        foreach (int side in new[] { 1, -1 })
+                            f.Mass(yaw * new Vector3(side * 0.5f * sc, (side > 0 ? 1.15f : 1.4f) * sc * shrink, 0), new Vector3(0.2f, 0.4f * shrink, 0.2f) * sc);
+                        f.foot = 0.6f * sc;
+                    }
+                    else if (lk.cold == 2)
+                        for (int q = 0; q < 4; q++)      // hardy: a huddle of little dark spires, like juniper
+                        {
+                            float a = q * 1.7f + r * 6, o = q == 0 ? 0f : 0.42f, h = (q == 0 ? 1.35f : 0.95f) * sc * shrink, w = 0.42f * sc * shrink;
+                            var at = new Vector3(Mathf.Cos(a) * o * sc, 0, Mathf.Sin(a) * o * sc);
+                            f.Add("Crown_Conifer", Spire, at, Quaternion.Euler(0, a * 57f, 0), new Vector3(w, h, w), Tone.Leaf, 1f, 0.12f, 0.05f);
+                            f.Mass(at + Vector3.up * h * 0.38f, new Vector3(w * 0.72f, h * 0.48f, w * 0.72f));
+                        }
+                    else
+                    {
+                        // one authored bush body per variant (dome, upright, spreading), squatter in cool country
+                        float flat = lk.cold == 1 ? 0.8f : 1f;
+                        var dims = variant == 0 ? new Vector4(0.7f, 1.2f, 0.7f, 1.2f) : variant == 1 ? new Vector4(0.8f, 0.95f, 0.85f, 0.95f) : new Vector4(0.45f, 1.35f, 0.5f, 1.25f);
+                        if (Has("Bush_A"))
+                            f.Add(variant == 0 ? "Bush_A" : variant == 1 ? "Bush_B" : "Bush_C", Blob, Vector3.zero, Quaternion.Euler(0, r * 140f, 0),
+                                  new Vector3(sc, sc * flat, sc) * shrink, Tone.Leaf);
+                        else
+                            f.Add(null, Blob, new Vector3(0, dims.x * sc * flat * shrink, 0), Quaternion.identity, new Vector3(dims.y, dims.z * flat, dims.w) * sc * shrink, Tone.Leaf, 1f, 0.12f, 0.12f);
+                        f.Mass(new Vector3(0, dims.x * sc * flat * shrink, 0), new Vector3(dims.y, dims.z * flat, dims.w) * sc * shrink);
+                    }
+                    break;
+                }
+            }
+            f.Done();
+            return f;
+        }
+
+        /// <summary>The primitive cactus, for runs without the authored parts.</summary>
+        static void CactusPieces(Form f, int variant, float sc, float shrink)
+        {
+            float h = 1.05f * sc * shrink, w = 0.3f * sc;
+            f.Add(null, Trunk, new Vector3(0, h, 0), Quaternion.Euler(0, variant * 20f, 0), new Vector3(w, h, w), Tone.Leaf, 1f, 0.12f);
+            f.Add(null, Blob, new Vector3(0, 2 * h, 0), Quaternion.identity, new Vector3(w, w * 0.8f, w), Tone.Leaf);
+            for (int q = 0; q < 2; q++)
+            {
+                float a = q * 3.1416f + variant * 0.7f, side = 0.45f * sc, y0 = h * (0.7f + 0.35f * q), up = h * 0.45f;
+                var o = new Vector3(Mathf.Cos(a), 0, Mathf.Sin(a));
+                f.Add(null, Trunk, o * side * 0.5f + Vector3.up * y0, Quaternion.FromToRotation(Vector3.up, o), new Vector3(w * 0.6f, side * 0.5f, w * 0.6f), Tone.Leaf, 1f, 0.12f);
+                f.Add(null, Trunk, o * side + Vector3.up * (y0 + up), Quaternion.identity, new Vector3(w * 0.65f, up, w * 0.65f), Tone.Leaf, 1f, 0.12f);
+                f.Add(null, Blob, o * side + Vector3.up * (y0 + 2 * up), Quaternion.identity, new Vector3(w * 0.65f, w * 0.5f, w * 0.65f), Tone.Leaf);
+            }
+        }
+
+        // ------------------------------------------------------------ body and mods
+        /// <summary>state 0 healthy, 1 withered (trampled), 2 dead (bare stump/twigs).</summary>
+        Mesh Body(Style st, int variant, int state, Look lk, bool far)
+        {
+            var mb = BuildBody(st, variant, state, lk, far);
+            return mb.v.Count == 0 ? null : mb.ToMesh($"Plant {st} {variant} {state}");
+        }
+
+        /// <summary>The body's geometry (no Unity objects, so it can be built and checked anywhere).</summary>
+        EvoWorld.MeshBuilder BuildBody(Style st, int variant, int state, Look lk, bool far, Form given = null)
+        {
+            var mb = new EvoWorld.MeshBuilder();
+            var rng = new System.Random(1000 + (int)st * 31 + variant * 7);
+            var form = given ?? FormOf(st, variant, state, lk);
+            var leaf = Wilt(LeafColour(st, lk), state);
+            foreach (var p in form.pieces)
+            {
+                Color col;
+                switch (p.tone)
+                {
+                    case Tone.Leaf: col = leaf * p.shade; break;
+                    case Tone.Dead: col = Wilt(Bark, 2); break;
+                    case Tone.Thorn: col = state == 0 ? ThornCol : Wilt(ThornCol, 1); break;
+                    case Tone.Pale: col = EvoPalette.BarkPale; break;
+                    default: col = st == Style.Nut ? EvoPalette.Shadow : Bark; break;
+                }
+                var prim = p.part != null ? Part(p.part, far, p.fallback) : p.fallback;
+                mb.Add(prim, p.m, col, rng, p.jitter, p.wobble);
+            }
+            if (state != 2) Mods(mb, form, st, variant, state, lk, leaf, rng);
+            return mb;
+        }
+
+        /// <summary>The genes' visible extras, each attached to the canopy and trunk that are actually drawn:
+        /// thorns bristling from the canopy surface, seed puffs standing on top, jungle leaves drooping from the rim and
+        /// vines hanging from the underside, mangrove stilt roots round the trunk with reeds at the water's edge, and
+        /// runners creeping out over the ground with plantlets rooting along them.</summary>
+        void Mods(EvoWorld.MeshBuilder mb, Form f, Style st, int variant, int state, in Look lk, Color leaf, System.Random rng)
+        {
+            float phase = variant * 1.7f;
+            bool kelp = st == Style.Kelp;
+            if (lk.thorn > 0 && st != Style.Thorn && !kelp)
+            {
+                // thorns: out of the canopy surface along its normal, leaning a little outward
+                int n = lk.thorn == 1 ? 8 : 18;
+                float len = f.size * (lk.thorn == 2 ? 0.42f : 0.34f);
+                var thorn = Part("Thorn", false, Spike);
+                var col = state == 0 ? ThornCol : Wilt(ThornCol, 1);
+                for (int q = 0; q < n; q++)
+                {
+                    var p = f.Surface(Spread(q, n, -0.35f, 0.92f, phase), out var nrm);
+                    mb.Add(thorn, Matrix4x4.TRS(p - nrm * len * 0.12f, Quaternion.FromToRotation(Vector3.up, nrm) * Quaternion.Euler(0, q * 67f, 0), ThornScale(len)), col, rng, 0.08f);
+                }
+            }
+            if (state == 0 && lk.wind == 1 && !kelp)
+            {
+                // seed puffs: standing on the top of the canopy, ready to blow away
+                var puff = Part("SeedPuff", false, Blob);
+                bool authored = puff != Blob;
+                for (int q = 0; q < 5; q++)
+                {
+                    var p = f.Surface(Spread(q, 5, 0.55f, 0.98f, phase + 0.8f), out var nrm);
+                    var up = Vector3.Slerp(Vector3.up, nrm, 0.35f);
+                    float s = 0.42f + 0.1f * (q % 2);
+                    if (authored) mb.Add(puff, Matrix4x4.TRS(p - nrm * 0.05f, Quaternion.FromToRotation(Vector3.up, up) * Quaternion.Euler(0, q * 50f, 0), Vector3.one * s), EvoParts.Own, rng, 0.04f);
+                    else mb.Add(Blob, Matrix4x4.TRS(p + up * 0.15f, Quaternion.identity, Vector3.one * 0.13f), Fluff, rng, 0.05f, 0.03f);
+                }
+            }
+            if (lk.broad == 1)
+            {
+                // jungle: huge drooping leaves round the rim of the canopy (kelp: broad fronds half way up)
+                var bl = Part("BroadLeaf", false, Gem);
+                bool authored = bl != Gem;
+                int n = kelp ? 3 : 7;
+                float len = kelp ? 0.7f : 0.55f * f.size + 0.45f;
+                for (int q = 0; q < n; q++)
+                {
+                    float a = q * 6.2832f / n + phase;
+                    var outv = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+                    var p = kelp ? new Vector3(outv.x * 0.35f, 0.55f, outv.z * 0.35f) : f.Surface(outv + Vector3.up * (0.2f + 0.15f * (q % 2)), out _);
+                    var tilt = Quaternion.AngleAxis(kelp ? -40f : (q % 2) * 12f - 6f, Vector3.Cross(Vector3.up, outv));
+                    if (authored) mb.Add(bl, Matrix4x4.TRS(p - outv * len * 0.08f, tilt * Reach(bl, outv), Vector3.one * len), leaf * 1.06f, rng, 0.08f);
+                    else
+                    {
+                        var rot = Quaternion.LookRotation(Vector3.Cross(outv, Vector3.up), Vector3.up);
+                        mb.Add(Gem, Matrix4x4.TRS(p + outv * len * 0.5f, tilt * rot, new Vector3(len * 0.55f, 0.035f, len * 0.22f)), leaf * 1.08f, rng, 0.1f);
+                    }
+                }
+                if (st == Style.Tree || st == Style.Nut)
+                {
+                    // vines hanging from the underside of the canopy
+                    var vine = Part("Vine", false, Stalk);
+                    for (int q = 0; q < 5; q++)
+                    {
+                        var p = f.Surface(Spread(q, 5, -0.75f, -0.35f, phase + 0.3f), out _);
+                        float l = Mathf.Min(p.y - 0.3f, (0.6f + (q % 3) * 0.35f) * f.size * 0.6f);
+                        if (l < 0.2f) continue;
+                        if (vine != Stalk) mb.Add(vine, Matrix4x4.TRS(p + Vector3.up * 0.05f, Quaternion.Euler(0, q * 71f, 0), new Vector3(2.2f, l, 2.2f)), leaf * 0.9f, rng, 0.08f);
+                        else mb.Add(Stalk, Matrix4x4.TRS(p - Vector3.up * l * 0.5f, Quaternion.identity, new Vector3(0.025f, l * 0.5f, 0.025f)), leaf * 0.8f, rng, 0.1f);
+                    }
+                }
+            }
+            if (lk.wet == 1 && !kelp)
+            {
+                // mangrove: stilt roots arching out from the trunk to the mud, reeds standing round it
+                var root = Part("StiltRoot", false, Stalk);
+                int n = f.trunkTop > 0f ? 7 : 5;
+                float h = f.trunkTop > 0f ? Mathf.Min(f.trunkTop * 0.33f, 1.3f) : 0.55f, spread = Mathf.Max(f.trunkR * 2.6f, 0.7f) + 0.25f * f.size;
+                for (int q = 0; q < n; q++)
+                {
+                    float a = q * 6.2832f / n + phase;
+                    var outv = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+                    float k = 0.85f + 0.3f * ((q * 0.618f) % 1f);
+                    if (root != Stalk) mb.Add(root, Matrix4x4.TRS(outv * f.trunkR * 0.2f, Reach(root, outv), new Vector3(spread * k, h * k, (spread + h) * 0.5f * k)), Bark * 0.9f, rng, 0.08f);
+                    else
+                    {
+                        var top = outv * spread * 0.1f + Vector3.up * h; var foot = outv * spread;
+                        var dir = top - foot;
+                        mb.Add(Stalk, Matrix4x4.TRS((top + foot) * 0.5f, Quaternion.FromToRotation(Vector3.up, dir), new Vector3(0.07f, dir.magnitude * 0.5f, 0.07f)), Bark * 0.9f, rng, 0.08f);
+                    }
+                }
+                var reeds = Part("Reeds", false, null);
+                for (int q = 0; q < 4; q++)
+                {
+                    float a = q * 1.9f + phase, d = f.foot * 1.1f + 0.3f * (q % 2);
+                    var at = new Vector3(Mathf.Cos(a) * d, 0f, Mathf.Sin(a) * d);
+                    if (reeds != null) mb.Add(reeds, Matrix4x4.TRS(at, Quaternion.Euler(0, q * 83f, 0), Vector3.one * (1.4f + 0.3f * (q % 2))), EvoParts.Own, rng, 0.05f);
+                    else mb.Add(Blade, Matrix4x4.TRS(at, Quaternion.Euler(0, q * 40f, 0), new Vector3(0.05f, 1.2f, 0.05f)), EvoPalette.GrassDry, rng, 0.1f);
+                }
+            }
+            if (lk.run == 1 && !kelp)
+            {
+                // runners: creeping stems out over the ground, plantlets rooting along them
+                var run = Part("Runner", false, null);
+                for (int q = 0; q < 3; q++)
+                {
+                    float a = q * 2.09f + phase, len = (f.trunkTop > 0f ? 2.0f : 1.3f) * (0.8f + 0.3f * (q % 2));
+                    var outv = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+                    var at = outv * (f.trunkTop > 0f ? Mathf.Max(0.2f, f.trunkR * 0.8f) : f.foot * 0.75f);   // from the trunk, or out from under a bush
+                    if (run != null)
+                    {
+                        mb.tint2 = Bark * 1.1f;
+                        mb.Add(run, Matrix4x4.TRS(at, Reach(run, outv), Vector3.one * len), leaf * 1.08f, rng, 0.06f);
+                        mb.tint2 = default;
+                    }
+                    else
+                    {
+                        mb.Add(Stalk, Matrix4x4.TRS(at + outv * len * 0.5f + Vector3.up * 0.04f, Quaternion.FromToRotation(Vector3.up, outv), new Vector3(0.035f, len * 0.5f, 0.035f)), Bark * 1.1f, rng, 0.08f);
+                        mb.Add(Blob, Matrix4x4.TRS(at + outv * len + Vector3.up * 0.12f, Quaternion.identity, new Vector3(0.22f, 0.16f, 0.22f)), leaf * 1.08f, rng, 0.1f, 0.04f);
+                    }
+                }
+            }
+        }
+
+        /// <summary>Fruit on a plant: level 0 a few, 1 some, 2 laden; level 3 is flowers instead; 4 fallen under it.
+        /// Everything sits on the canopy (or the ground under it) of the plant's Form.</summary>
+        Mesh Fruit(Style st, int variant, int level, Look lk, bool close) =>
+            BuildFruit(st, variant, level, lk, close).ToMesh(level == 3 ? $"Flowers {st} {variant}" : level == 4 ? $"Fallen fruit {st} {variant}" : $"Fruit {st} {variant} {level}");
+
+        EvoWorld.MeshBuilder BuildFruit(Style st, int variant, int level, Look lk, bool close = false, Form given = null)
+        {
+            var mb = new EvoWorld.MeshBuilder();
+            var rng = new System.Random(5000 + (int)st * 31 + variant * 7 + level);
+            float r = variant / (float)Variants + 0.1f, phase = r * 6f;
+            bool flowers = level == 3, fallen = level == 4;
+            int count = flowers ? 8 : fallen ? 5 : level == 0 ? 2 : level == 1 ? 4 : 7;
+            mb.glow = st == Style.Nut || flowers ? 0f : 0.22f + 0.14f * lk.sugar;   // fruit glows at night (sweeter brighter); flowers don't, so only food shines
+            float size = lk.sugar == 0 ? 0.75f : lk.sugar == 1 ? 1f : 1.3f;
+            // L-trees: one real fruit size on every plant, bush or giant (its Form is drawn shrunk by 1 / unit)
+            float uk = given != null ? given.unit / LTreeFruitRefUnit : 1f;
+            if (given != null) size *= LTreeFruitScale * uk;
+            Color col = flowers ? FlowerColour(lk) : FruitColour(st, lk);
+            var form = given ?? FormOf(st, variant, 0, lk);
+            // the authored fruit, nut or seed pod (unit size like the gem it replaces, a touch bigger for its stem)
+            var fruit = Part(st == Style.Nut ? "Nut" : st == Style.Kelp ? "SeedPod" : "Fruit", !close, Gem);
+            float fk = fruit == Gem ? 1f : 1.15f;
+            Quaternion Hang(int q) => fruit == Gem ? Quaternion.Euler(q * 30, q * 50, 0) : Quaternion.Euler((q % 3 - 1) * 12f, q * 70f, 0);
+            float fr = (st == Style.Tree ? 0.24f : st == Style.Nut ? 0.24f : st == Style.Thorn ? 0.17f : lk.succ == 1 ? 0.15f : 0.18f) * size * fk;
+            for (int q = 0; q < count; q++)
+            {
+                if (fallen)
+                {
+                    // ripe fruit dropped round the foot of the plant
+                    float a = q * 2.4f + phase, d = form.foot * (0.45f + 0.5f * ((q * 0.618f + r) % 1f)) + 0.2f;
+                    mb.Add(fruit, Matrix4x4.TRS(new Vector3(Mathf.Cos(a) * d, 0.05f * size, Mathf.Sin(a) * d), Quaternion.Euler(q * 40 + 70, q * 70, 0), Vector3.one * 0.09f * size * fk),
+                           q % 2 == 1 ? EvoPalette.Snap(Color.Lerp(col, EvoPalette.Earth, 0.35f)) : col, rng, 0.1f);
+                    continue;
+                }
+                if (flowers)
+                {
+                    // small open blossoms over the outside of the canopy, facing out
+                    Vector3 p, nrm;
+                    if (st == Style.Kelp) { nrm = Spread(q, count, 0.1f, 0.4f, phase); p = form.centre + nrm * 0.8f; }
+                    else p = form.Surface(Spread(q, count, -0.15f, 0.95f, phase), out nrm);
+                    var rot = Quaternion.FromToRotation(Vector3.up, nrm);
+                    mb.Add(Gem, Matrix4x4.TRS(p + nrm * 0.02f * uk, rot, new Vector3(0.16f, 0.05f, 0.16f) * uk), col, rng, 0.08f);
+                    mb.Add(Gem, Matrix4x4.TRS(p + nrm * 0.05f * uk, rot, Vector3.one * 0.05f * uk), EvoPalette.Get(18), rng, 0.05f);
+                    continue;
+                }
+                if (st == Style.Kelp)
+                {
+                    // floating bladder pods at the top of the fronds
+                    float a = q * 2.4f + phase;
+                    mb.Add(fruit, Matrix4x4.TRS(new Vector3(Mathf.Cos(a) * 0.6f, 0.95f, Mathf.Sin(a) * 0.6f), Quaternion.identity, new Vector3(0.16f, 0.06f, 0.16f) * size * fk), col, rng, 0.1f);
+                    continue;
+                }
+                if (st == Style.Nut)
+                {
+                    // pods hanging from the underside of the canopy
+                    var p = form.Surface(Spread(q, count, -0.8f, -0.45f, phase), out _);
+                    mb.Add(fruit, Matrix4x4.TRS(p - Vector3.up * fr * 0.6f, Hang(q), new Vector3(0.2f, 0.28f, 0.2f) * size * fk), col, rng, 0.1f);
+                    continue;
+                }
+                // round the outside of the canopy (on top of a cactus), half out of the leaves
+                var dir = lk.succ == 1 && st != Style.Tree ? Spread(q, count, 0.55f, 0.98f, phase) : Spread(q, count, -0.45f, 0.5f, phase);
+                var at = form.Surface(dir, out var n);
+                mb.Add(fruit, Matrix4x4.TRS(at + n * fr * (form.pieces.Count > 2 ? 0.25f : 0f), Hang(q), Vector3.one * fr), col, rng, 0.1f);   // one-piece bodies are approximated: seat deeper
+            }
+            return mb;
+        }
+
+        // ------------------------------------------------------------ draw
+        void Add(Mesh m, in Matrix4x4 mat, bool far = false)
+        {
+            if (m == null) return;
+            var bt = far ? batchFar : batch;
+            if (!bt.TryGetValue(m, out var l)) bt[m] = l = new List<Matrix4x4>(256);
+            l.Add(mat);
+        }
+
+        public struct FruitSpot { public Vector3 p, up; public float h, r; }
+        readonly List<FruitSpot> fruitSpots = new List<FruitSpot>();
+        /// <summary>Living tall plants drawn this frame near the camera (where tree nests sit): base, up, height, crown radius.</summary>
+        public readonly List<FruitSpot> crowns = new List<FruitSpot>();
+
+        /// <summary>Planet: the fruit on the nearest plant in fruit (drawn last frame near the camera) whose crown comes
+        /// within maxD of a point; t = a spot on the near side of its crown, about halfway up.</summary>
+        public bool NearestFruit(Vector3 from, float maxD, out Vector3 t)
+        {
+            t = Vector3.zero;
+            float best = maxD;
+            bool found = false;
+            foreach (var f in fruitSpots)
+            {
+                var v = from - f.p;
+                var hz = v - f.up * Vector3.Dot(v, f.up);
+                float d = hz.magnitude - f.r;
+                if (d >= best) continue;
+                best = d; found = true;
+                var toward = hz.sqrMagnitude > 1e-6f ? hz.normalized : Vector3.zero;
+                t = f.p + f.up * Mathf.Clamp(f.h * 0.5f, 0.15f, Mathf.Max(0.15f, f.h * 0.85f)) + toward * f.r * 0.8f;
+            }
+            return found;
+        }
+
+        // ---------------------------------------------------------------- L-system trees (SimRun.Trees)
+        // A tree-kind plant with a genome is drawn in the plants' own soft style from its grown body (Runtime/Trees):
+        // the L-system decides the shape, the old pipeline the look. Its main wood (the thickest segments: by the pipe
+        // model a connected skeleton from the base) becomes chunky trunk pieces with rounded joints, and its leaves,
+        // gathered into a few clusters, become crown blobs sized to each cluster. Twigs, single leaves and fruit cells
+        // aren't drawn: at TreeForest.Scale they were noise. That Form then goes through BuildBody / BuildFruit like any
+        // other plant: palette colours from the plant genes, wilting, the gene mods (thorns, seed puffs, jungle leaves,
+        // stilt roots, runners) and fruit sitting on the blobs. The Form is built at an old tree's size (LTreeRefHeight
+        // tall) and drawn scaled back to the tree's true size, so the fruit and mods (sized for the old plants) keep the
+        // same proportion to the tree. A tree not built yet isn't drawn (never the old stand-in). Built lazily (a few
+        // a frame), cached per plant life and state, and dropped when unseen.
+        sealed class LTree
+        {
+            public Trees.TreeBody body; public Form live, dead; public Look lk; public Style st; public Vector2 crown;
+            public float heightU;                               // grown height (planet units): how long it takes to grow
+            public float unit = 1f;                            // Form units per planet unit (see LTreeUnit)
+            public readonly Mesh[] bodies = new Mesh[6];      // state * 2 + far
+            public readonly Mesh[] fruit = new Mesh[10];      // level * 2 + close
+            public int used;
+        }
+        readonly Dictionary<long, LTree> ltrees = new Dictionary<long, LTree>();
+        /// <summary>Live play: each plant's fruit straight from the sim (0..1; below 0: the slot is empty), every frame,
+        /// instead of the track's 500-tick samples, so a plant you eat from empties as you eat. Null: from the track.</summary>
+        public System.Func<int, float> liveFruit;
+        /// <summary>Where the crowns turn narrow (taiga): the conifer weight rises from 0 at this climate
+        /// (EvoPlanet.MeanTemperature) + 0.18 to 1 at this - 0.10; cold-hardy lineages get +0.25 per step of their cold gene.</summary>
+        public float LTreeTaigaTemp = 0.38f;
+        /// <summary>Where the crowns turn flat (savanna): the weight rises from 0 at this - 0.10 to 1 at this + 0.06
+        /// (the dry belt); a third as much for broadleaf or wetroot lineages (rainforest), none once narrow.</summary>
+        public float LTreeSavannaTemp = 0.86f;
+
+        static float Ramp(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3f - 2f * t); }
+
+        /// <summary>How flat (savanna) and how narrow (taiga) a plant's crown is, 0..1 each, from where it grows and its
+        /// own genes; in between, bushy clumps (rainforest, oak). Both change smoothly with latitude.</summary>
+        Vector2 CrownMix(in Look lk, Vector3 pp)
+        {
+            float T = EvoPlanet.MeanTemperature(pp);
+            float narrow = Mathf.Clamp01(Ramp(LTreeTaigaTemp + 0.18f, LTreeTaigaTemp - 0.10f, T) + 0.25f * lk.cold);
+            float flat = Ramp(LTreeSavannaTemp - 0.10f, LTreeSavannaTemp + 0.06f, T) * (lk.broad == 1 || lk.wet == 1 ? 0.35f : 1f) * (1f - narrow);
+            return new Vector2(flat, narrow);
+        }
+        /// <summary>Extra L-trees to draw (editor previews): a plant life (its genome in tree, its spot in p) and a yaw.</summary>
+        public readonly List<(ReplayData.PlantLife life, float rot)> previewTrees = new List<(ReplayData.PlantLife, float)>();
+        /// <summary>Ground kept bare round the preview trees (r2 0: none).</summary>
+        public (Vector3 p, float r2) previewClear;
+        /// <summary>Most wood pieces an L-tree is drawn with (its thickest segments).</summary>
+        public int LTreeWoodPieces = 28;
+        /// <summary>Most crown blobs an L-tree's leaves are gathered into.</summary>
+        public int LTreeBlobs = 8;
+        /// <summary>A branch is drawn only if it carries at least this share of the tree's leaves beyond it (no bare
+        /// stubs); fewer, leafier branches mean fewer, bigger crown pieces.</summary>
+        public float LTreeBranchShare = 0.025f;
+        /// <summary>Crown pieces an L-tree aims for: a bush the fewest, a 17.5 m tree the most.</summary>
+        public int LTreePiecesMin = 3, LTreePiecesMax = 9;
+        /// <summary>Largest a crown piece may be (radius), as a share of its tree's height: wider leaf spreads split into
+        /// more pieces instead of one giant lump.</summary>
+        public float LTreePieceMaxFrac = 0.3f;
+        /// <summary>A small plant's wood is drawn this much thicker than its real radius, so it reads; it fades to the
+        /// true thickness for trees of 20 m and more.</summary>
+        public float LTreeWoodThick = 1.6f;
+        /// <summary>The height (Form units) an L-tree's Form is built at: an old tree's.</summary>
+        public float LTreeRefHeight = 4.5f;
+        /// <summary>Fruit on the L-trees, relative to the old plants' (proportion to the tree).</summary>
+        public float LTreeFruitScale = 0.6f;
+        /// <summary>Most an L-tree's crown pieces tilt from level (degrees).</summary>
+        public float LTreeMaxTilt = 25f;
+        /// <summary>The Form unit at which L-tree fruit is LTreeFruitScale of the old plants' (a small tree's): every
+        /// L-tree's fruit has that same real size.</summary>
+        public float LTreeFruitRefUnit = 1.1f;
+        const int LBuildsPerFrame = 8;
+        int lBuilds, frameNo;
+        public int LTreesDrawn { get; private set; }
+
+        /// <summary>Form units per planet unit for a grown tree: its Form stands LTreeRefHeight tall.</summary>
+        float LTreeUnit(Trees.TreeBody b)
+        {
+            double top = 0;
+            for (int i = 0; i < b.count; i++) top = System.Math.Max(top, b.end[i].y);
+            return Mathf.Clamp(LTreeRefHeight / Mathf.Max(0.05f, (float)(top * Trees.TreeForest.Scale)), 0.5f, 40f);
+        }
+
+        /// <summary>The Form of a grown L-system tree, ground at y = 0, in Form units (planet units × unit, so it stands
+        /// about LTreeRefHeight tall). dead: the bare wood only (the canopy masses are still recorded, for the mods and
+        /// the fruit). flat and narrow (0..1, CrownMix) blend the crown between bushy clumps, flat savanna plates and a
+        /// narrow conifer: every setting moves smoothly with them, so crowns change gradually across latitudes.
+        /// <para>Foliage sits on the wood, never beside it: only branches that carry leaves are drawn; every leaf belongs
+        /// to the drawn branch it grows from; each branch's leaves make one to three crown pieces, the outermost holding
+        /// the branch's end and the others touching the branch. Drawing only: the genome and the sim are untouched.</para></summary>
+        Form LTreeForm(Trees.TreeGenome g, Trees.TreeBody b, bool dead, float unit, float flat = 0f, float narrow = 0f)
+        {
+            var f = new Form { unit = unit };
+            float S = (float)Trees.TreeForest.Scale * unit;
+            Vector3 P(Trees.V3 q) => new Vector3((float)q.x, (float)q.y, (float)q.z) * S;
+            int nc = b.count;
+            double rBase = nc > 0 ? b.radius[0] : 0, topY = 0;
+            for (int i = 0; i < nc; i++) topY = System.Math.Max(topY, b.end[i].y);
+            bool IsWood(int i) => b.type[i] == Trees.Cell.T || b.type[i] == Trees.Cell.B;
+            bool IsLeaf(int i) => b.type[i] == Trees.Cell.L || b.type[i] == Trees.Cell.F;
+
+            // ---- leaves beyond each cell (children always come after their parents)
+            var leafSub = new int[nc]; int leaves = 0;
+            for (int i = nc - 1; i >= 0; i--)
+            {
+                if (IsLeaf(i)) { leafSub[i]++; leaves++; }
+                if (b.parent[i] >= 0) leafSub[b.parent[i]] += leafSub[i];
+            }
+
+            // ---- the drawn wood: the thickest segments that carry a fair share of the leaves (no bare stubs or leaders);
+            // a parent always carries at least its child's leaves and is at least as thick, so what's kept stays connected
+            var wood = new List<int>();
+            for (int i = 0; i < nc; i++) if (IsWood(i)) wood.Add(i);
+            wood.Sort((x, y) => b.radius[y].CompareTo(b.radius[x]));
+            int pieces = Mathf.RoundToInt(LTreeWoodPieces * Mathf.Lerp(1f, 2.5f, Mathf.InverseLerp(5f, 20f, (float)topY)) * (1f + 0.6f * flat));
+            double rMin = rBase * 0.08;
+            if (wood.Count > pieces) rMin = System.Math.Max(rMin, b.radius[wood[pieces - 1]]);
+            // a budget of crown pieces by size (a bush ~3, a small tree ~4-5, a jungle giant ~9): the leaf share a drawn
+            // branch needs rises until the leafy branches fit it; the leaves of branches left out go to the branch they
+            // grow from, so each piece covers more and grows bigger
+            int budget = Mathf.Clamp(Mathf.RoundToInt(LTreePiecesMin + (LTreePiecesMax - LTreePiecesMin) * (float)topY / 17.5f), LTreePiecesMin, LTreePiecesMax);
+            var kept = new bool[nc]; var kids = new int[nc];
+            float share = LTreeBranchShare;
+            for (int round = 0; round < 10; round++, share *= 1.45f)
+            {
+                int minLeaves = Mathf.Max(1, Mathf.CeilToInt(leaves * share));
+                System.Array.Clear(kept, 0, nc); System.Array.Clear(kids, 0, nc);
+                foreach (int i in wood) if (b.radius[i] >= rMin && (i == 0 || leafSub[i] >= minLeaves)) kept[i] = true;
+                for (int i = 1; i < nc; i++) if (kept[i] && !kept[b.parent[i]]) kept[i] = false;   // (children follow parents)
+                int branches = 0;                                          // chains: the trunk, plus every extra kept child
+                for (int i = 0; i < nc; i++) if (kept[i]) { if (b.parent[i] < 0) branches++; else if (kids[b.parent[i]]++ > 0) branches++; }
+                if (branches <= budget) break;
+            }
+
+            const float minR = 0.09f;
+            var tone = dead ? Tone.Dead : Tone.Bark;
+            float thick = Mathf.Lerp(LTreeWoodThick, 1f, Mathf.InverseLerp(3f, 20f, (float)topY));
+            float R(int i) => Mathf.Max(minR, (float)b.radius[i] * S * thick);
+            // chains: each kept segment carries on into its thickest kept child; one smooth tapered tube per chain
+            var next = new int[nc];
+            for (int i = 0; i < nc; i++) next[i] = -1;
+            for (int i = 1; i < nc; i++)
+            {
+                int pa = b.parent[i];
+                if (!kept[i] || !kept[pa]) continue;
+                if (next[pa] < 0 || b.radius[i] > b.radius[next[pa]]) next[pa] = i;
+            }
+            float dis = (float)g.traits[(int)Trees.Cell.T].discolour;
+            int[] tones = { 5, 3, 22, 20 };
+            Color bark = dead ? EvoPalette.BarkDead : Color.Lerp(EvoPalette.Bark, EvoPalette.Get(tones[Mathf.Clamp((int)(dis * tones.Length), 0, tones.Length - 1)]), 0.45f);
+            Color branchBark = dead ? bark : Color.Lerp(bark, EvoPalette.BarkPale, 0.18f);
+            float top = Mathf.Max(0.5f, (float)topY * S);
+            var chainOf = new int[nc]; for (int i = 0; i < nc; i++) chainOf[i] = -1;
+            var chains = new List<List<Vector3>>();                       // each chain's centreline
+            var rad = new List<float>();
+            for (int i0 = 0; i0 < nc; i0++)
+            {
+                if (!kept[i0]) continue;
+                int pa = b.parent[i0];
+                if (pa >= 0 && kept[pa] && next[pa] == i0) continue;          // not a chain start
+                var line = new List<Vector3> { P(b.start[i0]) }; rad.Clear(); rad.Add(R(i0) * (pa < 0 ? 1.1f : 1f));
+                int id = chains.Count;
+                for (int i = i0; i >= 0; i = next[i])
+                {
+                    line.Add(P(b.end[i])); rad.Add(R(i)); chainOf[i] = id;
+                    if (b.type[i] == Trees.Cell.T) f.trunkTop = Mathf.Max(f.trunkTop, P(b.end[i]).y);
+                }
+                chains.Add(line);
+                f.Add(null, WoodTube(line, rad, pa < 0 ? bark : branchBark, !dead && pa < 0, top), Vector3.zero, Quaternion.identity, Vector3.one, tone, 1f, 0.05f);
+            }
+            if (nc > 0) f.trunkR = R(0);
+
+            // ---- each leaf belongs to the drawn branch it grows from (its nearest kept ancestor's chain)
+            var own = new int[nc];
+            for (int i = 0; i < nc; i++)
+            {
+                own[i] = kept[i] ? chainOf[i] : (b.parent[i] >= 0 ? own[b.parent[i]] : -1);
+            }
+            var byChain = new List<Vector3>[chains.Count];
+            for (int c = 0; c < chains.Count; c++) byChain[c] = new List<Vector3>();
+            float lo = float.MaxValue, hi = float.MinValue;
+            for (int i = 0; i < nc; i++)
+            {
+                if (!IsLeaf(i) || own[i] < 0) continue;
+                var p = P(b.end[i]);
+                byChain[own[i]].Add(p);
+                lo = Mathf.Min(lo, p.y); hi = Mathf.Max(hi, p.y);
+            }
+
+            // ---- crown pieces, one to three per branch, shaped by the crown mix, then seated on their branch
+            float pad = (0.15f + 0.4f * (float)g.leafLen) * S * (0.8f + 0.25f * g.LeafK) * 0.6f, minBlob = Mathf.Max(0.3f, pad);
+            var axis = nc > 0 ? P(b.start[0]) : Vector3.zero; axis.y = 0f;
+            float maxTilt = Mathf.Lerp(LTreeMaxTilt, 6f, flat);
+            float maxPiece = Mathf.Max(minBlob, LTreePieceMaxFrac * top);
+            var blobs = new List<(Vector3 c, Quaternion rot, Vector3 r, bool flat, bool cone)>();
+            var anchors = new List<List<Vector3>>();
+            var cov = new float[3, 3];
+            int pieceNo = 0;
+            for (int ch = 0; ch < chains.Count; ch++)
+            {
+                var pts = byChain[ch];
+                if (pts.Count == 0) continue;
+                var line = chains[ch];
+                var tip = line[line.Count - 1];
+                float ext = 0f;
+                { Vector3 mn = pts[0], mx = pts[0]; foreach (var p in pts) { mn = Vector3.Min(mn, p); mx = Vector3.Max(mx, p); } ext = Mathf.Max(mx.x - mn.x, mx.z - mn.z); }
+                int k = Mathf.Clamp(Mathf.CeilToInt(ext / (2f * maxPiece)), pts.Count >= 12 && pts.Count > leaves * 0.35f ? 2 : 1, 3);
+                if (pts.Count < 6) k = 1;
+                float ys = 1f + 2f * narrow;
+                var q3 = new List<Vector3>(pts.Count);
+                foreach (var p in pts) q3.Add(new Vector3(p.x, p.y * ys, p.z));
+                Cluster(q3, k, out var of);
+                // which piece is outermost on this branch (holds its end): the one whose leaves are nearest the tip
+                int outer = 0; float bestTip = float.MaxValue;
+                var centres = new Vector3[k]; var counts = new int[k];
+                for (int i = 0; i < pts.Count; i++) { centres[of[i]] += pts[i]; counts[of[i]]++; }
+                for (int c = 0; c < k; c++)
+                {
+                    if (counts[c] == 0) continue;
+                    centres[c] /= counts[c];
+                    float d = (centres[c] - tip).sqrMagnitude;
+                    if (d < bestTip) { bestTip = d; outer = c; }
+                }
+                for (int c = 0; c < k; c++)
+                {
+                    int n = counts[c];
+                    if (n == 0) continue;
+                    var mid = centres[c];
+                    System.Array.Clear(cov, 0, 9);
+                    for (int q = 0; q < pts.Count; q++)
+                    {
+                        if (of[q] != c) continue;
+                        var dq = pts[q] - mid;
+                        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) cov[i, j] += dq[i] * dq[j] / n;
+                    }
+                    Eigen3(cov, out _, out var ax);
+                    var nUp = ax[0].y < 0f ? -ax[0] : ax[0];
+                    nUp = Vector3.RotateTowards(Vector3.up, nUp, maxTilt * Mathf.Deg2Rad, 0f).normalized;
+                    var xa = Vector3.ProjectOnPlane(ax[2], nUp);
+                    if (xa.sqrMagnitude < 1e-6f) xa = Vector3.ProjectOnPlane(ax[1], nUp);
+                    xa.Normalize();
+                    var za = Vector3.Cross(xa, nUp);
+                    float sx = 0f, sy = 0f, sz = 0f;
+                    for (int q = 0; q < pts.Count; q++)
+                    {
+                        if (of[q] != c) continue;
+                        var dq = pts[q] - mid;
+                        sx += Sq(Vector3.Dot(dq, xa)); sy += Sq(Vector3.Dot(dq, nUp)); sz += Sq(Vector3.Dot(dq, za));
+                    }
+                    sx = Mathf.Sqrt(sx / n); sy = Mathf.Sqrt(sy / n); sz = Mathf.Sqrt(sz / n);
+                    float wide = Mathf.Clamp(sx * 1.9f + pad, minBlob, maxPiece), depth = Mathf.Clamp(sz * 1.9f + pad, minBlob * 0.8f, maxPiece);
+                    float tall = Mathf.Min(sy * 1.9f + pad * 0.35f, maxPiece * 1.2f);
+                    float h01 = Mathf.InverseLerp(lo, hi, mid.y);
+                    float taper = Mathf.Lerp(1f, Mathf.Lerp(1.15f, 0.45f, h01), narrow);
+                    var off = new Vector3(mid.x - axis.x, 0f, mid.z - axis.z) * (1f - 0.45f * narrow);
+                    mid = new Vector3(axis.x + off.x, mid.y, axis.z + off.z);
+                    wide *= taper * (1f + 0.15f * flat); depth *= taper * (1f + 0.15f * flat);
+                    mid += nUp * sy * flat;
+                    float w = Mathf.Max(wide, depth);
+                    float thin = Mathf.Lerp(Mathf.Clamp(tall, w * 0.28f, w * 0.6f), w * 0.24f, flat);
+                    var rot = Quaternion.LookRotation(za, nUp);
+                    bool cone = Mathf.Repeat(pieceNo++ * 0.6180339f + 0.31f, 1f) < narrow * 1.1f - 0.05f;
+                    var r = cone ? new Vector3(w * 0.95f, Mathf.Max(tall * 1.4f, w * 1.5f) * (0.8f + 0.6f * narrow), w * 0.95f)
+                                 : new Vector3(wide, thin, depth);
+                    // seated on its branch: the outermost piece holds the branch's end, the others the nearest point of
+                    // the branch; a piece the shaping moved off its wood slides back until the wood is well inside it
+                    var anchor = c == outer ? tip : NearestOn(line, mid);
+                    if (cone)
+                    {
+                        var at = mid - Vector3.up * r.y * 0.4f;
+                        float y01 = Mathf.Clamp01((anchor.y - at.y) / r.y);
+                        if (anchor.y < at.y + 0.05f * r.y || y01 > 0.7f) { at.y = anchor.y - 0.3f * r.y; y01 = 0.3f; }
+                        float allow = r.x * (1f - y01) * 0.6f;
+                        var hz = new Vector3(at.x - anchor.x, 0f, at.z - anchor.z);
+                        if (hz.magnitude > allow) { hz = hz.normalized * allow; at.x = anchor.x + hz.x; at.z = anchor.z + hz.z; }
+                        blobs.Add((at + Vector3.up * r.y * 0.4f, rot, r, false, true)); anchors.Add(new List<Vector3> { anchor });
+                    }
+                    else
+                    {
+                        var local = Quaternion.Inverse(rot) * (anchor - mid);
+                        float qd = Sq(local.x / r.x) + Sq(local.y / r.y) + Sq(local.z / r.z);
+                        if (qd > 0.5f) mid = anchor - rot * (local * Mathf.Sqrt(0.5f / qd));
+                        blobs.Add((mid, rot, r, thin / w < 0.5f, false)); anchors.Add(new List<Vector3> { anchor });
+                    }
+                }
+            }
+            // pieces that mostly overlap become one bigger piece, still holding both branches' wood
+            for (bool merged = true; merged;)
+            {
+                merged = false;
+                for (int a = 0; a < blobs.Count && !merged; a++)
+                    for (int e = a + 1; e < blobs.Count && !merged; e++)
+                    {
+                        var A = blobs[a]; var E = blobs[e];
+                        if (A.cone != E.cone || anchors[a].Count + anchors[e].Count > 2) continue;
+                        float ra = Mathf.Max(A.r.x, A.r.z), re = Mathf.Max(E.r.x, E.r.z), d = (A.c - E.c).magnitude;
+                        if (d > 0.35f * (ra + re)) continue;
+                        float va = A.r.x * A.r.y * A.r.z, ve = E.r.x * E.r.y * E.r.z;
+                        var big = va >= ve ? A : E;
+                        var c = (A.c * va + E.c * ve) / (va + ve);
+                        var r = Vector3.Min(Vector3.Max(A.r, E.r), Vector3.one * maxPiece * 1.2f);
+                        var anc = new List<Vector3>(anchors[a]); anc.AddRange(anchors[e]);
+                        if (!A.cone)
+                        {
+                            // grow (a little) and then slide so every anchor is inside
+                            float worst = 0f;
+                            foreach (var an in anc) { var l = Quaternion.Inverse(big.rot) * (an - c); worst = Mathf.Max(worst, Sq(l.x / r.x) + Sq(l.y / r.y) + Sq(l.z / r.z)); }
+                            if (worst > 0.5f) r *= Mathf.Min(1.15f, Mathf.Sqrt(worst / 0.5f));
+                            foreach (var an in anc)
+                            {
+                                var l = Quaternion.Inverse(big.rot) * (an - c);
+                                float qd = Sq(l.x / r.x) + Sq(l.y / r.y) + Sq(l.z / r.z);
+                                if (qd > 0.6f) c = an - big.rot * (l * Mathf.Sqrt(0.6f / qd));
+                            }
+                        }
+                        blobs[a] = (c, big.rot, r, A.flat && E.flat, A.cone);
+                        anchors[a] = anc;
+                        blobs.RemoveAt(e); anchors.RemoveAt(e);
+                        merged = true;
+                    }
+            }
+            blobs.Sort((x, y) => (y.r.x * y.r.z).CompareTo(x.r.x * x.r.z));      // the biggest is the crown's heart
+            for (int q = 0; q < blobs.Count; q++)
+            {
+                var (c, rot, r, isFlat, cone) = blobs[q];
+                if (cone)
+                {
+                    var at = c - Vector3.up * r.y * 0.4f;                         // an upright cone, base at its origin
+                    f.Mass(at + Vector3.up * r.y * 0.38f, new Vector3(r.x * 0.72f, r.y * 0.48f, r.z * 0.72f));
+                    if (!dead) f.Add("Crown_Conifer", Spire, at, Quaternion.Euler(0, q * 37f, 0), r, Tone.Leaf, 0.92f + 0.05f * (q % 3), 0.12f, 0.06f);
+                    continue;
+                }
+                var m3 = Matrix4x4.Rotate(rot);
+                var box = new Vector3(
+                    Mathf.Sqrt(Sq(m3.m00 * r.x) + Sq(m3.m01 * r.y) + Sq(m3.m02 * r.z)),
+                    Mathf.Sqrt(Sq(m3.m10 * r.x) + Sq(m3.m11 * r.y) + Sq(m3.m12 * r.z)),
+                    Mathf.Sqrt(Sq(m3.m20 * r.x) + Sq(m3.m21 * r.y) + Sq(m3.m22 * r.z)));
+                f.Mass(c, box);
+                if (dead) continue;
+                string part = isFlat ? "Crown_Flat" : q == 0 ? "Crown_Round" : "Crown_Lobe";
+                f.Add(part, Blob, c, rot, r, Tone.Leaf, 0.9f + 0.18f * ((q * 0.37f) % 1f), 0.1f, 0.1f);
+            }
+            // a strongly narrow crown ends in a spire, seated on its highest crown piece (over the trunk's top when that
+            // is within the piece): never floating above the crown
+            float spire = Mathf.InverseLerp(0.6f, 1f, narrow);
+            if (spire > 0f && !dead && blobs.Count > 0)
+            {
+                int hiQ = 0; float hiTop = float.MinValue;
+                for (int q = 0; q < blobs.Count; q++)
+                {
+                    var bq = blobs[q];
+                    float t = bq.cone ? bq.c.y - bq.r.y * 0.4f + bq.r.y : bq.c.y + bq.r.y * 0.8f;   // a cone's apex, a blob's crown
+                    if (t > hiTop) { hiTop = t; hiQ = q; }
+                }
+                var hb = blobs[hiQ];
+                float rt = Mathf.Max(hb.r.x, hb.r.z) * 0.45f * spire, ht = Mathf.Max(hb.r.x, hb.r.z) * 1.4f * spire;
+                var at = new Vector3(hb.c.x, hiTop - ht * 0.55f, hb.c.z);
+                if (chains.Count > 0)
+                {
+                    var tl = chains[0][chains[0].Count - 1];
+                    if (new Vector2(tl.x - hb.c.x, tl.z - hb.c.z).magnitude < Mathf.Max(hb.r.x, hb.r.z) * 0.5f) { at.x = tl.x; at.z = tl.z; }
+                }
+                f.Add("Crown_Conifer", Spire, at, Quaternion.identity, new Vector3(rt, ht, rt), Tone.Leaf, 1.02f, 0.12f, 0.05f);
+            }
+            f.Done();
+            return f;
+        }
+
+        /// <summary>The point of a polyline nearest p.</summary>
+        static Vector3 NearestOn(List<Vector3> line, Vector3 p)
+        {
+            Vector3 best = line[0]; float bd = float.MaxValue;
+            for (int i = 0; i + 1 < line.Count; i++)
+            {
+                Vector3 a = line[i], d = line[i + 1] - a;
+                float t = d.sqrMagnitude > 1e-8f ? Mathf.Clamp01(Vector3.Dot(p - a, d) / d.sqrMagnitude) : 0f;
+                var q = a + d * t; float dd = (q - p).sqrMagnitude;
+                if (dd < bd) { bd = dd; best = q; }
+            }
+            return best;
+        }
+
+        static float Sq(float x) => x * x;
+
+        /// <summary>Eigenvalues (ascending) and unit eigenvectors of a symmetric 3x3 (Jacobi), as a right-handed frame.</summary>
+        static void Eigen3(float[,] a0, out float[] val, out Vector3[] vec)
+        {
+            var a = (float[,])a0.Clone();
+            var v = new float[3, 3] { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+            for (int sweep = 0; sweep < 24; sweep++)
+                for (int p = 0; p < 2; p++)
+                    for (int q = p + 1; q < 3; q++)
+                    {
+                        if (Mathf.Abs(a[p, q]) < 1e-9f) continue;
+                        float th = 0.5f * Mathf.Atan2(2 * a[p, q], a[q, q] - a[p, p]), c = Mathf.Cos(th), sn = Mathf.Sin(th);
+                        for (int k = 0; k < 3; k++) { float akp = a[k, p], akq = a[k, q]; a[k, p] = c * akp - sn * akq; a[k, q] = sn * akp + c * akq; }
+                        for (int k = 0; k < 3; k++) { float apk = a[p, k], aqk = a[q, k]; a[p, k] = c * apk - sn * aqk; a[q, k] = sn * apk + c * aqk; }
+                        for (int k = 0; k < 3; k++) { float vkp = v[k, p], vkq = v[k, q]; v[k, p] = c * vkp - sn * vkq; v[k, q] = sn * vkp + c * vkq; }
+                    }
+            var idx = new[] { 0, 1, 2 };
+            System.Array.Sort(idx, (x, y) => a[x, x].CompareTo(a[y, y]));
+            val = new float[3]; vec = new Vector3[3];
+            for (int i = 0; i < 3; i++) { int j = idx[i]; val[i] = a[j, j]; vec[i] = new Vector3(v[0, j], v[1, j], v[2, j]).normalized; }
+        }
+
+        /// <summary>A smooth tapered tube along a polyline (Form space): the centreline softened once, rings carried along
+        /// it (parallel transport, so it doesn't twist), a rounded cap at the tip. It carries its own colours (as an
+        /// authored part does): bark shaded from a dark root collar up to the sunlit top (over the tree's height, top),
+        /// fluted ridges round it, and on a trunk (moss) a mossy side low down.</summary>
+        static Prim WoodTube(List<Vector3> pts0, List<float> rad, Color bark, bool moss, float top)
+        {
+            const int sides = 7;
+            int n = pts0.Count;
+            var pts = new Vector3[n];
+            for (int i = 0; i < n; i++)
+                pts[i] = i == 0 || i == n - 1 ? pts0[i] : pts0[i] * 0.5f + (pts0[i - 1] + pts0[i + 1]) * 0.25f;
+            var v = new List<Vector3>(); var nr = new List<Vector3>(); var t = new List<int>(); var cs = new List<Color>();
+            Vector3 tan0 = (pts[1] - pts[0]).normalized;
+            Vector3 u = Vector3.Cross(tan0, Mathf.Abs(tan0.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 tan = (pts[Mathf.Min(n - 1, i + 1)] - pts[Mathf.Max(0, i - 1)]).normalized;
+                u = (u - tan * Vector3.Dot(u, tan)).normalized;
+                Vector3 w = Vector3.Cross(u, tan);
+                for (int k = 0; k < sides; k++)
+                {
+                    float a = k * Mathf.PI * 2f / sides;
+                    var d = u * Mathf.Cos(a) + w * Mathf.Sin(a);
+                    var p = pts[i] + d * rad[i];
+                    v.Add(p); nr.Add(d);
+                    float h01 = Mathf.Clamp01(p.y / top);
+                    float shade = (0.72f + 0.36f * h01) * (k % 2 == 0 ? 1.05f : 0.93f);      // root collar to top; ridges
+                    if (p.y < 0.04f * top) shade *= 0.85f;
+                    var col = bark * shade;
+                    if (moss)
+                    {
+                        // moss: round most of the lower trunk (thickest on one side), in patches, thinning out with height
+                        float side = Vector3.Dot(new Vector3(d.x, 0f, d.z), new Vector3(0.6f, 0f, 0.8f));
+                        float patch = 0.65f + 0.35f * Mathf.Sin(i * 1.7f + k * 2.3f);
+                        float m = Mathf.Clamp01((side + 0.35f) * 1.5f) * Mathf.Clamp01(1f - h01 / 0.55f) * patch;
+                        col = Color.Lerp(col, Color.Lerp(EvoPalette.Moss, EvoPalette.MossLight, 0.6f), 0.9f * m);
+                    }
+                    col.a = 0f; cs.Add(col);
+                }
+            }
+            for (int i = 0; i < n - 1; i++)
+                for (int k = 0; k < sides; k++)
+                {
+                    int a0 = i * sides + k, a1 = i * sides + (k + 1) % sides, b0 = a0 + sides, b1 = a1 + sides;
+                    t.Add(a0); t.Add(b0); t.Add(a1);
+                    t.Add(a1); t.Add(b0); t.Add(b1);
+                }
+            // tip: a short dome
+            Vector3 tipTan = (pts[n - 1] - pts[n - 2]).normalized;
+            int tip = v.Count; v.Add(pts[n - 1] + tipTan * rad[n - 1] * 1.4f); nr.Add(tipTan);
+            var tc = bark * (0.72f + 0.36f * Mathf.Clamp01(v[tip].y / top)); tc.a = 0f; cs.Add(tc);
+            int last = (n - 1) * sides;
+            for (int k = 0; k < sides; k++) { t.Add(last + k); t.Add(tip); t.Add(last + (k + 1) % sides); }
+            int nv = v.Count;
+            var tint = new float[nv]; var glow = new float[nv];
+            for (int i = 0; i < nv; i++) tint[i] = -1f;                    // own colours (never the builder's)
+            return new Prim { v = v.ToArray(), n = nr.ToArray(), t = t.ToArray(), c = cs.ToArray(), tint = tint, glow = glow, y0 = 0f, y1 = top, smooth = true };
+        }
+
+        /// <summary>k-means on points (deterministic: farthest-point start from the highest point). of: each point's cluster.</summary>
+        static Vector3[] Cluster(List<Vector3> pts, int k, out int[] of)
+        {
+            int n = pts.Count;
+            of = new int[n];
+            k = Mathf.Clamp(k, 1, n);
+            var c = new Vector3[k];
+            int top = 0;
+            for (int i = 1; i < n; i++) if (pts[i].y > pts[top].y) top = i;
+            c[0] = pts[top];
+            var dmin = new float[n];
+            for (int i = 0; i < n; i++) dmin[i] = (pts[i] - c[0]).sqrMagnitude;
+            for (int j = 1; j < k; j++)
+            {
+                int far = 0;
+                for (int i = 1; i < n; i++) if (dmin[i] > dmin[far]) far = i;
+                c[j] = pts[far];
+                for (int i = 0; i < n; i++) dmin[i] = Mathf.Min(dmin[i], (pts[i] - c[j]).sqrMagnitude);
+            }
+            var sum = new Vector3[k]; var cnt = new int[k];
+            for (int it = 0; it < 8; it++)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    int best = 0; float bd = float.MaxValue;
+                    for (int j = 0; j < k; j++) { float d = (pts[i] - c[j]).sqrMagnitude; if (d < bd) { bd = d; best = j; } }
+                    of[i] = best;
+                }
+                System.Array.Clear(sum, 0, k); System.Array.Clear(cnt, 0, k);
+                for (int i = 0; i < n; i++) { sum[of[i]] += pts[i]; cnt[of[i]]++; }
+                for (int j = 0; j < k; j++) if (cnt[j] > 0) c[j] = sum[j] / cnt[j];
+            }
+            return c;
+        }
+
+        bool DrawLTree(int b, in ReplayData.PlantLife life, Style st, Vector3 pp, Vector3 camPos, bool isDead, float vig, float full, float grown, float rot, float g, bool far, float tick = 0f)
+        {
+            long key = ((long)b << 32) | (uint)life.tick;
+            if (!ltrees.TryGetValue(key, out var t))
+            {
+                if (lBuilds >= LBuildsPerFrame) return true;
+                lBuilds++;
+                t = new LTree { body = Trees.TreeGrowth.Grow(life.tree, Trees.TreeForest.Model()), lk = LookOf(life, st), st = st };
+                t.crown = CrownMix(t.lk, pp);
+                t.unit = LTreeUnit(t.body);
+                double topM = 0; for (int i = 0; i < t.body.count; i++) topM = System.Math.Max(topM, t.body.end[i].y);
+                t.heightU = Mathf.Max(0.3f, (float)(topM * Trees.TreeForest.Scale));
+                ltrees[key] = t;
+                lBuilds--;                                    // its first mesh comes with it, in the same build
+            }
+            t.used = frameNo;
+            // growth, smooth over time: from the last recorded size (or a sprout at its birth) on at the sim's own rate
+            // (SimRun.GrowTicks: 600 + 250 x its grown height), unless the record shows it held back under a canopy
+            if (!isDead && data.SizeSample(b, tick, out float s0, out float sT, out bool held))
+            {
+                if (sT < 0f || life.tick > sT) { s0 = 0.15f; sT = Mathf.Max(0f, life.tick); held = false; }
+                float rate = 1f / (600f + 250f * t.heightU);
+                grown = held ? s0 : Mathf.Min(1f, s0 + Mathf.Max(0f, tick - sT) * rate);
+            }
+            int state = isDead ? 2 : vig < 0.4f ? 1 : 0, v = Mathf.Abs(b) % Variants;
+            int bi = state * 2 + (far ? 1 : 0);
+            if (t.bodies[bi] == null && lBuilds < LBuildsPerFrame)
+            {
+                lBuilds++;
+                Form form;
+                if (state == 2) form = t.dead ??= LTreeForm(life.tree, t.body, true, t.unit, t.crown.x, t.crown.y);
+                else form = t.live ??= LTreeForm(life.tree, t.body, false, t.unit, t.crown.x, t.crown.y);
+                var mb = BuildBody(t.st, v, state, t.lk, far, form);
+                t.bodies[bi] = mb.v.Count == 0 ? null : mb.ToMesh("L-tree");
+            }
+            var mesh = t.bodies[bi] ?? t.bodies[state * 2 + (far ? 0 : 1)];       // the other detail meanwhile
+            if (mesh == null) return true;                                          // not built yet: nothing (no stand-in)
+            var up = pp.normalized;
+            var lean = isDead ? Quaternion.Euler(10f + (b % 7) * 2.5f, 0, 0) : Quaternion.identity;
+            float sc = Mathf.Max(0.05f, grown) / t.unit;
+            var root = up * (world.BaseR + g);
+            var m = Matrix4x4.TRS(root, EvoPlanet.FrameRotation(pp) * Quaternion.Euler(0, rot, 0) * lean, Vector3.one * sc);
+            Add(mesh, m, far);
+            var lf = t.live;
+            if (!isDead && !far && lf != null)
+            {
+                // fruit on the blobs (flowers before it sets), and windfall under a laden tree, as on the other plants
+                bool fclose = (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist;
+                int level = full > 0.04f ? (full < 0.3f ? 0 : full < 0.65f ? 1 : 2) : state == 0 && grown > 0.6f ? 3 : -1;
+                if (level >= 0) Add(LFruit(t, v, level, fclose), m);
+                if (full > 0.65f) Add(LFruit(t, v, 4, fclose), m);
+            }
+            if (!isDead && lf != null && (pp - camPos).sqrMagnitude < 40000f)
+            {
+                float h = (lf.centre.y + lf.size) * sc, r = lf.foot * sc;
+                crowns.Add(new FruitSpot { p = root, up = up, h = h, r = r });
+                if (full > 0.04f && (pp - camPos).sqrMagnitude < 8100f) fruitSpots.Add(new FruitSpot { p = root, up = up, h = h, r = r });
+            }
+            LTreesDrawn++;
+            return true;
+        }
+
+        Mesh LFruit(LTree t, int v, int level, bool close)
+        {
+            int fi = level * 2 + (close ? 1 : 0);
+            if (t.fruit[fi] != null) return t.fruit[fi];
+            if (lBuilds >= LBuildsPerFrame) return close ? t.fruit[level * 2] : null;
+            lBuilds++;
+            var mb = BuildFruit(t.st, v, level, t.lk, close, t.live);
+            return t.fruit[fi] = mb.v.Count == 0 ? null : mb.ToMesh("L-tree fruit");
+        }
+
+        void EvictLTrees()
+        {
+            if (frameNo % 120 != 0) return;
+            var drop = new List<long>();
+            foreach (var kv in ltrees) if (frameNo - kv.Value.used > 300) drop.Add(kv.Key);
+            foreach (var key in drop)
+            {
+                var t = ltrees[key];
+                foreach (var ms in new[] { t.bodies, t.fruit }) foreach (var mm in ms) if (mm != null) UnityEngine.Object.Destroy(mm);
+                ltrees.Remove(key);
+            }
+        }
+
+        public void Draw(float tick, Vector3 target, float range = 360f, bool draw = true)
+        {
+            frameNo++; lBuilds = 0; LTreesDrawn = 0;
+            EvictLTrees();
+            fruitSpots.Clear(); crowns.Clear();
+            foreach (var l in batch.Values) l.Clear();
+            foreach (var l in batchFar.Values) l.Clear();
+            builds = 0;
+            float W = data.worldSize;
+            var cam = Camera.main;
+            Vector3 camPos = cam != null ? cam.transform.position : target;
+            float R = data.IsPlanet ? data.planet.R : 0f, horizon = R * 0.97f;
+            drawn = 0; deadCount = 0;
+            bool genes = data.HasPlantGenes && giH >= 0;
+            for (int b = 0; b < data.bushes.Count; b++)
+            {
+                data.BushAt(b, tick, out var p, out float full, out float vig, out bool isDead, out float grown);
+                if (liveFruit != null)
+                {
+                    float lf = liveFruit(b);
+                    if (lf < 0f) { isDead = true; full = 0f; }
+                    else { if (isDead) { isDead = false; vig = 1f; } full = lf; }
+                }
+                int kind; Look lk; Vector3 pp = Vector3.zero;
+                ReplayData.PlantLife life = default;
+                if (genes)
+                {
+                    life = data.PlantAt(b, tick);
+                    kind = Mathf.Clamp(life.kind, 0, styleOf.Length - 1);
+                    // sprouted since the last track sample: the record still shows its slot empty, but it's here
+                    if (isDead && life.tick >= 0 && life.tick <= tick && tick - life.tick < data.bushTrackEvery * 1.5f) { isDead = false; full = 0f; vig = 1f; }
+                    lk = LookOf(life, styleOf[kind]);
+                    pp = life.p;
+                }
+                else
+                {
+                    kind = Mathf.Clamp(Mathf.RoundToInt(data.bushes[b].z), 0, styleOf.Length - 1);
+                    lk = DefaultLook(styleOf[kind]);
+                    if (data.IsPlanet) pp = data.BushPosP(b, tick);
+                }
+                var st = styleOf[kind]; int v = b % Variants;
+                if (isDead) deadCount++;
+                bool far = false;
+                if (data.IsPlanet)
+                {
+                    float d2 = (pp - camPos).sqrMagnitude;
+                    if (d2 > MaxDist * MaxDist) continue;                                          // too far to see
+                    bool bare = false;
+                    foreach (var c in clearings) if ((pp - c.p).sqrMagnitude < c.r2) { bare = true; break; }
+                    if (previewClear.r2 > 0f && (pp - previewClear.p).sqrMagnitude < previewClear.r2) bare = true;
+                    if (bare) continue;                                                            // a home's cleared ground
+                    if (d2 > 1600f && Vector3.Dot(pp.normalized, camPos) < horizon) continue;     // round the back of the globe
+                    far = d2 > NearDist * NearDist;
+                    if (far) { lk.thorn = 0; lk.wind = 0; lk.wet = 0; lk.broad = 0; }
+                }
+                float rot = (b * 137.508f) % 360f;
+                float g = data.IsPlanet ? world.HeightP(pp) : world.Height(p.x, p.y);
+                if (life.tree != null && (st == Style.Tree || st == Style.Bush) && data.IsPlanet && DrawLTree(b, life, st, pp, camPos, isDead, vig, full, grown, rot, g, far, tick))
+                {
+                    drawn++;
+                    continue;
+                }
+                float jitter = 0.85f + 0.3f * ((b * 0.6180339f) % 1f);
+                // height gene: much taller (or squatter) plants, a little wider too
+                var scale = new Vector3(Mathf.Pow(lk.hRel, 0.35f), Mathf.Pow(lk.hRel, 0.85f), Mathf.Pow(lk.hRel, 0.35f)) * (jitter * grown);
+                if (st == Style.Kelp) scale.y = Mathf.Max(0.6f, (data.IsPlanet ? world.SurfP(pp) : EvoWorld.WaterLevel) - g + 0.1f) * grown;
+                int state = isDead ? 2 : vig < 0.4f ? 1 : 0;
+                if (!isDead) scale.y *= Mathf.Lerp(0.84f, 1f, vig);                 // tired, trampled plants sag
+                var body = BodyMesh(st, v, state, lk, far);
+                Mesh fm = null;
+                if (!isDead && !far)
+                {
+                    bool fclose = data.IsPlanet && (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist;
+                    if (full > 0.04f) fm = FruitMesh(st, v, full < 0.3f ? 0 : full < 0.65f ? 1 : 2, lk, fclose);
+                    else if (state == 0 && grown > 0.6f) fm = FruitMesh(st, v, 3, lk, fclose);      // in flower before the fruit sets
+                }
+                if (data.IsPlanet)
+                {
+                    // on the planet: stand along the local up (no copies: the globe doesn't wrap)
+                    var up = pp.normalized;
+                    var lean = isDead ? Quaternion.Euler(10f + (b % 7) * 2.5f, 0, 0) : Quaternion.identity;     // dead husks lean before they fall
+                    var m = Matrix4x4.TRS(up * (world.BaseR + g), EvoPlanet.FrameRotation(pp) * Quaternion.Euler(0, rot, 0) * lean, scale);
+                    Add(body, m, far); Add(fm, m, far);
+                    if (!isDead && full > 0.04f && body != null && (pp - camPos).sqrMagnitude < 8100f)
+                    {
+                        var bb = body.bounds;
+                        fruitSpots.Add(new FruitSpot { p = up * (world.BaseR + g), up = up, h = bb.max.y * scale.y,
+                                                       r = Mathf.Max(bb.extents.x * scale.x, bb.extents.z * scale.z) });
+                    }
+                    if (!isDead && !far && full > 0.65f && st != Style.Kelp)
+                        Add(FruitMesh(st, v, 4, lk, (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist), m);   // windfall under laden plants
+                    if (!isDead && body != null && (st == Style.Tree || st == Style.Nut) && (pp - camPos).sqrMagnitude < 40000f)
+                    {
+                        var bb = body.bounds;
+                        crowns.Add(new FruitSpot { p = up * (world.BaseR + g), up = up, h = bb.max.y * scale.y, r = Mathf.Max(bb.extents.x * scale.x, bb.extents.z * scale.z) });
+                    }
+                    drawn++;
+                    continue;
+                }
+                // the copy of the plant nearest the camera, plus neighbouring copies still in view (the world wraps)
+                float bx = p.x + W * Mathf.Round((target.x - p.x) / W), bz = p.y + W * Mathf.Round((target.z - p.y) / W);
+                for (int ox = -1; ox <= 1; ox++)
+                    for (int oz = -1; oz <= 1; oz++)
+                    {
+                        float X = bx + ox * W, Z = bz + oz * W;
+                        if (Mathf.Abs(X - target.x) > range || Mathf.Abs(Z - target.z) > range) continue;
+                        var m = Matrix4x4.TRS(new Vector3(X, g, Z), Quaternion.Euler(0, rot, 0), scale);
+                        Add(body, m); Add(fm, m);
+                        drawn++;
+                    }
+            }
+            // preview trees (editor tools): drawn like any L-tree, in fruit, at their spots
+            if (data.IsPlanet)
+                for (int i = 0; i < previewTrees.Count; i++)
+                {
+                    var (life, rot) = previewTrees[i];
+                    DrawLTree(-1 - i, life, i == 0 ? Style.Bush : Style.Tree, life.p, camPos, false, 1f, 0.5f, 1f, rot, world.HeightP(life.p), false);
+                }
+            // dams standing at this time
+            if (data.IsPlanet)
+            {
+                var dp = data.DamsAtP(tick);
+                if (dp != null)
+                    foreach (var d in dp)
+                    {
+                        if (d.fill < 0.2f) continue;
+                        var up = d.p.normalized;
+                        var tng = (d.t - Vector3.Dot(d.t, up) * up).normalized;      // along the stream: the logs lie across it
+                        var m = Matrix4x4.TRS(up * (world.BaseR + world.HeightP(d.p) - 0.15f), Quaternion.LookRotation(Vector3.Cross(tng, up), up),
+                                              Vector3.one * Mathf.Lerp(0.6f, 1f, d.fill));
+                        Add(damMesh, m);
+                    }
+            }
+            var dl = data.IsPlanet ? null : data.DamsAt(tick);
+            if (dl != null)
+                foreach (var d in dl)
+                {
+                    if (d.w < 0.2f) continue;
+                    float X = d.x + W * Mathf.Round((target.x - d.x) / W), Z = d.y + W * Mathf.Round((target.z - d.y) / W);
+                    // sim angle (x, y) -> Unity yaw; the logs lie across the stream
+                    var m = Matrix4x4.TRS(new Vector3(X, world.Height(d.x, d.y) - 0.15f, Z), Quaternion.Euler(0, -d.z * Mathf.Rad2Deg, 0),
+                                          Vector3.one * Mathf.Lerp(0.6f, 1f, d.w));
+                    Add(damMesh, m);
+                }
+            if (!draw) return;
+            Submit(batch, rp); Submit(batchFar, rpFar);
+        }
+
+        void Submit(Dictionary<Mesh, List<Matrix4x4>> bt, RenderParams p)
+        {
+            foreach (var kv in bt)
+            {
+                var l = kv.Value;
+                if (l.Count == 0) continue;
+                for (int s0 = 0; s0 < l.Count; s0 += chunk.Length)
+                {
+                    int n = Mathf.Min(chunk.Length, l.Count - s0);
+                    l.CopyTo(s0, chunk, 0, n);
+                    Graphics.RenderMeshInstanced(p, kv.Key, 0, chunk, n);
+                }
+            }
+        }
+    }
+}

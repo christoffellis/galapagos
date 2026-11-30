@@ -1,0 +1,1382 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace EvolutionReplay
+{
+    /// <summary>Draws every animal as its species' 3D creature with GPU instancing, and animates it:
+    /// faces where it walks (holds still when standing), legs step with distance walked,
+    /// wings flap in flight, swimmers bob at the surface.</summary>
+    public sealed class EvoCreatures
+    {
+        sealed class Part
+        {
+            public PartInfo info;
+            public Mesh mesh;
+            public Matrix4x4[] matrices = new Matrix4x4[256];
+            public Vector4[] recol = new Vector4[256];      // per instance: its own colour (EvoVertexLit _EvoRecol)
+            public int count;
+        }
+
+        // ------------------------------------------------------------ each animal in its own colour
+        // A species is built from its average genome, so every member would wear the average colour, and the whole
+        // species would change colour whenever the average drifts. Instead the shader recolours each animal from the
+        // colour the body was built in to the animal's own (its r, g, b genes, through the same palette rules): a hue
+        // turn, saturation and brightness scaled (_EvoRecol). Its colour then only changes between generations.
+        /// <summary>Each living animal's own colour genes (r, g, b) by id; filled by the director while a sim runs live.
+        /// Animals not in it wear their species' colour.</summary>
+        public readonly Dictionary<int, Vector3> ownColour = new Dictionary<int, Vector3>();
+        readonly Dictionary<int, Vector3> ownHsv = new Dictionary<int, Vector3>();          // id -> its palette main (h, s, v)
+        readonly Dictionary<float[], Vector3> builtHsv = new Dictionary<float[], Vector3>(); // built genome -> its main (h, s, v)
+        int iR = -1, iG = -1, iB = -1;
+        MaterialPropertyBlock[] mpbs = new MaterialPropertyBlock[0];
+        readonly Vector4[] recolBuf = new Vector4[1023];
+        static readonly int RecolId = Shader.PropertyToID("_EvoRecol");
+
+        static Vector3 MainHsv(float r, float g, float b)
+        {
+            var m = CreatureBuilder.MakePalette(r, g, b).main;           // linear, snapped to the world palette
+            var c = new Color(Mathf.LinearToGammaSpace(m.x), Mathf.LinearToGammaSpace(m.y), Mathf.LinearToGammaSpace(m.z));
+            Color.RGBToHSV(c, out float h, out float s, out float v);
+            return new Vector3(h, s, v);
+        }
+
+        /// <summary>The recolour for one animal drawn with a body built from `built` (x: hue turn, y: saturation
+        /// scale, z: brightness scale, w: amount; w = 0 leaves the built colour).</summary>
+        Vector4 Recolour(int id, float[] built)
+        {
+            if (built == null || iR < 0 || !ownColour.TryGetValue(id, out var own)) return Vector4.zero;
+            if (!ownHsv.TryGetValue(id, out var a)) { a = MainHsv(own.x, own.y, own.z); ownHsv[id] = a; }
+            if (!builtHsv.TryGetValue(built, out var b))
+            {
+                b = MainHsv(built[iR], built[iG], built[iB]);
+                if (builtHsv.Count > 512) builtHsv.Clear();
+                builtHsv[built] = b;
+            }
+            float dh = a.x - b.x; dh -= Mathf.Round(dh);
+            if (Mathf.Abs(dh) < 1e-3f && Mathf.Abs(a.y - b.y) < 1e-3f && Mathf.Abs(a.z - b.z) < 1e-3f) return Vector4.zero;
+            return new Vector4(dh, Mathf.Clamp(a.y / Mathf.Max(0.05f, b.y), 0.3f, 3f), Mathf.Clamp(a.z / Mathf.Max(0.05f, b.z), 0.3f, 3f), 1f);
+        }
+
+        /// <summary>Forget colours of animals no longer alive (call now and then).</summary>
+        public void PruneColours() { if (ownHsv.Count > ownColour.Count * 2 + 256) ownHsv.Clear(); }
+
+        /// <summary>One foot of a near animal, in world space: a planted foot stays put while the body walks or turns
+        /// over it; a lifted one swings from where it left the ground to where it will land.</summary>
+        struct Foot
+        {
+            public Vector3 plant, from;
+            public bool init, stance, fidget;
+        }
+
+        sealed class Pose
+        {
+            public float face, walk, lastSeen, bobPhase;
+            public float gait;                 // stride cycles walked: legs plant and push the body along
+            public float stepAmt;              // 0 standing .. 1 walking (eased, so legs settle when it stops)
+            public float flap, swim;           // wingbeat and swim-stroke phases (faster when going faster)
+            public float hop = -1f;            // 0..1 through a leap, -1 when not leaping
+            public float leafOpen, rootAmt, burrowAmt, frillAmt = 0.6f;
+            public float pitch, roll;          // leaning with the ground under it (eased)
+            public float fidgetT = -1f, fidget = -1f; // standing still: now and then one foot lifts and settles again
+            public int fidgetLeg;
+            public float cycle, run;           // ground covered per stride (lengthens at speed), 0 walk .. 1 run
+            public int ikSeen = -10;           // last draw its feet were placed (stale feet are put down afresh)
+            public Foot[] feet;                // near animals: where each foot is planted on the ground
+            public int act;                    // what it's doing (AnimalState.act), held a little past the last flag
+            public float actHold, actW, actTime, tgtAge = 99f, lean, lunge;
+            public Vector3 tgt;                // what its mouth is going for (world)
+            public bool hasTgt;
+            public bool inkSeen, birthFx, callSeen;
+        }
+
+        readonly ReplayData data;
+        readonly EvoWorld world;
+        readonly Material material;
+        readonly List<Part>[] parts, partsLo;
+
+        // ---- bodies built from genes on the fly (morph as the species evolves during the replay)
+        public readonly bool procedural;
+        readonly CreatureForge forge;
+        readonly float[][][] builtGenes;       // [species][lod] genome the current meshes were built from
+        readonly int[] nearCounts;
+        readonly float[] genomeTmp;
+        readonly List<CreatureForge.Result> finished = new List<CreatureForge.Result>();
+        int scanStart;
+        public int hiCells = 140;              // detail of close-up bodies: edges ~ creature size / hiCells (part mesher)
+        public int loCells = 40;               // distant bodies
+        public float morphStep = 0.02f;        // rebuild a species when any gene has moved this far
+        public float colourStep = 0.15f;       // ... or a colour gene this far (slow: colours shouldn't flicker)
+        public int maxBuilds = 4;              // builds running at once
+        public bool synchronous;               // wait for builds (batch-mode stills)
+        public int BuildsRunning => forge != null ? forge.Running : 0;
+        /// <summary>The part designs a species is drawn with (null for runs with prepared meshes).</summary>
+        public string DesignOf(int species) => forge != null && forge.designs.TryGetValue(species, out var d) ? d : null;
+        public string BuildStats => forge == null ? "prepared meshes" : $"bodies built {forge.built}, last {forge.lastBuildMs:0} ms, avg {forge.avgBuildMs:0} ms, building {forge.Running}";
+        readonly Dictionary<int, Pose> poses = new Dictionary<int, Pose>();
+        RenderParams rp;
+
+        public int highlightSpecies = -1;      // -1 = all
+        public readonly int[] visibleCounts;
+        public float turnRate = 5f;            // how fast animals turn toward where they walk (per second)
+        [Tooltip("How big animals are drawn against the world (1 = the size the forge builds them)")]
+        public float bodyScale = 0.5f;
+        public float legSwing = 26f;           // leg swing either side of straight down (degrees)
+        public float maxStridesPerSecond = 3.2f; // fast-forwarding: the gait never cycles faster than this (real time)
+        int drawCount;
+        float[] speciesLeg = new float[0];     // each species' longest leg (stride length comes from it)
+        public float lodDistance = 45f;        // beyond this, animals use the light mesh
+        public bool legIK = true;              // near animals bend their legs with IK: feet plant, swing in arcs, follow the ground
+        public float legHideDistance = 70f;    // beyond this, legs fold away and the body settles onto the ground
+        float[] speciesLegLen = new float[0];  // each species' longest leg as built (hip -> knee -> foot), for the step height
+        int[] speciesPairs = new int[0];       // leg pairs (sets the gait)
+        float[] speciesBodyMin = new float[0]; // how far the body's underside is above its feet (how far it settles without legs)
+
+        // ------------------------------------------------------------ personal bodies
+        // Every animal is drawn with its species' average body, so when the average drifts (or the species analysis
+        // regroups animals) everyone of that species changes look together. The animal you control (and the ones you're
+        // choosing between) is drawn from its own genes instead: a few extra body slots after the species, built by the
+        // same forge from one animal's genome (EvoPossession.Bodies). Its colour and parts stay its own.
+        public const int PersonalSlots = 4;
+        readonly int ns;                                   // species slots; personal ones follow
+        public int PersonalBase => ns;
+        float[][] personalGenes; int[] personalId, personalSeed; string[] personalName;
+
+        /// <summary>Draw this animal from its own genome in personal slot p (genes in data.geneNames order).</summary>
+        public void SetPersonal(int p, int animalId, float[] genes, int baseSpecies)
+        {
+            if (!procedural || p < 0 || p >= PersonalSlots) return;
+            int s = ns + p;
+            if (personalId[p] != animalId)
+            {
+                // someone else now: drop the old body (the species body stands in until the new one is built)
+                personalId[p] = animalId;
+                foreach (var list in new[] { parts, partsLo })
+                {
+                    foreach (var old in list[s]) if (Application.isPlaying) UnityEngine.Object.Destroy(old.mesh); else UnityEngine.Object.DestroyImmediate(old.mesh);
+                    list[s] = new List<Part>();
+                }
+                builtGenes[s][0] = builtGenes[s][1] = null;
+            }
+            Array.Copy(genes, personalGenes[p], Mathf.Min(genes.Length, personalGenes[p].Length));
+            var sp = baseSpecies >= 0 && baseSpecies < ns ? data.species[baseSpecies] : null;
+            personalSeed[p] = sp != null ? sp.seed : 1;                 // its lineage's design taste
+            personalName[p] = sp != null ? sp.name + " #" + animalId : "#" + animalId;
+        }
+
+        public bool PersonalReady(int p) => procedural && p >= 0 && p < PersonalSlots && personalId[p] >= 0
+                                            && (parts[ns + p].Count > 0 || partsLo[ns + p].Count > 0);
+
+        /// <summary>The genome a body slot is drawn from: the species' average now, or a personal animal's own.</summary>
+        bool GenomeFor(int s, float tick, float[] g)
+        {
+            if (s < ns) { data.GenomeAt(s, tick, g); return true; }
+            int p = s - ns;
+            if (personalGenes == null || personalId[p] < 0) return false;
+            Array.Copy(personalGenes[p], g, Mathf.Min(g.Length, personalGenes[p].Length));
+            return true;
+        }
+
+        public EvoCreatures(ReplayData data, EvoWorld world, Material material)
+        {
+            this.data = data; this.world = world; this.material = material;
+            ns = data.species.Count;
+            int total = ns + PersonalSlots;
+            parts = new List<Part>[total];
+            partsLo = new List<Part>[total];
+            for (int i = 0; i < total; i++) { parts[i] = new List<Part>(); partsLo[i] = new List<Part>(); }
+            visibleCounts = new int[total];
+            nearCounts = new int[total];
+            InitTraits();
+            procedural = data.HasGenomes;
+            if (procedural)
+            {
+                forge = new CreatureForge();
+                builtGenes = new float[total][][];
+                for (int i = 0; i < builtGenes.Length; i++) builtGenes[i] = new float[2][];
+                genomeTmp = new float[data.geneNames.Count];
+                personalGenes = new float[PersonalSlots][]; personalId = new int[PersonalSlots]; personalSeed = new int[PersonalSlots]; personalName = new string[PersonalSlots];
+                for (int p = 0; p < PersonalSlots; p++) { personalGenes[p] = new float[data.geneNames.Count]; personalId[p] = -1; }
+            }
+            else
+            foreach (var sp in data.species)
+            {
+                parts[sp.index] = LoadParts(sp.meshFile, sp.parts, sp.name);
+                var lo = LoadParts(sp.meshFileLo, sp.partsLo, sp.name + " lo");
+                partsLo[sp.index] = lo.Count > 0 ? lo : parts[sp.index];   // older runs: no light mesh
+            }
+            rp = new RenderParams(material)
+            {
+                shadowCastingMode = ShadowCastingMode.On,
+                receiveShadows = true,
+                worldBounds = new Bounds(Vector3.zero, Vector3.one * 100000f),
+            };
+        }
+
+        static List<Part> LoadParts(string file, List<PartInfo> infos, string name)
+        {
+            var list = new List<Part>();
+            if (file == null || !File.Exists(file)) return list;
+            byte[] bytes = File.ReadAllBytes(file);
+            int k = 0;
+            foreach (var p in infos)
+                list.Add(new Part { info = p, mesh = BuildMesh(bytes, p, $"{name} {p.kind} {k++}") });
+            return list;
+        }
+
+        static Mesh BuildMesh(byte[] b, PartInfo p, string name)
+        {
+            int nv = p.nv, nt = p.nt;
+            var v = new Vector3[nv]; var n = new Vector3[nv]; var c = new Color32[nv];
+            for (int i = 0; i < nv; i++)
+            {
+                int o = p.oPos + 12 * i;
+                v[i] = new Vector3(BitConverter.ToSingle(b, o), BitConverter.ToSingle(b, o + 4), BitConverter.ToSingle(b, o + 8));
+                o = p.oNrm + 4 * i;
+                n[i] = new Vector3((sbyte)b[o], (sbyte)b[o + 1], (sbyte)b[o + 2]) / 127f;
+                o = p.oCol + 4 * i;
+                c[i] = new Color32(b[o], b[o + 1], b[o + 2], b[o + 3]);   // rgb = sRGB albedo, a = glow
+            }
+            var t = new int[nt * 3];
+            Buffer.BlockCopy(b, p.oIdx, t, 0, nt * 12);
+            var m = new Mesh { name = name, indexFormat = nv > 65000 ? IndexFormat.UInt32 : IndexFormat.UInt16 };
+            m.SetVertices(v); m.SetNormals(n); m.SetColors(c); m.SetTriangles(t, 0);
+            m.RecalculateBounds();
+            return m;
+        }
+
+        Pose PoseFor(in AnimalState a, float now)
+        {
+            if (!poses.TryGetValue(a.id, out var p))
+            {
+                p = new Pose { face = a.moveHeading, walk = (a.id * 1.37f) % 6.28f, bobPhase = (a.id * 0.71f) % 6.28f };
+                poses[a.id] = p;
+            }
+            p.lastSeen = now;
+            return p;
+        }
+
+        /// <summary>Update poses (dtTicks = sim ticks advanced this frame, dt = real seconds) and draw.</summary>
+        public void Draw(List<AnimalState> animals, Vector3 cameraTarget, float tick, float dtTicks, float dt, Camera cam, bool submit = true)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (procedural) UpdateShapes(tick);
+            Array.Clear(visibleCounts, 0, visibleCounts.Length);
+            Array.Clear(nearCounts, 0, nearCounts.Length);
+            foreach (var list in parts) foreach (var p in list) p.count = 0;
+            foreach (var list in partsLo) foreach (var p in list) p.count = 0;
+            float cx = cameraTarget.x, cz = cameraTarget.z;
+            Vector3 camPos = cam != null ? cam.transform.position : cameraTarget;
+            float lod2 = lodDistance * lodDistance;
+            var up = Vector3.up;
+
+            // per-species genome right now (for things the replay doesn't record per animal: floating, gliding...)
+            for (int sp = 0; sp < spGenes.Length; sp++)
+                if (visibleCounts.Length > sp) SpeciesTraits(sp, tick);
+            float lightFlat = Mathf.Max(0f, Mathf.Sin(tick / EvoLighting.DayTicks * Mathf.PI * 2f));
+            moundCount = 0;
+            // each species' longest leg: one full stride (both swings) covers ~4 x leg x sin(swing)
+            if (speciesLeg.Length != parts.Length)
+            {
+                speciesLeg = new float[parts.Length]; speciesLegLen = new float[parts.Length];
+                speciesPairs = new int[parts.Length]; speciesBodyMin = new float[parts.Length];
+            }
+            for (int sp = 0; sp < parts.Length; sp++)
+            {
+                float L = 0f, LL = 0f, bmin = 0f; int legs = 0;
+                var pl = parts[sp].Count > 0 ? parts[sp] : partsLo[sp];
+                foreach (var p in pl)
+                {
+                    if (p.info.kind == "body") bmin = p.mesh.bounds.min.y;
+                    if (p.info.kind != "leg") continue;
+                    legs++;
+                    L = Mathf.Max(L, p.info.length);
+                    LL = Mathf.Max(LL, p.info.ik ? (p.info.knee - p.info.pivot).magnitude + (p.info.foot - p.info.knee).magnitude : p.info.length);
+                }
+                speciesLeg[sp] = L; speciesLegLen[sp] = LL; speciesPairs[sp] = (legs + 1) / 2;
+                speciesBodyMin[sp] = legs > 0 ? Mathf.Max(0f, bmin) : 0f;
+            }
+            float strideK = 4f * Mathf.Sin(legSwing * Mathf.Deg2Rad);
+
+            foreach (var a in animals)
+            {
+                if (a.species >= parts.Length) continue;
+                visibleCounts[a.species]++;
+                if (highlightSpecies >= 0 && a.species != highlightSpecies) continue;
+                if (parts[a.species].Count == 0 && partsLo[a.species].Count == 0) continue;
+                // from its death tick on, an animal is drawn by the death animation instead
+                int diedAt = data.DiedAt(a.id);
+                if (diedAt >= 0 && tick >= diedAt) continue;
+                var pose = PoseFor(a, now);
+                var tr = traits[a.species];
+                // where it stands: a local frame (east/up/north on the planet) and the ground there
+                var spot = world.SpotAt(a, cameraTarget);
+                float light = data.IsPlanet ? data.planet.Daylight(a.p, tick) : lightFlat;
+                // birth: newborns pop up from nothing (with a little sparkle)
+                float birthScale = bodyScale;
+                int bornAt = data.BornAt(a.id);
+                if (bornAt > 0 && tick - bornAt < BirthTicks)
+                {
+                    float u = Mathf.Clamp01((tick - bornAt) / BirthTicks);
+                    birthScale = bodyScale * Mathf.Max(0.05f, EaseOutBack(u));
+                    if (!pose.birthFx && u < 0.5f) { pose.birthFx = true; Spawn(FxBirth, world.At(spot, spot.ground + 0.3f * tr.S), tr.S, spot.q); }
+                }
+                // youngsters are small and grow up over their first YoungTicks (while they follow their parent)
+                if (bornAt > 0 && tick - bornAt < YoungTicks)
+                    birthScale *= Mathf.Lerp(0.55f, 1f, Smooth(0f, 1f, (tick - bornAt) / YoungTicks));
+                // alarm call: a ring of light spreads out from the caller
+                if (a.calling && !pose.callSeen) Spawn(FxCall, world.At(spot, spot.ground + 0.6f * tr.S), tr.S, spot.q);
+                pose.callSeen = a.calling;
+
+                // face the way it's walking; standing animals keep their facing instead of spinning
+                float turned = 0f;
+                if (a.moving)
+                {
+                    float d = Mathf.DeltaAngle(pose.face * Mathf.Rad2Deg, a.moveHeading * Mathf.Rad2Deg) * Mathf.Deg2Rad;
+                    turned = d * Mathf.Clamp01(dt * turnRate);
+                    pose.face += turned;
+                }
+                else if (pose.act != 0 && pose.hasTgt && pose.actW > 0.2f && !a.flying)
+                {
+                    // standing at its food, water or prey: turn to face it (stepping round as it turns)
+                    var dl = Quaternion.Inverse(spot.q) * (pose.tgt - world.At(spot, spot.ground));
+                    if (dl.x * dl.x + dl.z * dl.z > 0.01f)
+                    {
+                        float d = Mathf.DeltaAngle(pose.face * Mathf.Rad2Deg, Mathf.Atan2(dl.z, dl.x) * Mathf.Rad2Deg) * Mathf.Deg2Rad;
+                        if (Mathf.Abs(d) > 0.35f) { turned = d * Mathf.Clamp01(dt * turnRate * 0.6f); pose.face += turned; }
+                    }
+                }
+                float dist = a.speed * Mathf.Abs(dtTicks);
+                pose.walk += dist;
+                // the gait follows the ground covered: one cycle per stride, so feet plant instead of skating
+                // (turning on the spot steps too: the feet walk round the body)
+                float legL = speciesLeg[a.species] > 0.01f ? speciesLeg[a.species] * birthScale : 0.35f * traits[a.species].S;
+                float turnWalk = Mathf.Abs(turned) * legL * 1.2f;
+                // faster than the legs can cycle (the replay runs many ticks a second): lengthen the stride, up to what
+                // the legs can reach, so the feet keep planting; past that they slip a little
+                float baseCycle = Mathf.Max(0.05f, strideK * legL);
+                float reachLen = speciesLegLen[a.species] > 0f ? speciesLegLen[a.species] * birthScale : legL;
+                float maxCycle = Mathf.Max(baseCycle, 1.3f * reachLen / 0.4f);
+                float rate = dt > 0f ? (dist + turnWalk) / dt : 0f;
+                float wantCycle = Mathf.Clamp(rate / maxStridesPerSecond, baseCycle, maxCycle);
+                pose.cycle = pose.cycle <= 0f ? wantCycle : Mathf.Lerp(pose.cycle, wantCycle, Mathf.Clamp01(dt * 3f));
+                pose.gait += Mathf.Min((dist + turnWalk) / pose.cycle, maxStridesPerSecond * 1.25f * dt);
+                pose.run = Mathf.Max(Smooth(0.35f, 0.85f, Mathf.Clamp01(a.speed * 1.4f)), Smooth(1.05f, 1.8f, pose.cycle / baseCycle));
+                bool stepping = a.speed > 0.015f || (dt > 0f && Mathf.Abs(turned) / dt > 0.5f);
+                pose.stepAmt = Mathf.MoveTowards(pose.stepAmt, stepping ? 1f : 0f, dt * 3f);
+                pose.flap += dt * (a.flying ? 7f + 9f * Mathf.Clamp01(a.speed) : 0f);
+                pose.swim += dt * (2.5f + 7f * Mathf.Clamp01(a.speed * 2f));
+                pose.bobPhase += dt * 1.5f;
+
+                float ground = spot.ground;
+                float terrain = spot.terrain;
+                bool overWater = spot.wet;
+                bool floating = !a.flying && tr.floatHeight > 0f;            // big gas sac: hovers, even over water
+                bool swimming = !a.flying && !floating && overWater;
+                bool still = !a.moving && !a.flying;
+                float walkAmt = Mathf.Clamp01(a.speed * 1.4f);
+                float k = Mathf.Clamp01(dt * 2f);
+
+                // leap (jumping legs): a hop arc that plays whenever the replay says it leapt
+                if (a.leaping && pose.hop < 0f) pose.hop = 0f;
+                float hopH = 0f, hopPitch = 0f;
+                if (pose.hop >= 0f)
+                {
+                    pose.hop += Mathf.Max(Mathf.Abs(dtTicks) / 8f, dt / 0.55f);
+                    if (pose.hop >= 1f) pose.hop = -1f;
+                    else
+                    {
+                        hopH = Mathf.Sin(pose.hop * Mathf.PI) * (0.4f + 0.5f * tr.jump) * tr.S;
+                        hopPitch = Mathf.Cos(pose.hop * Mathf.PI) * 14f;
+                    }
+                }
+                // slow states, eased so nothing pops
+                pose.leafOpen = Mathf.Lerp(pose.leafOpen, still && light > 0.1f ? 1f : 0f, k * 0.6f);
+                pose.rootAmt = Mathf.Lerp(pose.rootAmt, still && !overWater ? 1f : 0.2f, k * (still ? 0.4f : 2f));
+                pose.burrowAmt = Mathf.Lerp(pose.burrowAmt, a.burrowed ? 1f : 0f, k * 0.8f);
+                pose.frillAmt = Mathf.Lerp(pose.frillAmt, 0.55f + 0.45f * walkAmt + (a.inked ? 0.4f : 0f), k * 1.5f);
+                if (a.inked && !pose.inkSeen) Spawn(FxInk, world.At(spot, ground + 0.4f * tr.S), tr.S, spot.q);
+                pose.inkSeen = a.inked;
+
+                float lift = a.flying ? ground + 3f + Mathf.Sin(pose.bobPhase) * 0.25f
+                           : floating ? Mathf.Max(terrain, spot.wet ? spot.surf : terrain) + tr.floatHeight + Mathf.Sin(pose.bobPhase * 0.9f) * 0.12f * tr.S
+                           : swimming ? ground + Mathf.Sin(pose.bobPhase * 1.3f) * 0.05f
+                           : ground + Mathf.Abs(Mathf.Sin(pose.gait * Mathf.PI * 2f)) * 0.05f * tr.S * pose.stepAmt;   // a lift each step
+                lift += hopH;
+                // sim heading: travel along (cos h, sin h) in (x, y) -> Unity (x, z); creature model faces +x
+                var rot = Quaternion.AngleAxis(-pose.face * Mathf.Rad2Deg, up);
+                if (swimming) rot *= Quaternion.AngleAxis(Mathf.Sin(pose.bobPhase) * 4f, Vector3.right);
+                if (floating) rot *= Quaternion.AngleAxis(Mathf.Sin(pose.bobPhase * 0.7f) * 3f, Vector3.right) * Quaternion.AngleAxis(Mathf.Sin(pose.bobPhase * 0.5f) * 2f, Vector3.forward);
+                if (hopH > 0f) rot *= Quaternion.AngleAxis(hopPitch, Vector3.forward);
+                var bodyPos = world.At(spot, lift);
+                bool near = (bodyPos - camPos).sqrMagnitude <= lod2;
+                // bioluminescence: a glowing animal lights its surroundings, faintly by day, strongly at night
+                if (iGlow >= 0 && iGlow < spGenes[a.species].Length)
+                {
+                    float gl = spGenes[a.species][iGlow];
+                    if (gl >= 0.1f)
+                    {
+                        float amt = Mathf.Min(1.5f, gl) * (0.15f + 0.85f * (1f - light)) * glowLightIntensity;
+                        var gp = world.At(spot, lift + 0.6f * tr.S);
+                        glowCands.Add(new GlowCand { d2 = (gp - camPos).sqrMagnitude, pos = new Vector4(gp.x, gp.y, gp.z, glowLightRadius * (0.6f + 0.6f * Mathf.Min(gl, 1.5f)) * tr.S),
+                                                     col = new Vector4(GlowColour.r * amt, GlowColour.g * amt, GlowColour.b * amt, 0) });
+                    }
+                }
+                if (near) nearCounts[a.species]++;
+                var list = near ? parts[a.species] : partsLo[a.species];
+                if (list.Count == 0) list = near ? partsLo[a.species] : parts[a.species];   // the other detail level until this one is built
+                var recol = Recolour(a.id, builtGenes[a.species][ReferenceEquals(list, parts[a.species]) ? 1 : 0]);
+                // burrowed: sink into the ground under a mound of earth
+                if (pose.burrowAmt > 0.02f)
+                {
+                    float top = list.Count > 0 && list[0].info.kind == "body" ? list[0].mesh.bounds.max.y * birthScale : 0.8f * tr.S;
+                    lift -= pose.burrowAmt * top * 0.8f;
+                    AddMound(Matrix4x4.TRS(world.At(spot, ground - 0.08f), spot.q * rot, new Vector3(0.95f, 0.32f * pose.burrowAmt, 0.7f) * top));
+                }
+                // far away the legs fold up into the body and it settles onto the ground (they would only flicker)
+                float camD = (bodyPos - camPos).magnitude;
+                float fold = speciesPairs[a.species] > 0 && legHideDistance > 0f ? Smooth(legHideDistance * 0.8f, legHideDistance, camD) : 0f;
+                bool onLand = !a.flying && !floating && !swimming && !a.burrowed;
+                if (onLand) lift -= fold * speciesBodyMin[a.species] * birthScale;
+                // what it's doing: eating from a plant, at a carcass, drinking, biting. Find what its mouth goes for
+                PartInfo headInfo = null;
+                bool flukes = false;
+                foreach (var p in list)
+                {
+                    if (p.info.kind == "head") headInfo = p.info;
+                    else if (p.info.kind == "tail" && p.info.upDown) flukes = true;
+                }
+                if (a.act != 0) { if (pose.act != a.act) { pose.act = a.act; pose.tgtAge = 99f; pose.actTime = 0f; } pose.actHold = a.act == 3 ? 2.5f : 0.9f; }
+                else if ((pose.actHold -= dt) <= 0f) pose.act = 0;
+                bool acting = pose.act != 0 && !a.flying && !a.burrowed && camD < legHideDistance * 1.2f && !(swimming && pose.act == 3);
+                if (acting && (pose.tgtAge += dt) > 0.4f)
+                {
+                    pose.tgtAge = 0f;
+                    pose.hasTgt = FindTarget(a, pose.act, spot, bodyPos, spot.q * rot * Vector3.right, tr, animals, cameraTarget, out pose.tgt);
+                }
+                pose.actW = Mathf.MoveTowards(pose.actW, acting && pose.hasTgt ? 1f : 0f, dt * 3f);
+                pose.actTime += dt;
+                // a low target (water, a carcass, fallen fruit) beyond what the neck can bend to: dip the front of the body
+                float wantLean = 0f;
+                if (headInfo != null && pose.actW > 0f && pose.hasTgt && onLand)
+                {
+                    var lt = Quaternion.Inverse(spot.q * rot) * (pose.tgt - world.At(spot, lift)) / Mathf.Max(0.05f, birthScale);
+                    Vector3 r0 = headInfo.foot - headInfo.pivot, r1 = lt - headInfo.pivot;
+                    float a0 = Mathf.Atan2(r0.y, new Vector2(r0.x, r0.z).magnitude), a1 = Mathf.Atan2(r1.y, new Vector2(r1.x, r1.z).magnitude);
+                    wantLean = Mathf.Clamp((a0 - a1) * Mathf.Rad2Deg - 40f, 0f, 22f) * pose.actW;
+                }
+                pose.lean = Mathf.Lerp(pose.lean, wantLean, Mathf.Clamp01(dt * 4f));
+                // a bite: the whole body lunges in with each snap
+                float snap = pose.act == 4 ? Mathf.Pow(Mathf.Max(0f, Mathf.Sin(pose.actTime * Mathf.PI * 2f * 1.6f)), 3f) : 0f;
+                pose.lunge = snap * pose.actW * 0.12f * tr.S;
+                // lean with the ground: nose up a slope, tilted across one (planet runs; eased so it never snaps)
+                float wantPitch = 0f, wantRoll = 0f;
+                if (onLand && data.IsPlanet && camD < legHideDistance * 1.5f)
+                {
+                    var fw = spot.q * rot * Vector3.right; var sdw = spot.q * rot * Vector3.forward;
+                    float hl = Mathf.Max(0.3f * bodyScale, speciesLeg[a.species] * birthScale * 0.9f + 0.25f * tr.S);
+                    var c0 = world.At(spot, spot.terrain);
+                    float gF = world.HeightP(c0 + fw * hl), gB = world.HeightP(c0 - fw * hl);
+                    float gR = world.HeightP(c0 + sdw * hl * 0.6f), gL = world.HeightP(c0 - sdw * hl * 0.6f);
+                    wantPitch = Mathf.Clamp(Mathf.Atan2(gF - gB, 2f * hl) * Mathf.Rad2Deg * 0.75f, -24f, 24f);
+                    wantRoll = Mathf.Clamp(-Mathf.Atan2(gR - gL, 1.2f * hl) * Mathf.Rad2Deg * 0.5f, -12f, 12f);
+                }
+                pose.pitch = Mathf.Lerp(pose.pitch, wantPitch, Mathf.Clamp01(dt * 6f));
+                pose.roll = Mathf.Lerp(pose.roll, wantRoll, Mathf.Clamp01(dt * 6f));
+                // a little sway over the stance leg as it walks
+                float sway = onLand ? Mathf.Sin(pose.gait * Mathf.PI * 2f) * 2.2f * pose.stepAmt * (1f - fold) : 0f;
+                // a fluked swimmer rocks its body against each beat of the tail (a dolphin kick)
+                float kick = swimming && flukes ? -Mathf.Sin(pose.swim) * 4f : 0f;
+                var bodyRot = spot.q * rot * Quaternion.AngleAxis(pose.pitch - pose.lean + kick, Vector3.forward) * Quaternion.AngleAxis(pose.roll + sway, Vector3.right);
+                var body = Matrix4x4.TRS(world.At(spot, lift) + spot.q * rot * Vector3.right * pose.lunge, bodyRot, Vector3.one * birthScale);
+
+                // standing still: now and then one foot lifts and settles (a weight shift), so a resting herd isn't frozen
+                if (onLand && pose.stepAmt < 0.05f && speciesPairs[a.species] > 0)
+                {
+                    if (pose.fidget >= 0f) { pose.fidget += dt / 0.45f; if (pose.fidget >= 1f) pose.fidget = -1f; }
+                    else if (pose.fidgetT < 0f) pose.fidgetT = 1.5f + Hash01(a.id, (int)(now * 3f)) * 5f;
+                    else if ((pose.fidgetT -= dt) < 0f) { pose.fidget = 0f; pose.fidgetLeg = (int)(Hash01(a.id * 7, (int)(now * 5f)) * 64f); }
+                }
+                else pose.fidget = -1f;
+
+                var ctx = new Ctx { a = a, pose = pose, tr = tr, walkAmt = walkAmt, swimming = swimming, floating = floating, still = still, light = light,
+                                    fold = fold, sp = a.species, cycle = pose.cycle / Mathf.Max(0.01f, birthScale) };
+                bool ik = legIK && near && onLand && fold <= 0f && hopH <= 0f;
+                if (ik)
+                {
+                    bodyInv = body.inverse;
+                    if (pose.feet == null) pose.feet = new Foot[16];
+                    if (pose.ikSeen < drawCount - 1) for (int f = 0; f < pose.feet.Length; f++) pose.feet[f].init = false;   // new up close, or scrubbed
+                    pose.ikSeen = drawCount;
+                }
+                if (headInfo != null)
+                {
+                    headInfo.shinLocal = HeadLocal(headInfo, ctx, body, a.id);
+                    headInfo.shinSet = true;
+                }
+                foreach (var p in list)
+                {
+                    var info = p.info;
+                    bool isLeg = info.kind == "leg" || info.kind == "shin";
+                    if (isLeg && fold >= 0.995f) continue;
+                    Matrix4x4 m = body;
+                    if (info.kind == "leg" && info.ik)
+                        m = body * (ik && !info.dangle ? LegIK(info, ctx, body, spot) : LegFK(info, ctx));
+                    else if (info.kind == "shin" && info.parent != null && info.parent.shinSet)
+                        m = body * info.parent.shinLocal;
+                    else if (info.kind == "head")
+                        m = info.shinSet ? body * info.shinLocal : body;
+                    else if (CreatureBuilder.IsChainSegment(info.kind))
+                    {   // a limb chain's segment turns at its joint, riding on the segment before (or the head)
+                        var onSeg = info.parent != null && info.parent.shinSet ? info.parent.shinLocal : Matrix4x4.identity;
+                        info.shinLocal = onSeg * Matrix4x4.Translate(info.pivot) * SegLocal(info, ctx) * Matrix4x4.Translate(-info.pivot);
+                        info.shinSet = true;
+                        m = body * info.shinLocal;
+                    }
+                    else if (info.hasPivot && info.kind != "body")
+                    {
+                        var on = info.parent != null && info.parent.kind == "head" && info.parent.shinSet ? info.parent.shinLocal : Matrix4x4.identity;
+                        m = body * on * Matrix4x4.Translate(info.pivot) * LimbLocal(info, ctx) * Matrix4x4.Translate(-info.pivot);
+                        if (info.kind == "leg" && fold > 0f) m *= FoldAt(info.pivot, fold);
+                    }
+                    if (p.count == p.matrices.Length) { Array.Resize(ref p.matrices, p.matrices.Length * 2); Array.Resize(ref p.recol, p.matrices.Length); }
+                    p.recol[p.count] = recol;
+                    p.matrices[p.count++] = m;
+                }
+                foreach (var p in list) if (p.info.kind == "leg" || p.info.kind == "head" || CreatureBuilder.IsChainSegment(p.info.kind)) p.info.shinSet = false;
+            }
+            drawCount++;
+            if (data.HasLife) DrawDying(tick, cameraTarget, camPos, lod2);
+            DrawEffects(dt, submit);
+            UploadGlow(camPos);
+
+            rp.camera = null;
+            if (submit)
+            {
+                Submit(parts);
+                Submit(partsLo);
+            }
+
+            // forget animals not seen for a while (keeps memory flat when scrubbing)
+            if (poses.Count > 30000)
+            {
+                var dead = new List<int>();
+                foreach (var kv in poses) if (now - kv.Value.lastSeen > 5f) dead.Add(kv.Key);
+                foreach (int id in dead) poses.Remove(id);
+            }
+        }
+
+        // ------------------------------------------------------------ morphing bodies
+        /// <summary>Swap in finished meshes, then start rebuilds for species whose genome has moved on.
+        /// Distant (light) bodies are kept up to date for every species on screen; detailed ones only
+        /// for species with animals near the camera.</summary>
+        void UpdateShapes(float tick)
+        {
+            for (int round = 0; round < (synchronous ? 3 : 1); round++)
+            {
+                Collect(false);
+                // personal bodies first (the one you control is always on screen), then the species round-robin
+                int total = ns + PersonalSlots;
+                for (int q = 0; q < total * 2 && forge.Running < maxBuilds; q++)
+                {
+                    int s = q < PersonalSlots * 2 ? ns + q / 2 : (scanStart + (q - PersonalSlots * 2) / 2) % ns, lod = q % 2;   // lod 0 = light, 1 = detailed
+                    if (s >= ns && q >= PersonalSlots * 2) continue;
+                    bool personal = s >= ns;
+                    bool wanted = lod == 0 ? (visibleCounts[s] > 0 || builtGenes[s][0] == null) : nearCounts[s] > 0 || (personal && visibleCounts[s] > 0);
+                    if (!wanted || forge.IsBuilding(s, lod)) continue;
+                    if (!GenomeFor(s, tick, genomeTmp)) continue;
+                    if (!NeedsRebuild(builtGenes[s][lod], genomeTmp)) continue;
+                    int seed = personal ? personalSeed[s - ns] : data.species[s].seed;
+                    string name = personal ? personalName[s - ns] : data.species[s].name;
+                    forge.Request(s, lod, genomeTmp, seed, lod == 1 ? hiCells : loCells, data.geneIndex, name);
+                    builtGenes[s][lod] = (float[])genomeTmp.Clone();   // claimed; replaced again by the result
+                }
+                scanStart = (scanStart + 1) % Mathf.Max(1, ns);
+                if (!synchronous) break;
+                Collect(true);
+            }
+        }
+
+        bool NeedsRebuild(float[] built, float[] now)
+        {
+            if (built == null) return true;
+            for (int i = 0; i < now.Length; i++)
+            {
+                float a = built[i], b = now[i];
+                bool colour = i == iR || i == iG || i == iB;
+                if (Mathf.Abs(a - b) > (colour ? colourStep : morphStep)) return true;
+            }
+            // counts that are rounded (legs, eyes) flip exactly when they cross .5
+            foreach (var n in new[] { "legs", "eyes" })
+                if (data.geneIndex.TryGetValue(n, out int k) && Mathf.Round(built[k]) != Mathf.Round(now[k])) return true;
+            return false;
+        }
+
+        void Collect(bool wait)
+        {
+            finished.Clear();
+            forge.Poll(finished, wait);
+            foreach (var r in finished)
+            {
+                var target = r.lod == 1 ? parts : partsLo;
+                // a personal body built for someone it no longer shows (swapped to another animal meanwhile): drop it
+                if (r.species >= ns && (personalId[r.species - ns] < 0 || NeedsRebuild(r.genes, personalGenes[r.species - ns])))
+                {
+                    foreach (var kv in r.parts) if (Application.isPlaying) UnityEngine.Object.Destroy(kv.Value); else UnityEngine.Object.DestroyImmediate(kv.Value);
+                    builtGenes[r.species][r.lod] = null;
+                    continue;
+                }
+                foreach (var old in target[r.species])
+                    if (Application.isPlaying) UnityEngine.Object.Destroy(old.mesh); else UnityEngine.Object.DestroyImmediate(old.mesh);
+                var list = new List<Part>(r.parts.Count);
+                foreach (var kv in r.parts) list.Add(new Part { info = kv.Key, mesh = kv.Value });
+                target[r.species] = list;
+                builtGenes[r.species][r.lod] = r.genes;
+            }
+        }
+
+        /// <summary>Build every species' bodies for this tick and wait (for stills).</summary>
+        public void Settle(float tick)
+        {
+            if (!procedural) return;
+            bool was = synchronous; synchronous = true;
+            UpdateShapes(tick);
+            synchronous = was;
+        }
+
+        public void Dispose()
+        {
+            forge?.Dispose();
+        }
+
+        public float limbMotion = 1f;          // scales the idle sway of tails, trunks, tentacles, antennae, claws, fins
+
+        struct Ctx
+        {
+            public AnimalState a;
+            public Pose pose;
+            public Traits tr;
+            public float walkAmt, light;
+            public bool swimming, floating, still;
+            public float fold, cycle;          // legs folded away (0..1); ground covered by one stride cycle
+            public int sp;
+        }
+
+        Matrix4x4 bodyInv;
+
+        /// <summary>What an animal's mouth goes for (world): the fruit on the nearest plant, the nearest carcass, the
+        /// water's edge, or the animal it's biting. Falls back to the ground just ahead (a carcass that has sunk away,
+        /// water on a flat run).</summary>
+        bool FindTarget(in AnimalState a, int act, in EvoWorld.Spot spot, Vector3 bodyPos, Vector3 fw, in Traits tr,
+                        List<AnimalState> animals, Vector3 camTarget, out Vector3 t)
+        {
+            float reach = 1.2f + 1.5f * tr.S;
+            t = Vector3.zero;
+            var up = data.IsPlanet ? bodyPos.normalized : Vector3.up;
+            if (act == 1)
+                return world.plants != null && world.plants.NearestFruit(bodyPos, reach + 2f, out t);
+            if (act == 2)
+            {
+                float best = (reach + 2f) * (reach + 2f); t = Vector3.zero; bool found = false;
+                foreach (var c in corpses) { float d2 = (c - bodyPos).sqrMagnitude; if (d2 < best) { best = d2; t = c + up * 0.12f * tr.S; found = true; } }
+                if (found) return true;
+            }
+            else if (act == 3 && data.IsPlanet)
+            {
+                // the water's edge: look round the animal, nearest first, starting straight ahead
+                var side = Vector3.Cross(up, fw).normalized;
+                foreach (float r in new[] { 0.8f, 1.6f, 2.6f, 3.6f })
+                    for (int q = 0; q < 8; q++)
+                    {
+                        float ang = (q % 2 == 0 ? 1 : -1) * ((q + 1) / 2) * Mathf.PI / 4f;
+                        var pq = bodyPos + (fw * Mathf.Cos(ang) + side * Mathf.Sin(ang)) * r * Mathf.Max(0.6f, tr.S);
+                        var sq = world.SpotAt(pq);
+                        if (sq.wet) { t = world.At(sq, sq.surf); return true; }
+                    }
+            }
+            else if (act == 4)
+            {
+                float best = (reach + 2f) * (reach + 2f); t = Vector3.zero; bool found = false;
+                foreach (var o in animals)
+                {
+                    if (o.id == a.id || o.species >= traits.Length) continue;
+                    var so = world.SpotAt(o, camTarget);
+                    var po = world.At(so, so.ground + 0.45f * traits[o.species].S);
+                    float d2 = (po - bodyPos).sqrMagnitude;
+                    if (d2 < best) { best = d2; t = po; found = true; }
+                }
+                if (found) return true;
+            }
+            // the ground just ahead
+            var g = bodyPos + fw * (0.6f * tr.S + 0.4f);
+            if (data.IsPlanet) t = g.normalized * (world.BaseR + world.HeightP(g));
+            else t = new Vector3(g.x, spot.ground, g.z);
+            return act == 2 || act == 3;
+        }
+
+        /// <summary>The head turning at the base of the neck: reaching for what it's eating, drinking or biting (with a
+        /// rhythm for each: nibbling, tearing, lapping, snapping), otherwise looking about when it stands and nodding
+        /// with its stride when it walks.</summary>
+        Matrix4x4 HeadLocal(PartInfo info, in Ctx c, in Matrix4x4 body, int id)
+        {
+            var pose = c.pose;
+            Vector3 N = info.pivot, M = info.foot;
+            float t = pose.bobPhase + (id % 97) * 0.37f, gp = pose.gait * Mathf.PI * 2f, k = limbMotion;
+            float still = 1f - pose.stepAmt;
+            var idle = Ax(Mathf.Sin(t * 0.37f) * 14f * still * k + Mathf.Sin(t * 1.3f) * 2f * k, Vector3.up)
+                     * Ax(Mathf.Sin(t * 0.53f + 1f) * 5f * still * k + Mathf.Sin(gp * 2f) * 3.5f * pose.stepAmt, Vector3.forward);
+            var q = idle;
+            if (pose.actW > 0.001f && pose.hasTgt)
+            {
+                var T = body.inverse.MultiplyPoint3x4(pose.tgt);
+                float tt = pose.actTime, amt = 1f;
+                Quaternion rhythm = Quaternion.identity;
+                switch (pose.act)
+                {
+                    case 1:   // nibbling at the fruit: little pecks and pulls
+                        amt = 0.88f + 0.12f * Mathf.Sin(tt * 7f);
+                        rhythm = Ax(Mathf.Sin(tt * 7f) * 4f, Vector3.forward) * Ax(Mathf.Sin(tt * 2.3f) * 5f, Vector3.up);
+                        break;
+                    case 2:   // tearing at a carcass: tug up and shake
+                        amt = 0.92f + 0.08f * Mathf.Sin(tt * 3f);
+                        rhythm = Ax(Mathf.Abs(Mathf.Sin(tt * 2.5f)) * 9f, Vector3.forward) * Ax(Mathf.Sin(tt * 9f) * 6f * Mathf.Abs(Mathf.Sin(tt * 2.5f)), Vector3.up);
+                        break;
+                    case 3:   // lapping at the water
+                        rhythm = Ax(Mathf.Sin(tt * 9f) * 2.5f, Vector3.forward);
+                        break;
+                    case 4:   // snapping: the head darts in with each bite
+                        amt = 0.3f + 0.7f * Mathf.Pow(Mathf.Max(0f, Mathf.Sin(tt * Mathf.PI * 2f * 1.6f)), 3f);
+                        break;
+                }
+                var aim = Quaternion.RotateTowards(Quaternion.identity, Quaternion.FromToRotation(M - N, T - N), 65f);
+                aim = Quaternion.Slerp(Quaternion.identity, aim, amt) * rhythm;
+                q = Quaternion.Slerp(idle, aim, pose.actW);
+            }
+            return Matrix4x4.Translate(N) * R(q) * Matrix4x4.Translate(-N);
+        }
+
+        static float Hash01(int a, int b)
+        {
+            unchecked { uint h = (uint)(a * 374761393 + b * 668265263); h = (h ^ (h >> 13)) * 1274126177u; return ((h ^ (h >> 16)) & 0xffffff) / 16777215f; }
+        }
+
+        /// <summary>Shrinks a leg toward its hip (folding away with distance).</summary>
+        static Matrix4x4 FoldAt(Vector3 pivot, float fold) =>
+            Matrix4x4.Translate(pivot) * Matrix4x4.Scale(Vector3.one * Mathf.Max(0.001f, 1f - fold)) * Matrix4x4.Translate(-pivot);
+
+        /// <summary>Where in its stride cycle (0..1) a leg is: a lateral-sequence walk for four legs that becomes a
+        /// trot as it speeds up, alternating tripods with a ripple running back for many legs, a plain alternation for two.</summary>
+        float GaitOffset(PartInfo info, in Ctx c, float run)
+        {
+            int sb = info.side > 0 ? 0 : 1, pairs = speciesPairs[c.sp], pr = info.pair;
+            if (pairs <= 1) return 0.5f * sb;
+            if (pairs == 2)
+            {
+                // walk: front-L 0, hind-R .25, front-R .5, hind-L .75; trot: the diagonals together
+                float walk = pr == 0 ? 0.5f * sb : (sb == 1 ? 0.25f : 0.75f);
+                float trot = ((pr + sb) % 2) * 0.5f;
+                return Mathf.Lerp(walk, trot, run);
+            }
+            return ((pr + sb) % 2) * 0.5f + pr * 0.07f * (1f - run);
+        }
+
+        /// <summary>Where a leg is in its stride: phase (0..1, planted while below duty), how far the planted foot travels
+        /// under the body (body space) and how high it lifts.</summary>
+        void Stride(PartInfo info, in Ctx c, out float ph, out float duty, out float D, out float lift)
+        {
+            var pose = c.pose;
+            float run = pose.run;
+            duty = Mathf.Lerp(0.66f, 0.4f, run);                          // share of the cycle each foot is planted
+            ph = pose.gait + GaitOffset(info, c, run);
+            ph -= Mathf.Floor(ph);
+            D = duty * c.cycle * pose.stepAmt;
+            float legLen = speciesLegLen[c.sp] > 0f ? speciesLegLen[c.sp] : info.length;
+            lift = (0.16f + 0.14f * run) * legLen * pose.stepAmt;
+        }
+
+        /// <summary>The light (distant) leg: the thigh swings at the hip, the shin bends back as the foot lifts.</summary>
+        Matrix4x4 LegFK(PartInfo info, in Ctx c)
+        {
+            var thigh = Matrix4x4.Translate(info.pivot) * LimbLocal(info, c) * Matrix4x4.Translate(-info.pivot);
+            if (c.fold > 0f) thigh *= FoldAt(info.pivot, c.fold);
+            float bend;
+            if (c.swimming) bend = -15f - 15f * Mathf.Sin(c.pose.swim + info.phase + 1.2f);
+            else if (c.a.flying || c.floating || c.a.burrowed) bend = -35f;                // tucked
+            else bend = -28f * Mathf.Max(0f, Mathf.Sin(c.pose.gait * Mathf.PI * 2f + info.phase + 1.2f)) * c.pose.stepAmt;
+            info.shinLocal = thigh * Matrix4x4.Translate(info.knee) * R(Ax(bend, Vector3.forward)) * Matrix4x4.Translate(-info.knee);
+            info.shinSet = true;
+            return thigh;
+        }
+
+        /// <summary>The near leg, by two-bone IK: the foot goes where the stride puts it, on the ground under it
+        /// (planet runs follow the terrain foot by foot), and hip and knee turn to reach it. The knee keeps bending
+        /// the way it was built (forward, back, or high like an insect's).</summary>
+        Matrix4x4 LegIK(PartInfo info, in Ctx c, in Matrix4x4 body, in EvoWorld.Spot spot)
+        {
+            Vector3 H = info.pivot, K = info.knee, F = info.foot;
+            float a = (K - H).magnitude, b = (F - K).magnitude;
+            if (a < 1e-4f || b < 1e-4f) return LegFK(info, c);
+            var pose = c.pose;
+            int li = info.pair * 2 + (info.side > 0 ? 0 : 1);
+            if (li >= pose.feet.Length) return LegFK(info, c);
+            ref var ft = ref pose.feet[li];
+            Stride(info, c, out float ph, out float duty, out float D, out float liftH);
+            float s = body.lossyScale.x;
+            float legLen = (a + b) * s;
+            var sp = spot; var bm = body;
+            // a body-space spot (x forward, z out) on the ground under it, raised by the foot's own height
+            Vector3 Ground(float x, float z, float above)
+            {
+                var w = bm.MultiplyPoint3x4(new Vector3(x, 0f, z));
+                if (data.IsPlanet) { var up = w.normalized; return up * (world.BaseR + world.HeightP(w) + above); }
+                return new Vector3(w.x, sp.ground + above, w.z);
+            }
+            Vector3 Up(Vector3 w) => data.IsPlanet ? w.normalized : Vector3.up;
+            Vector3 footW;
+            int pairs2 = Mathf.Max(1, speciesPairs[c.sp] * 2);
+            bool fidgetMe = pose.fidget >= 0f && pose.fidgetLeg % pairs2 == li;
+            if (ph < duty && !fidgetMe)
+            {
+                // planted: the foot stays where it came down, however the body moves or turns above it
+                var ideal = Ground(F.x + D * (0.5f - ph / duty), F.z, F.y * s);
+                if (!ft.init || !ft.stance) ft.plant = ideal;
+                // dragged further than the leg can follow (very fast replay, a jump in position): let it slip along
+                var off = ft.plant - ideal;
+                if (off.magnitude > 0.9f * legLen) ft.plant = ideal + off.normalized * 0.9f * legLen;
+                // standing and twisted out of place by a turn: step it back under the body
+                if (pose.stepAmt < 0.05f && pose.fidget < 0f && off.magnitude > 0.3f * legLen)
+                {
+                    pose.fidget = 0f; pose.fidgetLeg = li; pose.fidgetT = 1f + Hash01(li, drawCount) * 3f;
+                }
+                ft.stance = true; ft.fidget = false;
+                footW = ft.plant;
+            }
+            else if (fidgetMe)
+            {
+                // a single step on the spot: lift, move back under the hip, set down
+                if (!ft.fidget) { ft.from = ft.init ? ft.plant : Ground(F.x, F.z, F.y * s); ft.fidget = true; }
+                var home = Ground(F.x, F.z, F.y * s);
+                float u = Mathf.Clamp01(pose.fidget), e = u * u * (3f - 2f * u);
+                footW = Vector3.Lerp(ft.from, home, e) + Up(home) * (Mathf.Sin(u * Mathf.PI) * 0.14f * legLen);
+                ft.plant = home; ft.stance = true;
+            }
+            else
+            {
+                // lifted: swing from where it left the ground to where it will land (which follows a turn as it happens)
+                var land = Ground(F.x + D * 0.5f, F.z, F.y * s);
+                if (!ft.init) ft.from = land;
+                else if (ft.stance) ft.from = ft.plant;
+                ft.stance = false; ft.fidget = false;
+                float u = (ph - duty) / (1f - duty), e = u * u * (3f - 2f * u);
+                footW = Vector3.Lerp(ft.from, land, e) + Up(land) * (Mathf.Sin(u * Mathf.PI) * liftH * s);
+                ft.plant = land;
+            }
+            ft.init = true;
+            var T = bodyInv.MultiplyPoint3x4(footW);
+            // two bones: hip -> knee (a), knee -> foot (b)
+            var dv = T - H;
+            float d = Mathf.Clamp(dv.magnitude, Mathf.Abs(a - b) + 1e-3f, (a + b) * 0.999f);
+            var u0 = (F - H).normalized;
+            var u1 = dv.sqrMagnitude > 1e-8f ? dv.normalized : u0;
+            T = H + u1 * d;
+            var p0 = (K - H) - u0 * Vector3.Dot(K - H, u0);
+            if (p0.sqrMagnitude < 1e-8f) p0 = Vector3.right - u0 * Vector3.Dot(Vector3.right, u0);
+            p0.Normalize();
+            var q = Quaternion.FromToRotation(u0, u1);
+            var p1 = q * p0; p1 = (p1 - u1 * Vector3.Dot(p1, u1)).normalized;
+            float cosA = Mathf.Clamp((a * a + d * d - b * b) / (2f * a * d), -1f, 1f);
+            var K1 = H + u1 * (a * cosA) + p1 * (a * Mathf.Sqrt(1f - cosA * cosA));
+            var n0 = Vector3.Cross(u0, p0); var n1 = Vector3.Cross(u1, p1);
+            var rt = Quaternion.LookRotation((K1 - H).normalized, n1) * Quaternion.Inverse(Quaternion.LookRotation((K - H).normalized, n0));
+            var rs = Quaternion.LookRotation((T - K1).normalized, n1) * Quaternion.Inverse(Quaternion.LookRotation((F - K).normalized, n0));
+            info.shinLocal = Matrix4x4.Translate(K1) * R(rs) * Matrix4x4.Translate(-K);
+            info.shinSet = true;
+            return Matrix4x4.Translate(H) * R(rt) * Matrix4x4.Translate(-H);
+        }
+
+        static Matrix4x4 R(Quaternion q) => Matrix4x4.Rotate(q);
+        static Quaternion Ax(float deg, Vector3 axis) => Quaternion.AngleAxis(deg, axis);
+
+        /// <summary>One segment of a limb chain about its joint (info.pair = which segment): a tail sends a wave down its
+        /// length (a sculling beat when swimming), a head chain sways and twitches, an arm is held ready and rises and
+        /// falls with the stride, its later joints flexing a little.</summary>
+        Matrix4x4 SegLocal(PartInfo info, in Ctx c)
+        {
+            var pose = c.pose; float t = pose.bobPhase, ph = info.phase, k = limbMotion, w = pose.stepAmt, s = info.pair;
+            float gp = pose.gait * Mathf.PI * 2f;
+            switch (info.kind)
+            {
+                case "segtail":
+                {
+                    float a = c.swimming ? Mathf.Sin(pose.swim - s * 0.8f) * 11f
+                            : Mathf.Sin(t * 1.6f - s * 0.7f) * 4f * (1f - w) + Mathf.Sin(gp - s * 0.7f) * 6f * w;
+                    return R(Ax(a * k, Vector3.up) * Ax((Mathf.Sin(t * 0.9f - s * 0.5f) * 2f + (pose.hop >= 0 && s == 0 ? -14f * Mathf.Sin(pose.hop * Mathf.PI) : 0f)) * k, Vector3.forward));
+                }
+                case "seghead":
+                    return R(Ax(Mathf.Sin(t * 1.3f + ph + s * 0.6f) * 5f * k, Vector3.forward)
+                           * Ax(Mathf.Sin(t * 0.9f + ph * 1.3f + s * 0.4f) * 4f * info.side * k, Vector3.up));
+                default:
+                {
+                    float lift = s == 0 ? Mathf.Sin(t * 0.9f + ph) * 5f * (1f - w) + Mathf.Sin(gp + ph) * 7f * w
+                               : Mathf.Sin(t * 1.1f + ph + s) * 4f;
+                    return R(Ax(lift * k, Vector3.forward) * Ax(Mathf.Sin(t * 0.6f + ph) * 3f * info.side * k, Vector3.up));
+                }
+            }
+        }
+
+        /// <summary>Local motion of a limb about its pivot. Model axes: +x forward, +y up, +z side.
+        /// Rotations about up = sway sideways, about forward(z) = lift/drop, about right(x) = roll out.</summary>
+        Matrix4x4 LimbLocal(PartInfo info, in Ctx c)
+        {
+            var pose = c.pose; float t = pose.bobPhase, ph = info.phase, sd = info.side, k = limbMotion, w = pose.stepAmt;
+            float gp = pose.gait * Mathf.PI * 2f;      // gait phase: everything that moves with the stride uses it
+            float sw = c.swimming ? 2f : 1f;
+            switch (info.kind)
+            {
+                case "leg":
+                {
+                    float swing;
+                    if (c.swimming) swing = Mathf.Sin(pose.swim + ph) * 20f;                   // paddling, faster when swimming faster
+                    else if (c.floating) swing = Mathf.Sin(t * 1.1f + ph) * 7f + 6f;           // dangling under a gas sac
+                    else if (c.a.burrowed) swing = 25f;                                        // tucked in
+                    else swing = Mathf.Sin(gp + ph) * legSwing * w;
+                    return R(Ax(swing, Vector3.forward));
+                }
+                case "wing":
+                {
+                    float flap;
+                    if (c.a.flying) flap = Mathf.Sin(pose.flap) * 40f;                         // beats faster at speed
+                    else if (c.tr.glider && w > 0.3f) flap = Mathf.Lerp(-12f, 22f, w) + Mathf.Sin(t * 7f) * 5f * w;   // small wings glide while it runs
+                    else flap = -12f + Mathf.Sin(t * 0.8f) * 2f;
+                    return R(Ax(flap * sd, Vector3.right));
+                }
+                case "tail" when info.upDown:   // horizontal flukes: a slow lift and dip, an up-and-down beat when swimming
+                    return R(Ax(Mathf.Sin(t * 0.9f) * 3f * k, Vector3.up)
+                           * Ax((c.swimming ? Mathf.Sin(pose.swim) * 20f : Mathf.Sin(t * 1.6f) * 4f * (1f - w) + Mathf.Sin(gp) * 6f * w) * k
+                                + (pose.hop >= 0 ? -18f * Mathf.Sin(pose.hop * Mathf.PI) : 0f), Vector3.forward));
+                case "tail":       // lazy side-to-side, livelier when walking, a sculling beat when swimming
+                    return R(Ax((c.swimming ? Mathf.Sin(pose.swim) * 14f : Mathf.Sin(t * 1.6f) * 5f * (1f - w) + Mathf.Sin(gp) * 9f * w) * k, Vector3.up)
+                           * Ax(Mathf.Sin(t * 0.9f) * 3f * k + (pose.hop >= 0 ? -18f * Mathf.Sin(pose.hop * Mathf.PI) : 0f), Vector3.forward));
+                case "trunk":      // slow swing and curl
+                    return R(Ax(Mathf.Sin(t * 0.8f) * 6f * k, Vector3.up) * Ax(Mathf.Sin(t * 1.1f + 0.7f) * 7f * k, Vector3.forward));
+                case "tentacle":   // each one writhes on its own phase
+                    return R(Ax(Mathf.Sin(t * 1.7f * sw + ph) * 10f * sw * k, Vector3.forward) * Ax(Mathf.Sin(t * 1.25f + ph * 1.7f) * 8f * sd * k, Vector3.right));
+                case "antenna":    // quick little twitches
+                    return R(Ax(Mathf.Sin(t * 2.6f + ph) * 6f * sd * k, Vector3.right)
+                           * Ax((Mathf.Sin(t * 1.9f + ph) + 0.5f * Mathf.Sin(t * 5.3f + ph)) * 4f * k, Vector3.forward));
+                case "claw":       // held ready, rising and falling a little (more with each step)
+                    return R(Ax((Mathf.Sin(t * 0.9f + ph) * 5f * (1f - w) + Mathf.Sin(gp + ph) * 7f * w) * k, Vector3.forward)
+                           * Ax(Mathf.Sin(t * 0.6f + ph) * 4f * sd * k, Vector3.up));
+                case "fin":        // gentle fanning on land, paddling strokes in water
+                    return R(Ax((c.swimming ? Mathf.Sin(pose.swim) * 25f : Mathf.Sin(t * 1.8f) * 7f) * sd * k, Vector3.right));
+                case "stalk":      // eyes on stalks look around
+                    return R(Ax(Mathf.Sin(t * 1.4f + ph) * 9f * k, Vector3.forward) * Ax(Mathf.Sin(t * 1.05f + ph * 1.3f) * 8f * sd * k, Vector3.right)
+                           * Ax(Mathf.Sin(t * 0.6f + ph) * 12f * k, Vector3.up));
+                case "ear":        // slow turning, with a quick flick now and then
+                {
+                    float flick = Mathf.Max(0f, Mathf.Sin(t * 0.45f + ph * 3.1f) - 0.93f) * 300f;
+                    return R(Ax((Mathf.Sin(t * 0.7f + ph) * 7f + flick) * sd * k, Vector3.right) * Ax(Mathf.Sin(t * 0.5f + ph) * 10f * k, Vector3.up));
+                }
+                case "leaf":       // spread to the sun when standing still in daylight, sway in the breeze
+                {
+                    var radial = new Vector3(Mathf.Cos(ph), 0f, Mathf.Sin(ph));
+                    var axis = Vector3.Cross(Vector3.up, radial);
+                    float open = pose.leafOpen * 28f - (1f - pose.leafOpen) * 10f * w;
+                    return R(Ax(open + Mathf.Sin(t * 1.2f + ph * 2f) * 4f * k, axis));
+                }
+                case "sac":        // breathing pulse; deeper while floating
+                {
+                    float s = 1f + Mathf.Sin(t * (c.floating ? 1.0f : 1.4f)) * (c.floating ? 0.08f : 0.04f) * k;
+                    return Matrix4x4.Scale(new Vector3(s, s * 1.03f, s));
+                }
+                case "dig":        // scrape at the ground while standing still on land, tucked when burrowed
+                {
+                    float ang = c.a.burrowed ? 20f
+                              : c.still && !c.swimming ? Mathf.Sin(t * 7f + ph) * 22f + 8f
+                              : Mathf.Sin(gp + ph) * 12f * w;
+                    return R(Ax(ang * k, Vector3.forward));
+                }
+                case "jumpleg":    // kick out through a leap; small idle shift otherwise
+                {
+                    float ang = pose.hop >= 0 ? -55f * Mathf.Sin(pose.hop * Mathf.PI) : Mathf.Sin(gp) * 8f * w + Mathf.Sin(t * 0.7f) * 2f;
+                    return R(Ax(ang, Vector3.forward));
+                }
+                case "filter":     // jaw opens and sieves in water, barely moves on land
+                {
+                    float ang = c.swimming || (c.floating && c.a.speed > 0) ? -(8f + 7f * (0.5f + 0.5f * Mathf.Sin(t * 1.6f))) : -1.5f * (0.5f + 0.5f * Mathf.Sin(t * 0.7f));
+                    return R(Ax(ang * k, Vector3.forward));
+                }
+                case "frill":      // folded at rest, flares open when it runs (or squirts ink), flutters
+                {
+                    float s = Mathf.Clamp(pose.frillAmt, 0.4f, 1.2f) + Mathf.Sin(t * 3.1f) * 0.02f * k;
+                    return Matrix4x4.Scale(new Vector3(1f, s, s));
+                }
+                case "eggs":       // the clutch jiggles as it walks
+                {
+                    float s = 1f + Mathf.Sin(t * 2.2f) * 0.02f * k;
+                    return R(Ax(Mathf.Sin(gp) * 4f * w + Mathf.Sin(t * 1.3f) * 1.5f, Vector3.right)) * Matrix4x4.Scale(Vector3.one * s);
+                }
+                case "roots":      // reach into the ground when it stands still, pull up when it walks
+                {
+                    float r = Mathf.Clamp01(pose.rootAmt);
+                    return R(Ax(Mathf.Sin(t * 1.5f) * 4f * (1f - r) * k, Vector3.right)) * Matrix4x4.Scale(new Vector3(1f, 0.25f + 0.8f * r, 1f));
+                }
+                default:
+                    return Matrix4x4.identity;
+            }
+        }
+
+        // ------------------------------------------------------------ per-species traits
+        struct Traits
+        {
+            public float S, floatHeight, jump;
+            public bool glider;
+        }
+
+        float[][] spGenes;
+        Traits[] traits;
+        int iSize = -1, iGas = -1, iWings = -1, iJump = -1, iGlow = -1;
+
+        // ------------------------------------------------------------ glow lights (bioluminescence, alarm calls)
+        // Up to MaxGlow small lights, nearest the camera first, uploaded as shader globals (EvoGlowLights.hlsl):
+        // glowing animals light their surroundings (most at night), alarm calls throw out a quick warm flash.
+        const int MaxGlow = 64;
+        public float glowLightRadius = 5f, glowLightIntensity = 1.4f, callFlashIntensity = 2.2f;
+        readonly Vector4[] glowPos = new Vector4[MaxGlow], glowCol = new Vector4[MaxGlow];
+        struct GlowCand { public float d2; public Vector4 pos, col; }
+        readonly List<GlowCand> glowCands = new List<GlowCand>(256);
+        static readonly int GlowPosId = Shader.PropertyToID("_EvoGlowPos"), GlowColId = Shader.PropertyToID("_EvoGlowCol"),
+                            GlowCountId = Shader.PropertyToID("_EvoGlowCount");
+        static readonly Color GlowColour = EvoPalette.Get(18), CallColour = EvoPalette.Get(17);
+
+        /// <summary>The globe bend (EvoCurve.hlsl) applied to a world point, so lights and picking match the drawing.</summary>
+        public static Vector3 Curved(Vector3 p)
+        {
+            float k = Shader.GetGlobalFloat("_EvoCurve");
+            if (k <= 0f) return p;
+            Vector4 c = Shader.GetGlobalVector("_EvoCurveCenter");
+            float dx = p.x - c.x, dz = p.z - c.z;
+            p.y -= (dx * dx + dz * dz) * k;
+            return p;
+        }
+
+        void UploadGlow(Vector3 camPos)
+        {
+            // alarm calls: a bright flash that fades through the ring effect
+            foreach (var p in puffs)
+            {
+                if (p.kind != FxCall) continue;
+                float u = Mathf.Clamp01(p.age / FxLife[FxCall]);
+                float f = (1f - u) * (1f - u) * callFlashIntensity;
+                glowCands.Add(new GlowCand { d2 = (p.pos - camPos).sqrMagnitude * 0.5f, pos = new Vector4(p.pos.x, p.pos.y, p.pos.z, 7f * p.size),
+                                             col = new Vector4(CallColour.r * f, CallColour.g * f, CallColour.b * f, 0) });
+            }
+            glowCands.Sort((x, y) => x.d2.CompareTo(y.d2));
+            int n = Mathf.Min(MaxGlow, glowCands.Count);
+            for (int i = 0; i < n; i++)
+            {
+                var gp = glowCands[i].pos; var cp = Curved(new Vector3(gp.x, gp.y, gp.z));
+                glowPos[i] = new Vector4(cp.x, cp.y, cp.z, gp.w); glowCol[i] = glowCands[i].col;
+            }
+            for (int i = n; i < MaxGlow; i++) { glowPos[i] = Vector4.zero; glowCol[i] = Vector4.zero; }
+            Shader.SetGlobalVectorArray(GlowPosId, glowPos);
+            Shader.SetGlobalVectorArray(GlowColId, glowCol);
+            Shader.SetGlobalFloat(GlowCountId, n);
+            glowCands.Clear();
+        }
+
+        void InitTraits()
+        {
+            int total = data.species.Count + PersonalSlots;
+            spGenes = new float[total][];
+            traits = new Traits[total];
+            for (int i = 0; i < total; i++) spGenes[i] = new float[data.geneNames.Count];
+            data.geneIndex.TryGetValue("size", out iSize); data.geneIndex.TryGetValue("gas_sac", out iGas);
+            data.geneIndex.TryGetValue("wings", out iWings); data.geneIndex.TryGetValue("jump_legs", out iJump);
+            if (!data.geneIndex.TryGetValue("glow", out iGlow)) iGlow = -1;
+            if (!data.geneIndex.ContainsKey("size")) iSize = -1;
+            if (!data.geneIndex.ContainsKey("gas_sac")) iGas = -1;
+            if (!data.geneIndex.ContainsKey("wings")) iWings = -1;
+            if (!data.geneIndex.ContainsKey("jump_legs")) iJump = -1;
+            if (!data.geneIndex.TryGetValue("r", out iR) || !data.geneIndex.TryGetValue("g", out iG) || !data.geneIndex.TryGetValue("b", out iB)) iR = iG = iB = -1;
+        }
+
+        void SpeciesTraits(int s, float tick)
+        {
+            var g = spGenes[s];
+            if (!GenomeFor(s, tick, g)) return;
+            float G(int i) => i >= 0 && i < g.Length ? g[i] : 0f;
+            float S = Mathf.Pow(Mathf.Max(0.3f, iSize >= 0 ? G(iSize) : 1f), 0.6f) * bodyScale;
+            float gas = G(iGas), wings = G(iWings);
+            traits[s] = new Traits
+            {
+                S = S,
+                floatHeight = gas >= 1f ? Mathf.Clamp((gas - 0.8f) * 0.6f, 0.1f, 1.2f) * S : 0f,   // matches GAS_FLOAT in the sim
+                glider = wings > 0.05f && wings < 0.7f,                                        // below WING_FLIGHT (0.7): glides
+                jump = G(iJump),
+            };
+        }
+
+        // ------------------------------------------------------------ effects: burrow mounds and ink clouds
+        Mesh moundMesh;
+        Matrix4x4[] moundMatrices = new Matrix4x4[64];
+        int moundCount;
+        const int FxInk = 0, FxBlood = 1, FxDust = 2, FxSpirit = 3, FxBirth = 4, FxCall = 5, FxKinds = 6;
+        static readonly float[] FxLife = { 1.6f, 0.9f, 1.4f, 2.2f, 0.8f, 1.1f };
+        public const float YoungTicks = 500f;     // the sim's YOUNG
+        struct Puff { public Vector3 pos; public float age, size; public int kind; public Quaternion q; }   // q: local frame (up = q * y)
+        readonly List<Puff> puffs = new List<Puff>();
+        readonly Matrix4x4[][] fxMatrices = new Matrix4x4[FxKinds][];
+        readonly int[] fxCount = new int[FxKinds];
+        Mesh[] fxMesh;
+
+        static Mesh FlatMesh(Prim p, Color c0, Color c1, float lowerCut, int seed)
+        {
+            var rng = new System.Random(seed);
+            var v = new List<Vector3>(); var n = new List<Vector3>(); var c = new List<Color32>(); var t = new List<int>();
+            for (int i = 0; i < p.t.Length; i += 3)
+            {
+                Vector3 a = p.v[p.t[i]], b = p.v[p.t[i + 1]], cc = p.v[p.t[i + 2]];
+                if ((a.y + b.y + cc.y) / 3f < lowerCut) continue;
+                var nn = Vector3.Cross(b - a, cc - a).normalized;
+                Color32 col = Color.Lerp(c0, c1, (float)rng.NextDouble());
+                int o = v.Count;
+                v.Add(a); v.Add(b); v.Add(cc); n.Add(nn); n.Add(nn); n.Add(nn); c.Add(col); c.Add(col); c.Add(col);
+                t.Add(o); t.Add(o + 1); t.Add(o + 2);
+            }
+            var m = new Mesh();
+            m.SetVertices(v); m.SetNormals(n); m.SetColors(c); m.SetTriangles(t, 0); m.RecalculateBounds();
+            return m;
+        }
+
+        void AddMound(Matrix4x4 m)
+        {
+            if (moundCount == moundMatrices.Length) Array.Resize(ref moundMatrices, moundCount * 2);
+            moundMatrices[moundCount++] = m;
+        }
+
+        void Spawn(int kind, Vector3 pos, float size) => Spawn(kind, pos, size, Quaternion.identity);
+
+        void Spawn(int kind, Vector3 pos, float size, Quaternion q)
+        {
+            if (puffs.Count < 600) puffs.Add(new Puff { pos = pos, age = 0f, size = size, kind = kind, q = q });
+        }
+
+        void AddFx(int kind, Matrix4x4 m)
+        {
+            if (fxMatrices[kind] == null) fxMatrices[kind] = new Matrix4x4[64];
+            if (fxCount[kind] == fxMatrices[kind].Length) Array.Resize(ref fxMatrices[kind], fxCount[kind] * 2);
+            fxMatrices[kind][fxCount[kind]++] = m;
+        }
+
+        // ------------------------------------------------------------ birth and death
+        const float BirthTicks = 40f;
+        const int KillTicks = 50, NaturalTicks = 90;
+        readonly HashSet<int> deathFx = new HashSet<int>();
+
+        static float EaseOutBack(float u)
+        {
+            const float c1 = 1.70158f, c3 = c1 + 1f;
+            return 1f + c3 * Mathf.Pow(u - 1f, 3) + c1 * Mathf.Pow(u - 1f, 2);
+        }
+
+        static float Smooth(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); }
+
+        /// <summary>Animals that died in the last few ticks: killed ones are knocked over with a burst of red,
+        /// starved ones slump down in a puff of dust, old ones lie down as pale wisps rise; then they sink away.</summary>
+        readonly List<Vector3> corpses = new List<Vector3>();   // where the dead lie (last frame), for scavengers to eat at
+
+        void DrawDying(float tick, Vector3 cameraTarget, Vector3 camPos, float lod2)
+        {
+            corpses.Clear();
+            int t = Mathf.FloorToInt(tick);
+            data.DeathRange(t - NaturalTicks, t, out int from, out int to);
+            if (to - from > 3000) from = to - 3000;           // fast-forwarding: only the latest few thousand
+            for (int k = from; k < to; k++)
+            {
+                int id = data.deathIds[k], died = data.deathTicks[k];
+                int cause = data.cause[id];
+                bool killed = cause == 3;
+                float dur = killed ? KillTicks : NaturalTicks;
+                float u = (tick - died) / dur;
+                if (u < 0f || u >= 1f) continue;
+                if (!data.LastSeen(id, died, out var a)) continue;
+                if (a.species >= parts.Length) continue;
+                if (highlightSpecies >= 0 && a.species != highlightSpecies) continue;
+                var tr = traits[a.species];
+                var spot = world.SpotAt(a, cameraTarget);
+                float ground = spot.ground;
+                var pos = world.At(spot, ground);
+                bool near = (pos - camPos).sqrMagnitude <= lod2;
+                corpses.Add(pos);                                  // every death leaves a carcass
+                var list = near ? parts[a.species] : partsLo[a.species];
+                if (list.Count == 0) list = near ? partsLo[a.species] : parts[a.species];
+                if (list.Count == 0) continue;
+                float top = list[0].info.kind == "body" ? list[0].mesh.bounds.max.y * bodyScale : 0.8f * tr.S;
+                float face = poses.TryGetValue(id, out var pz) ? pz.face : a.moveHeading;
+                float roll, hopUp, sink, squash = 1f;
+                if (killed)
+                {
+                    float hit = Mathf.Clamp01(u * 2.5f);
+                    roll = 90f * (1f - (1f - hit) * (1f - hit));
+                    hopUp = Mathf.Sin(hit * Mathf.PI) * 0.35f * tr.S;
+                    sink = Smooth(0.55f, 1f, u) * top * 1.15f;
+                }
+                else
+                {
+                    roll = 90f * Smooth(0f, 0.45f, u);
+                    hopUp = 0f;
+                    squash = Mathf.Lerp(1f, 0.75f, Smooth(0.1f, 0.5f, u));
+                    sink = Smooth(0.5f, 1f, u) * top * 1.15f;
+                }
+                if (deathFx.Add(id))
+                {
+                    int kind = killed ? FxBlood : cause == 1 ? FxDust : FxSpirit;
+                    Spawn(kind, world.At(spot, ground + top * 0.5f), tr.S, spot.q);
+                }
+                var rot = Quaternion.AngleAxis(-face * Mathf.Rad2Deg, Vector3.up) * Quaternion.AngleAxis(roll * ((id & 1) == 0 ? 1 : -1), Vector3.right);
+                var body = Matrix4x4.TRS(world.At(spot, ground + hopUp - sink), spot.q * rot, new Vector3(1f, squash, 1f) * bodyScale);
+                foreach (var p in list)
+                {
+                    if (p.count == p.matrices.Length) { Array.Resize(ref p.matrices, p.matrices.Length * 2); Array.Resize(ref p.recol, p.matrices.Length); }
+                    p.recol[p.count] = Vector4.zero;
+                    p.matrices[p.count++] = body;
+                }
+            }
+            if (deathFx.Count > 20000) deathFx.Clear();
+        }
+
+        void DrawEffects(float dt, bool submit)
+        {
+            if (moundMesh == null)
+            {
+                moundMesh = FlatMesh(Prim.Icosphere(1), EvoPalette.Get(3, 0f), EvoPalette.Get(4, 0f), -0.1f, 3);
+                var ico = Prim.Icosphere(1);
+                fxMesh = new[]
+                {
+                    FlatMesh(ico, EvoPalette.Get(0, 0f), EvoPalette.Get(44, 0f), -2f, 5),          // ink
+                    FlatMesh(ico, EvoPalette.Get(14, 0.25f), EvoPalette.Get(15, 0.35f), -2f, 6),    // blood (a little glow)
+                    FlatMesh(ico, EvoPalette.Get(38, 0f), EvoPalette.Get(8, 0f), -2f, 7),         // dust
+                    FlatMesh(ico, EvoPalette.Get(8, 0.6f), EvoPalette.Get(9, 0.8f), -2f, 8),                  // pale wisps
+                    FlatMesh(ico, EvoPalette.Get(28, 0.7f), EvoPalette.Get(9, 0.9f), -2f, 9),                // birth sparkles
+                    FlatMesh(Prim.Icosphere(0), EvoPalette.Get(18, 0.9f), EvoPalette.Get(28, 1f), -2f, 10), // alarm call ring
+                };
+            }
+            Array.Clear(fxCount, 0, FxKinds);
+            for (int i = puffs.Count - 1; i >= 0; i--)
+            {
+                var p = puffs[i];
+                p.age += dt;
+                float life = FxLife[p.kind];
+                if (p.age > life) { puffs.RemoveAt(i); continue; }
+                puffs[i] = p;
+                float u = p.age / life;
+                switch (p.kind)
+                {
+                    case FxInk:        // billows out, drifts up a little and shrinks away
+                    {
+                        float grow = Mathf.Sin(Mathf.Min(1f, u * 1.6f) * Mathf.PI * 0.5f) * (1f - Mathf.Pow(u, 3f));
+                        for (int b = 0; b < 9; b++)
+                        {
+                            float a = b * 2.399f + p.pos.x;
+                            float r = 0.25f + 0.9f * u * (0.6f + 0.4f * ((b * 7) % 5) / 4f);
+                            var off = new Vector3(Mathf.Cos(a) * r, 0.15f + 0.12f * (b % 3) + 0.35f * u, Mathf.Sin(a) * r) * p.size;
+                            AddFx(FxInk, Matrix4x4.TRS(p.pos + p.q * off, p.q * Quaternion.Euler(b * 37 + u * 90, b * 53, 0), Vector3.one * (0.16f + 0.08f * (b % 3)) * grow * p.size));
+                        }
+                        break;
+                    }
+                    case FxBlood:      // a quick burst of red droplets that arc out and fall
+                        for (int b = 0; b < 10; b++)
+                        {
+                            float a = b * 2.399f + p.pos.z;
+                            float sp = 0.8f + 0.5f * ((b * 3) % 4) / 3f;
+                            var off = new Vector3(Mathf.Cos(a) * sp * u * 1.4f, (1.6f * u - 2.2f * u * u) * sp, Mathf.Sin(a) * sp * u * 1.4f) * p.size;
+                            AddFx(FxBlood, Matrix4x4.TRS(p.pos + p.q * off, p.q, Vector3.one * 0.07f * (1f - u * 0.6f) * p.size));
+                        }
+                        break;
+                    case FxDust:       // a low ring of dust that spreads and settles
+                        for (int b = 0; b < 8; b++)
+                        {
+                            float a = b * 0.785f + p.pos.x;
+                            var off = new Vector3(Mathf.Cos(a) * (0.3f + 0.9f * u), 0.1f + 0.15f * Mathf.Sin(u * Mathf.PI), Mathf.Sin(a) * (0.3f + 0.9f * u)) * p.size;
+                            AddFx(FxDust, Matrix4x4.TRS(p.pos + p.q * (off - Vector3.up * 0.3f * p.size), p.q * Quaternion.Euler(b * 40, b * 70, 0),
+                                                        new Vector3(1.3f, 0.5f, 1.3f) * 0.11f * Mathf.Sin(u * Mathf.PI) * p.size));
+                        }
+                        break;
+                    case FxSpirit:     // a few pale glowing motes drift slowly upward
+                        for (int b = 0; b < 5; b++)
+                        {
+                            float a = b * 1.256f + p.pos.z;
+                            var off = new Vector3(Mathf.Cos(a + u * 2f) * 0.3f, u * 1.6f + b * 0.12f, Mathf.Sin(a + u * 2f) * 0.3f) * p.size;
+                            AddFx(FxSpirit, Matrix4x4.TRS(p.pos + p.q * off, p.q, Vector3.one * 0.05f * Mathf.Sin(u * Mathf.PI) * p.size));
+                        }
+                        break;
+                    case FxCall:       // a ring of glowing beads spreads out and fades (twice, like a pulse)
+                        for (int ring = 0; ring < 2; ring++)
+                        {
+                            float uu = u * 1.25f - ring * 0.25f;
+                            if (uu <= 0f || uu >= 1f) continue;
+                            float rad = (0.4f + 3.2f * uu) * p.size;
+                            for (int b = 0; b < 18; b++)
+                            {
+                                float a = b * 0.349f + ring * 0.17f;
+                                AddFx(FxCall, Matrix4x4.TRS(p.pos + p.q * new Vector3(Mathf.Cos(a) * rad, 0.1f * Mathf.Sin(uu * Mathf.PI), Mathf.Sin(a) * rad), p.q,
+                                                            Vector3.one * 0.06f * (1f - uu) * p.size));
+                            }
+                        }
+                        break;
+                    case FxBirth:      // bright little sparkles pop outward
+                        for (int b = 0; b < 7; b++)
+                        {
+                            float a = b * 0.898f + p.pos.x;
+                            var off = new Vector3(Mathf.Cos(a), 0.6f + 0.3f * Mathf.Sin(b), Mathf.Sin(a)) * (0.2f + 0.5f * u) * p.size;
+                            AddFx(FxBirth, Matrix4x4.TRS(p.pos + p.q * off, p.q, Vector3.one * 0.05f * (1f - u) * p.size));
+                        }
+                        break;
+                }
+            }
+            if (!submit) return;
+            for (int s = 0; s < moundCount; s += 1023)
+                Graphics.RenderMeshInstanced(rp, moundMesh, 0, moundMatrices, Mathf.Min(1023, moundCount - s), s);
+            for (int k = 0; k < FxKinds; k++)
+                for (int s = 0; s < fxCount[k]; s += 1023)
+                    Graphics.RenderMeshInstanced(rp, fxMesh[k], 0, fxMatrices[k], Mathf.Min(1023, fxCount[k] - s), s);
+        }
+
+        int mpbUsed;
+
+        void Submit(List<Part>[] lists)
+        {
+            if (lists == parts) mpbUsed = 0;
+            for (int s = 0; s < lists.Length; s++)
+            {
+                if (lists == partsLo && ReferenceEquals(partsLo[s], parts[s])) continue;   // same list, already drawn
+                foreach (var p in lists[s])
+                    for (int start = 0; start < p.count; start += 1023)
+                    {
+                        int n = Mathf.Min(1023, p.count - start);
+                        // each draw call gets its own block holding its instances' recolours (the call keeps a copy)
+                        if (mpbUsed == mpbs.Length) { Array.Resize(ref mpbs, Mathf.Max(64, mpbs.Length * 2)); }
+                        var mpb = mpbs[mpbUsed] ??= new MaterialPropertyBlock();
+                        mpbUsed++;
+                        Array.Copy(p.recol, start, recolBuf, 0, n);
+                        if (n < recolBuf.Length) Array.Clear(recolBuf, n, recolBuf.Length - n);
+                        mpb.SetVectorArray(RecolId, recolBuf);
+                        var r = rp; r.matProps = mpb;
+                        Graphics.RenderMeshInstanced(r, p.mesh, 0, p.matrices, n, start);
+                    }
+            }
+        }
+
+        /// <summary>World position of an animal (for the camera to follow / pick).</summary>
+        public Vector3 WorldPos(in AnimalState a, Vector3 cameraTarget)
+        {
+            var spot = world.SpotAt(a, cameraTarget);
+            return world.At(spot, spot.ground + (a.flying ? 3f : 0f));
+        }
+
+        public void ResetPoses() { poses.Clear(); deathFx.Clear(); puffs.Clear(); }
+    }
+}

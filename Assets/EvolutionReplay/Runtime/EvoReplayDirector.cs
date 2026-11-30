@@ -1,0 +1,1784 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.InputSystem;
+using EvolutionReplay.Sim;
+
+namespace EvolutionReplay
+{
+    /// <summary>Plays back a run of the Python evolution sim in 3D.
+    /// Point runFolder at a run (e.g. ...\animal-sim\runs\r3_seed3) after running
+    /// `python replay.py &lt;run&gt; --prepare-only` there, then press Play.
+    /// Keys: Space play/pause · [ ] speed · ←/→ jump a day · C cinematic camera · V story mode · T tilt-shift · G globe · F depth of field · H hide UI · Esc stop following.
+    /// Live: Enter takes over the followed animal (EvoPossession: W / A / D / Shift / Space / R / X steer it; Enter or Esc let go).</summary>
+    public sealed partial class EvoReplayDirector : MonoBehaviour
+    {
+        [Tooltip("Folder of a sim run (the one containing replay/).")]
+        public string runFolder = @"D:\Programming\Python\animal-sim\runs\p_dev";
+        [Header("Live sim (the evolution sim runs inside Unity; ignores Run Folder)")]
+        [Tooltip("Run the sim live and watch it as it happens, instead of playing back a recorded run.")]
+        public bool live = false;
+        public int liveSeed = 1;
+        public int liveTicks = 500000;
+        [Tooltip("The exact serial order of the original sim (about 4x slower); off = look/think/move in parallel.")]
+        public bool liveSerial = false;
+        [Tooltip("Share of the starting animals that are hunters (0 = plant eaters only).")]
+        [Range(0f, 0.5f)] public float livePredators = 0.07f;
+        [Tooltip("Live: start with just one plant eater and one hunter (no scavengers, no swimmers).")]
+        public bool liveTwoKinds = true;
+        [Tooltip("Live: ticks over which the environment grows harsher (heat, cold, slower regrowth); 0 = never.")]
+        public int liveRampTicks = 60000;
+        [Tooltip("The live sim's working folder (empty: EvoRuns next to Assets). Live runs are not saved for replay: the bulky files are deleted when play stops; census.csv and events.log are kept.")]
+        public string liveRunsFolder = "";
+        [Tooltip("How often the species are re-analysed (ticks of sim time).")]
+        public int liveRefreshTicks = 2000;
+        [Tooltip("Milliseconds per frame the sim may use.")]
+        [Range(2f, 40f)] public float liveBudgetMs = 14f;
+        [Tooltip("Live: stop drawing and run the sim as fast as it can (N toggles it while playing). Switching back picks up the view at the newest tick.")]
+        public bool noGraphics = false;
+        [Tooltip("No graphics: how long the sim runs each frame (longer is a little faster, but the editor answers more slowly).")]
+        [Range(20f, 1000f)] public float noGraphicsBudgetMs = 250f;
+        float simRate, rateT0 = -1f; long rateTick0;
+        bool NoGraphicsNow => noGraphics && liveRun != null;
+        SimRun liveRun;
+        readonly EvoPossession possess = new EvoPossession();
+        bool liveView;                                  // drawing the sim's present (an animal is taken over), not the snapshots
+        RunPrepare.LiveSlots liveSlots;
+        System.Threading.Tasks.Task<RunPrepare.Result> liveRefresh;
+        long lastRefresh;
+        public float startTick = 20000f;
+        public bool playOnStart = true;
+        [Tooltip("Index into the speed list: 5, 15, 30, 60, 120, 300, 600, 1500, 4000 ticks per second.")]
+        public int speedIndex = 2;
+        public bool startCinematic = false;
+        public bool showUI = true;
+        public Shader vertexLitShader;
+        public Shader waterShader;
+        public Shader riverShader;
+        public Shader tiltShiftShader;
+        public Shader cloudShader;
+        public Shader starShader;
+        public Shader ringShader;
+        public Shader auroraShader;
+        EvoAurora aurora;
+        EvoAmbient ambient;
+        [Tooltip("Planet runs: how bright nights are (moonlight and night-sky ambient). 1 = default, 0 = pitch dark.")]
+        [Range(0f, 3f)] public float nightBrightness = 1.4f;
+        EvoStars stars;
+        [Tooltip("Miniature look: blur above and below the band the camera looks at (T toggles).")]
+        public bool tiltShift = true;
+        [Tooltip("Wait for the banks to be rebuilt when the streams move (for stills); otherwise it happens in the background.")]
+        public bool syncWorld = false;
+        [Tooltip("Start in story mode: the director jumps from one notable moment to the next, with captions (V toggles).")]
+        public bool startStory = false;
+        [Tooltip("Globe look: the world falls away toward the horizon like a planet (G toggles). Visual only.")]
+        public bool globe = true;
+        [Tooltip("Radius of the pretend planet (world units). Smaller = rounder.")]
+        public float globeRadius = 900f;
+        static readonly int CurveId = Shader.PropertyToID("_EvoCurve"), CurveCenterId = Shader.PropertyToID("_EvoCurveCenter");
+
+        public ReplayData data;
+        public EvoWorld world;
+        public EvoCreatures creatures;
+        public EvoLighting lighting;
+        public EvoCameraRig rig;
+        public EvoTiltShift tilt;
+        public EvoStory story;
+        public float tick;
+        public bool playing;
+        public readonly List<AnimalState> animals = new List<AnimalState>();
+
+        static readonly float[] Speeds = { 5, 15, 30, 60, 120, 300, 600, 1500, 4000 };
+        // while you control an animal: game speeds, slow enough to react to ([ ] still change it)
+        static readonly float[] CtlSpeeds = { 3, 5, 7, 10, 14, 20, 30 };
+        [Tooltip("Index into the speeds used while you control an animal: 3, 5, 7, 10, 14, 20, 30 ticks per second.")]
+        public int controlSpeedIndex = 3;
+        readonly EvoGameHud gameHud = new EvoGameHud();
+        readonly HudInfo hudInfo = new HudInfo();
+        Camera cam;
+        Texture2D timelineTex;
+        string loadError;
+        string banner; float bannerUntil; float lastTick;
+        readonly Queue<string> bannerQueue = new Queue<string>();     // game news waits its turn
+        bool journalOpen, playingBeforeJournal;
+        string gameOverText; float gameOverUntil;
+        bool wasChoosing;
+        readonly Dictionary<int, int> personalMap = new Dictionary<int, int>();   // id -> personal body slot (EvoPossession.Bodies)
+
+        // ------------------------------------------------------------ loading: steps, with a loader drawn between them
+        bool ready, loading;
+        float revealStart = -1f;
+        const float RevealSecs = 1.3f;
+        string loadPhase;
+        float loadStart, phaseStart;
+        readonly List<(string text, float secs)> loadLog = new List<(string, float)>();
+        const int LiveSteps = 18, ReplaySteps = 5;          // how many steps a start takes (for the progress bar)
+
+        void Phase(string text)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (loadPhase != null) loadLog.Add((loadPhase, now - phaseStart));
+            loadPhase = text; phaseStart = now;
+        }
+
+        System.Collections.IEnumerator Start()
+        {
+            var steps = InitSteps();
+            while (steps.MoveNext()) yield return null;      // a frame between steps: the loader stays alive
+            playing = playOnStart && ready;
+        }
+
+        /// <summary>Load or start the run all at once (the editor's setup uses this; play mode goes step by step).</summary>
+        public bool Init()
+        {
+            var steps = InitSteps();
+            while (steps.MoveNext()) { }
+            return ready;
+        }
+
+        System.Collections.IEnumerator InitSteps()
+        {
+            loading = true; ready = false;
+            loadStart = phaseStart = Time.realtimeSinceStartup; loadLog.Clear(); loadPhase = null;
+            if (live)
+            {
+                var e = StartLiveSteps();
+                while (true)
+                {
+                    bool more;
+                    try { more = e.MoveNext(); }
+                    catch (System.Exception ex) { Fail(ex); yield break; }
+                    if (!more) break;
+                    yield return null;
+                }
+            }
+            else
+            {
+                Phase("Loading the run");
+                yield return null;
+                try { data = ReplayData.Load(runFolder); }
+                catch (System.Exception ex) { Fail(ex); yield break; }
+            }
+            cam = Camera.main;
+            if (cam == null)
+            {
+                var go = new GameObject("Main Camera") { tag = "MainCamera" };
+                cam = go.AddComponent<Camera>();
+            }
+            if (vertexLitShader == null) vertexLitShader = Shader.Find("Evolution/VertexLit");
+            if (waterShader == null) waterShader = Shader.Find("Evolution/Water");
+            var creatureMat = new Material(vertexLitShader) { enableInstancing = true, name = "Evo Creatures" };
+            creatureMat.SetFloat("_Smoothness", 0.4f); creatureMat.SetFloat("_Wrap", 0.45f); creatureMat.SetFloat("_Rim", 0.32f);   // soft, cartoony bodies
+            creatureMat.EnableKeyword("_EVO_SKIN");                       // scales, fur, feathers drawn per pixel
+            creatureMat.EnableKeyword("_EVO_RECOLOR");                    // each animal in its own colour (EvoCreatures.Recolour)
+            var groundMat = new Material(vertexLitShader) { name = "Evo Ground" };
+            groundMat.SetFloat("_Smoothness", 0.05f); groundMat.SetFloat("_Rim", 0.06f); groundMat.SetFloat("_Wrap", 0.22f);
+            var plantMat = new Material(vertexLitShader) { name = "Evo Plants", enableInstancing = true };
+            plantMat.SetFloat("_Smoothness", 0.2f); plantMat.SetFloat("_Rim", 0.06f); plantMat.EnableKeyword("_EVO_BREATHE"); plantMat.EnableKeyword("_EVO_NIGHTGLOW"); plantMat.SetFloat("_Wrap", 0.4f);       // foliage as soft as the bodies
+            var waterMat = new Material(waterShader) { name = "Evo Water" };
+            waterMat.SetColor("_Foam", EvoPalette.Mist); waterMat.SetColor("_GlowCol", EvoPalette.Glow);
+            if (riverShader == null) riverShader = Shader.Find("Evolution/River");
+            Material riverMat = null;
+            if (riverShader != null)
+            {
+                riverMat = new Material(riverShader) { name = "Evo River" };
+                riverMat.SetColor("_Shallow", EvoPalette.Get(41)); riverMat.SetColor("_Deep", EvoPalette.WaterDeep);
+                riverMat.SetColor("_Foam", EvoPalette.Mist);
+            }
+
+            tick = Mathf.Clamp(startTick, data.FirstTick, data.LastTick - data.every);
+            Phase("Shaping the ground, water and plants");
+            yield return null;
+            world = new EvoWorld(data, 1234);
+            if (data.IsPlanet) { groundMat.EnableKeyword("_EVO_SNOW"); plantMat.EnableKeyword("_EVO_SNOW"); }
+            groundMat.EnableKeyword("_EVO_GROUND");                       // bumpy, mottled ground up close
+            world.Build(groundMat, plantMat, waterMat, tick, riverMat);
+            Phase("Clouds, stars and aurora");
+            yield return null;
+            if (data.IsPlanet) { BuildClouds(); BuildRing(); }
+            if (data.IsPlanet)
+            {
+                if (starShader == null) starShader = Shader.Find("Evolution/Stars");
+                if (starShader != null) stars = new EvoStars(starShader);
+                if (auroraShader == null) auroraShader = Shader.Find("Evolution/Aurora");
+                if (auroraShader != null) aurora = new EvoAurora(data, auroraShader);
+            }
+            Phase("Getting the creatures ready");
+            yield return null;
+            creatures = new EvoCreatures(data, world, creatureMat);
+            if (data.IsPlanet)
+            {
+                var airMat = new Material(vertexLitShader) { enableInstancing = true, name = "Evo Air" };      // motes, fireflies, seed pods
+                ambient = new EvoAmbient(data, world, airMat);
+            }
+            Phase("Light, camera and timeline");
+            yield return null;
+            lighting = new EvoLighting(cam);
+            if (tiltShiftShader == null) tiltShiftShader = Shader.Find("Hidden/Evolution/TiltShift");
+            tilt = new EvoTiltShift(tiltShiftShader, cam);
+            SetTiltShift(tiltShift);
+            rig = new EvoCameraRig(cam, data, world) { cinematic = startCinematic };
+            story = new EvoStory(data, rig);
+            if (startStory) story.Start();
+            lastTick = tick;
+            speedIndex = Mathf.Clamp(speedIndex, 0, Speeds.Length - 1);
+            BuildTimelineTexture();
+            Phase(null);
+            loading = false; ready = true;
+            revealStart = Time.realtimeSinceStartup;
+            Debug.Log($"[EvolutionReplay] ready in {Time.realtimeSinceStartup - loadStart:0.0}s");
+        }
+
+        void Fail(System.Exception e)
+        {
+            loadError = e.Message; data = null; loading = false;
+            Debug.LogError($"[EvolutionReplay] {e.Message}");
+        }
+
+        void OnDestroy()
+        {
+            creatures?.Dispose(); tilt?.Dispose();
+            if (liveRun != null)
+            {
+                // live runs aren't kept for replay: close the files, then delete everything but the census and event log
+                try { liveRefresh?.Wait(); } catch { }
+                liveRun.Finish();
+                liveRun.Dispose(); liveRun = null;
+                CleanLiveFolder(runFolder);
+            }
+        }
+
+        // ------------------------------------------------------------ live sim
+        static readonly string[] LiveKeep = { "census.csv", "events.log", "summary.json", "run_info.json" };
+
+        /// <summary>After a live session: delete the replay snapshots, lineage, water epochs and the rest, keeping only the
+        /// small census and event log (useful for checking how a run went).</summary>
+        static void CleanLiveFolder(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !System.IO.Directory.Exists(dir)) return;
+            long freed = 0;
+            try
+            {
+                foreach (var f in System.IO.Directory.GetFiles(dir, "*", System.IO.SearchOption.AllDirectories))
+                {
+                    if (System.Array.IndexOf(LiveKeep, System.IO.Path.GetFileName(f)) >= 0 && System.IO.Path.GetDirectoryName(f) == dir) continue;
+                    freed += new System.IO.FileInfo(f).Length;
+                    System.IO.File.Delete(f);
+                }
+                foreach (var sub in System.IO.Directory.GetDirectories(dir)) System.IO.Directory.Delete(sub, true);
+            }
+            catch (System.Exception e) { Debug.LogWarning($"[EvolutionReplay] couldn't tidy the live folder {dir}: {e.Message}"); }
+            Debug.Log($"[EvolutionReplay] live run ended (not saved for replay; freed {freed / 1048576f:0} MB). Census and event log kept in {dir}");
+        }
+
+        System.Collections.IEnumerator StartLiveSteps()
+        {
+            Phase("Preparing a new world");
+            yield return null;
+            string root = string.IsNullOrEmpty(liveRunsFolder) ? System.IO.Path.Combine(System.IO.Directory.GetParent(Application.dataPath).FullName, "EvoRuns") : liveRunsFolder;
+            string dir = System.IO.Path.Combine(root, $"live_seed{liveSeed}_{System.DateTime.Now:yyyyMMdd_HHmmss}");
+            var cfg = new SimConfig { seed = liveSeed, ticks = liveTicks, parallel = !liveSerial, predators = livePredators, outDir = dir, live = true,
+                                      rampTicks = liveRampTicks };
+            if (liveTwoKinds) { cfg.scavengers = 0; cfg.swimmers = 0; }
+            // the planet is built on a worker thread, so the loader keeps drawing; its few Burst jobs come back here to
+            // run (PlanetWater.OnMain), one at a time between frames
+            var jobs = new System.Collections.Concurrent.ConcurrentQueue<(System.Action work, System.Threading.ManualResetEventSlim done, System.Exception[] error)>();
+            int mainThread = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            PlanetWater.OnMain = work =>
+            {
+                if (System.Threading.Thread.CurrentThread.ManagedThreadId == mainThread) { work(); return; }
+                var item = (work, new System.Threading.ManualResetEventSlim(false), new System.Exception[1]);
+                jobs.Enqueue(item);
+                item.Item2.Wait();
+                if (item.Item3[0] != null) throw item.Item3[0];
+            };
+            var jobStarts = new System.Collections.Concurrent.ConcurrentQueue<(System.Func<Unity.Jobs.JobHandle> start, System.Action finish, System.Threading.ManualResetEventSlim done, System.Exception[] error)>();
+            var running = new List<(Unity.Jobs.JobHandle h, System.Action finish, System.Threading.ManualResetEventSlim done, System.Exception[] error)>();
+            PlanetWater.OnMainJob = (start, finish) =>
+            {
+                if (System.Threading.Thread.CurrentThread.ManagedThreadId == mainThread) { start().Complete(); finish(); return; }
+                var item = (start, finish, new System.Threading.ManualResetEventSlim(false), new System.Exception[1]);
+                jobStarts.Enqueue(item);
+                item.Item3.Wait();
+                if (item.Item4[0] != null) throw item.Item4[0];
+            };
+            string workerStep = null, shown = null;
+            var build = System.Threading.Tasks.Task.Run(() => SimRun.MakeWorld(cfg, st => workerStep = st));
+            try
+            {
+                while (!build.IsCompleted)
+                {
+                    while (jobs.TryDequeue(out var job))
+                    {
+                        try { job.work(); } catch (System.Exception ex) { job.error[0] = ex; }
+                        job.done.Set();
+                    }
+                    while (jobStarts.TryDequeue(out var js))                 // start the worker's jobs...
+                    {
+                        try { running.Add((js.start(), js.finish, js.done, js.error)); }
+                        catch (System.Exception ex) { js.error[0] = ex; js.done.Set(); }
+                    }
+                    for (int q = running.Count - 1; q >= 0; q--)               // ...and hand back the ones that are done
+                    {
+                        var rj = running[q];
+                        if (!rj.h.IsCompleted) continue;
+                        try { rj.h.Complete(); rj.finish(); } catch (System.Exception ex) { rj.error[0] = ex; }
+                        rj.done.Set();
+                        running.RemoveAt(q);
+                    }
+                    var ws = workerStep;
+                    if (ws != null && ws != shown) { shown = ws; Phase(ws); }
+                    yield return null;
+                }
+            }
+            finally
+            {
+                PlanetWater.OnMain = null; PlanetWater.OnMainJob = null;
+                foreach (var rj in running) { rj.h.Complete(); rj.done.Set(); }    // never leave a job (or the worker) hanging
+            }
+            if (build.IsFaulted) throw build.Exception.InnerException ?? build.Exception;
+            Phase("Sowing plants and placing the first animals");
+            yield return null;
+            liveRun = SimRun.FromWorld(cfg, build.Result.rng, build.Result.water);
+            Phase("Letting the first animals move");
+            yield return null;
+            while (liveRun.tick < 3 * liveRun.cfg.replayEvery) liveRun.Tick();      // a few snapshots to start from
+            liveRun.Flush(out long lineageBytes, out byte[] alive);
+            Phase("Telling the species apart");
+            yield return null;
+            liveSlots = new RunPrepare.LiveSlots();
+            RunPrepare.Prepare(dir, 24, null, liveSlots, lineageBytes, alive);
+            Phase("Loading the first moments");
+            yield return null;
+            var snaps = new List<Snapshot>(liveRun.feed.snapshots);
+            liveRun.feed.Clear(); liveRun.feed.snapshots.AddRange(snaps);           // the rest came in through the files
+            var d = ReplayData.Load(dir);
+            liveRun.writeReplay = false;          // not saved for replay: from here on, history is kept in memory (a window of it)
+            d.BeginLive();
+            d.PullLive(liveRun);
+            lastRefresh = liveRun.tick;
+            runFolder = dir;
+            Debug.Log($"[EvolutionReplay] live sim started: seed {liveSeed}, working in {dir}");
+            data = d;
+        }
+
+        // no graphics: the camera keeps running (Unity warns "No cameras rendering" without one) but sees nothing
+        // and clears to a plain backdrop, with post-processing off; all restored when the view comes back
+        bool camBlank;
+        int savedMask;
+        CameraClearFlags savedClear;
+        Color savedBg;
+        bool savedPost;
+
+        void ApplyNoGraphicsCamera(bool blank)
+        {
+            if (cam == null || blank == camBlank) return;
+            camBlank = blank;
+            var extra = cam.GetComponent<UnityEngine.Rendering.Universal.UniversalAdditionalCameraData>();
+            if (blank)
+            {
+                savedMask = cam.cullingMask; savedClear = cam.clearFlags; savedBg = cam.backgroundColor;
+                savedPost = extra != null && extra.renderPostProcessing;
+                cam.cullingMask = 0;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = Color.Lerp(EvoPalette.Get(8), EvoPalette.Get(9), 0.4f);
+                if (extra != null) extra.renderPostProcessing = false;
+                if (tilt != null) tilt.enabled = false;
+            }
+            else
+            {
+                cam.cullingMask = savedMask; cam.clearFlags = savedClear; cam.backgroundColor = savedBg;
+                if (extra != null) extra.renderPostProcessing = savedPost;
+                if (tilt != null) tilt.enabled = tiltShift;
+            }
+        }
+
+        void LiveStep()
+        {
+            // keep the sim a little ahead of the playhead, within the frame budget
+            // (no graphics: flat out, as far as the frame budget allows, whatever the playhead)
+            // (live view, an animal taken over: one tick past the playhead, which is the sim's own clock; see EvoPossession)
+            float lead = Mathf.Max(3 * data.every, playing ? Speeds[speedIndex] : 0f);
+            bool flat = NoGraphicsNow;
+            float budget = flat ? noGraphicsBudgetMs : liveBudgetMs;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            if (liveView)
+            {
+                long need = (long)Mathf.Floor(tick) + 1;
+                while (!liveRun.Done && liveRun.tick < need && sw.Elapsed.TotalMilliseconds < budget) { possess.BeforeTick(liveRun); liveRun.Tick(); possess.OnTicked(liveRun); }
+            }
+            else while (!liveRun.Done && (flat || liveRun.tick < tick + lead) && sw.Elapsed.TotalMilliseconds < budget) liveRun.Tick();
+            // how fast the sim is going (ticks per real second, over the last second or so)
+            float now = Time.realtimeSinceStartup;
+            if (rateT0 < 0f) { rateT0 = now; rateTick0 = liveRun.tick; }
+            else if (now - rateT0 >= 1f) { simRate = (liveRun.tick - rateTick0) / (now - rateT0); rateT0 = now; rateTick0 = liveRun.tick; }
+            data.PullLive(liveRun);
+            if (liveRefresh != null && liveRefresh.IsCompleted)
+            {
+                if (liveRefresh.Status == System.Threading.Tasks.TaskStatus.RanToCompletion) { data.ApplySpecies(liveRefresh.Result); BuildTimelineTexture(); }
+                else Debug.LogException(liveRefresh.Exception);
+                liveRefresh = null;
+            }
+            if (liveRefresh == null && liveRun.tick - lastRefresh >= liveRefreshTicks)
+            {
+                liveRun.Flush(out long lineageBytes, out byte[] alive);
+                lastRefresh = liveRun.tick;
+                string dir = runFolder; var slots = liveSlots;
+                liveRefresh = System.Threading.Tasks.Task.Run(() => RunPrepare.Analyse(dir, 24, slots, lineageBytes, alive));
+            }
+        }
+
+        /// <summary>Planet: the cloud layer, a shell above the ground cloudy where the weather map rains.</summary>
+        void BuildClouds()
+        {
+            if (cloudShader == null) cloudShader = Shader.Find("Evolution/Clouds");
+            if (cloudShader == null) return;
+            var ico = Prim.Icosphere(4);
+            float r = data.planet.R + 32f;                 // the cloud deck (the highest peaks stand above it)
+            var v = new Vector3[ico.v.Length];
+            for (int i = 0; i < v.Length; i++) v[i] = ico.v[i] * r;
+            var m = new Mesh { name = "Evo Clouds", indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
+            m.vertices = v; m.triangles = ico.t; m.RecalculateNormals(); m.RecalculateBounds();
+            var go = new GameObject("Evo Clouds");
+            go.AddComponent<MeshFilter>().sharedMesh = m;
+            var mr = go.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = new Material(cloudShader) { name = "Evo Clouds" };
+            mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        }
+
+        /// <summary>Planet: a banded ring round the equator, tilted a little: a pale arc across the sky.</summary>
+        void BuildRing()
+        {
+            if (ringShader == null) ringShader = Shader.Find("Evolution/Ring");
+            if (ringShader == null) return;
+            const int seg = 256;
+            float r0 = data.planet.R * 1.75f, r1 = data.planet.R * 2.6f;
+            var v = new Vector3[seg * 2]; var uv = new Vector2[seg * 2]; var t = new int[seg * 6];
+            for (int i = 0; i < seg; i++)
+            {
+                float a = i / (float)seg * Mathf.PI * 2;
+                var d = new Vector3(Mathf.Cos(a), 0, Mathf.Sin(a));
+                v[i * 2] = d * r0; v[i * 2 + 1] = d * r1;
+                uv[i * 2] = new Vector2(0, 0); uv[i * 2 + 1] = new Vector2(1, 0);
+                int j = (i + 1) % seg;
+                t[i * 6] = i * 2; t[i * 6 + 1] = i * 2 + 1; t[i * 6 + 2] = j * 2;
+                t[i * 6 + 3] = j * 2; t[i * 6 + 4] = i * 2 + 1; t[i * 6 + 5] = j * 2 + 1;
+            }
+            var m = new Mesh { name = "Evo Ring" };
+            m.vertices = v; m.uv = uv; m.triangles = t; m.RecalculateBounds();
+            var go = new GameObject("Evo Ring");
+            go.transform.rotation = Quaternion.Euler(18f, 0f, 9f);
+            go.AddComponent<MeshFilter>().sharedMesh = m;
+            var mr = go.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = new Material(ringShader) { name = "Evo Ring" };
+            mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        }
+
+        /// <summary>Tilt-shift and depth of field both blur by distance; only one is on at a time.</summary>
+        public void SetTiltShift(bool on)
+        {
+            tiltShift = on && tilt != null && tilt.Available;
+            if (tilt != null) tilt.enabled = tiltShift;
+            if (tiltShift) lighting.depthOfField = false;
+        }
+
+        void Update()
+        {
+            if (data == null || !ready) return;
+            var kb = Keyboard.current;
+            bool ctl = possess.Active;
+            rig.possessed = ctl;                        // set before the keys, so the Esc that lets go doesn't also stop following
+            if (kb != null)
+            {
+                // taken over, Space bites and the arrows steer (EvoPossession); P pauses; C / V would take the camera away
+                if (!ctl && kb.spaceKey.wasPressedThisFrame) playing = !playing;
+                bool choosing = ctl && possess.choosing;
+                if (ctl && !choosing && !(journalOpen && nameEditing) && kb.pKey.wasPressedThisFrame) playing = !playing;
+                if (ctl)
+                {
+                    if (kb.leftBracketKey.wasPressedThisFrame) controlSpeedIndex = Mathf.Max(0, controlSpeedIndex - 1);
+                    if (kb.rightBracketKey.wasPressedThisFrame) controlSpeedIndex = Mathf.Min(CtlSpeeds.Length - 1, controlSpeedIndex + 1);
+                }
+                else
+                {
+                    if (kb.leftBracketKey.wasPressedThisFrame) speedIndex = Mathf.Max(0, speedIndex - 1);
+                    if (kb.rightBracketKey.wasPressedThisFrame) speedIndex = Mathf.Min(Speeds.Length - 1, speedIndex + 1);
+                }
+                if (!ctl && kb.rightArrowKey.wasPressedThisFrame) tick += EvoLighting.DayTicks;
+                if (!ctl && kb.leftArrowKey.wasPressedThisFrame) tick -= EvoLighting.DayTicks;
+                if (!ctl && kb.cKey.wasPressedThisFrame) { rig.cinematic = !rig.cinematic; if (rig.cinematic) story.Stop(); }
+                if (!ctl && kb.vKey.wasPressedThisFrame) ToggleStory();
+                if (!ctl) SpeciesTimelineKeys(kb);
+                if (!choosing && (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)) { if (ctl) LetGo("You let go"); else TakeOver(); }
+                bool typing = journalOpen && nameEditing;                    // keys go to the name field
+                if (ctl && !choosing && !typing && kb.escapeKey.wasPressedThisFrame) { if (journalOpen) ToggleJournal(); else LetGo("You let go"); }
+                if (ctl && !choosing && !typing && kb.jKey.wasPressedThisFrame) ToggleJournal();
+                if (gameOverText != null && (kb.enterKey.wasPressedThisFrame || kb.escapeKey.wasPressedThisFrame)) gameOverText = null;
+                if (kb.escapeKey.wasPressedThisFrame) story.Stop();
+                if (!ctl && kb.fKey.wasPressedThisFrame) { lighting.depthOfField = !lighting.depthOfField; if (lighting.depthOfField) SetTiltShift(false); }
+                if (kb.tKey.wasPressedThisFrame) SetTiltShift(!tiltShift);
+                if (kb.gKey.wasPressedThisFrame) globe = !globe;
+                if (kb.lKey.wasPressedThisFrame) lighting.fullSun = !lighting.fullSun;
+                if (kb.hKey.wasPressedThisFrame) showUI = !showUI;
+                if (kb.nKey.wasPressedThisFrame && liveRun != null) noGraphics = !noGraphics;
+            }
+            CheckPossession();
+            // no graphics (live): nothing is drawn, the sim runs flat out and the playhead stays at its newest tick
+            ApplyNoGraphicsCamera(NoGraphicsNow);
+            if (NoGraphicsNow)
+            {
+                LiveStep();
+                tick = Mathf.Max(data.FirstTick, data.LastTick - data.every);
+                lastTick = tick;                            // no flood of old event banners when it comes back
+                return;
+            }
+            float dt = Time.deltaTime;
+            NextBanner();
+            if (liveRun != null)
+            {
+                if (liveView && !possess.Active) EndLiveView();
+                else if (!liveView && possess.Active) BeginLiveView();
+            }
+            if (liveView)
+            {
+                // an animal taken over: the playhead is the sim's clock and the sim is stepped to just past it, so the
+                // keys act on the next tick and everyone is drawn where the sim has them
+                float t0 = tick;
+                if (!journalOpen) possess.ApplyInput(liveRun, data, dt);
+                controlSpeedIndex = Mathf.Clamp(controlSpeedIndex, 0, CtlSpeeds.Length - 1);
+                if (playing) tick += CtlSpeeds[controlSpeedIndex] * dt;
+                LiveStep();
+                tick = Mathf.Clamp(tick, liveRun.tick - 1, liveRun.tick);      // can't draw past the sim (if it falls behind, wait)
+                possess.AfterTick(liveRun, data, tick);
+                if (possess.choosing && !wasChoosing) { if (journalOpen) ToggleJournal(); playing = false; }
+                else if (!possess.choosing && wasChoosing) playing = true;
+                wasChoosing = possess.choosing;
+                if (possess.Active) rig.followId = possess.FocusId;       // you (an heir, a swap), or the one you're looking at while choosing
+                else if (possess.gameOver != null)
+                {
+                    gameOverText = possess.gameOver; gameOverUntil = Time.realtimeSinceStartup + 20f; possess.gameOver = null;
+                    if (journalOpen) ToggleJournal();
+                }
+                foreach (var n in possess.notices) Notify(n);
+                possess.notices.Clear();
+                Step(dt, tick - t0, MouseOverUI());
+                return;
+            }
+            if (liveRun != null) LiveStep();
+            float before = tick;
+            if (playing && story.active) tick = story.Advance(tick, dt, animals);
+            else if (playing) tick += Speeds[speedIndex] * dt;
+            if (tick >= data.LastTick - data.every) { tick = data.LastTick - data.every; if (liveRun == null || liveRun.Done) playing = false; }   // live: wait for the sim
+            tick = Mathf.Max(tick, data.EarliestTick);    // live play forgets snapshots older than its window
+            Step(dt, tick - before, MouseOverUI());
+        }
+
+        /// <summary>One frame: sample the replay, move the camera, light the world, draw the animals.</summary>
+        public void Step(float dt, float dTicks, bool blockMouse = false, bool draw = true)
+        {
+            if (liveView)
+            {
+                possess.Sample(tick, animals, liveRun, data); rig.chaseDir = possess.chaseDir;
+                // you (and the ones you're choosing between) in your own bodies, not the species' average
+                possess.Bodies(liveRun, data, creatures, personalMap);
+                if (personalMap.Count > 0)
+                    for (int i = 0; i < animals.Count; i++)
+                        if (personalMap.TryGetValue(animals[i].id, out int pb) && creatures.PersonalReady(pb))
+                        { var a = animals[i]; a.species = creatures.PersonalBase + pb; animals[i] = a; }
+            }
+            else data.Sample(tick, animals);
+            rig.Update(dt, animals, creatures, blockMouse);
+            // the globe bend, centred under the camera (shaders read these; so do glow lights and picking)
+            // a planet run is really round: no fake globe bend; its climate drives snow, clouds and ice
+            Shader.SetGlobalFloat(CurveId, globe && !data.IsPlanet ? 1f / (2f * Mathf.Max(50f, globeRadius)) : 0f);
+            if (data.IsPlanet) data.planet.UploadShaderGlobals(tick); else Shader.SetGlobalFloat("_EvoPlanetR", 0f);
+            Shader.SetGlobalVector(CurveCenterId, cam.transform.position);
+            world.Follow(rig.target);
+            world.UpdateWater(tick, syncWorld);
+            // live, at the present: fruit straight from the sim every frame (a plant you eat from empties as you eat)
+            world.plants.liveFruit = liveRun != null && tick >= liveRun.tick - 2 * data.every ? liveFruitFn ??= LiveFruit : null;
+            world.plants.Draw(tick, rig.target, data.IsPlanet ? float.MaxValue : 360f, draw);
+            HomeVisuals();
+            world.cover?.Draw(rig.target, Vector3.Distance(cam.transform.position, rig.target), tick, draw);
+            if (draw) world.nests?.Draw(tick, cam.transform.position);
+            ambient?.Draw(rig.target, Vector3.Distance(cam.transform.position, rig.target), tick, draw);
+            tilt.FocusOn(rig.target);
+            lighting.nightBrightness = nightBrightness;
+            lighting.Apply(tick, rig.target, Vector3.Distance(cam.transform.position, rig.target), data.planet, cam.transform.position);
+            if (stars != null && draw) stars.Draw(cam.transform.position, lighting.starVisibility, lighting.skySpin);
+            if (aurora != null && draw && !lighting.fullSun)
+            {
+                bool hOn = HomeAvailable(out var hP, out var hm);
+                aurora.Draw(tick, cam.transform.position, colonies?.colonies, hOn, hP, hOn ? hm.stage : 0, hOn ? hm.colour : default);
+            }
+            if (liveRun != null) FillColours();
+            creatures.Draw(animals, rig.target, tick, dTicks, dt, cam, draw);
+            CheckEvents();
+        }
+
+        float coloursAt = -1f;
+
+        /// <summary>Each living animal's own colour genes, so it's drawn in its own colour, not its species' average
+        /// (EvoCreatures.Recolour). Every frame while you play (newborns at once), a few times a second otherwise.</summary>
+        void FillColours()
+        {
+            if (!liveView && Time.realtimeSinceStartup < coloursAt) return;
+            coloursAt = Time.realtimeSinceStartup + 0.3f;
+            var oc = creatures.ownColour;
+            oc.Clear();
+            ref var k = ref liveRun.k;
+            int r = EvolutionReplay.Sim.SimTables.G["r"], NG = EvolutionReplay.Sim.SimKernel.NG;
+            for (int i = 0; i < EvolutionReplay.Sim.SimKernel.MAXN; i++)
+            {
+                if (!k.alive[i]) continue;
+                int g = i * NG + r;
+                oc[(int)k.ids[i]] = new Vector3((float)k.genes[g], (float)k.genes[g + 1], (float)k.genes[g + 2]);
+            }
+            creatures.PruneColours();
+        }
+
+        // ------------------------------------------------------------ taking over an animal (live)
+        /// <summary>Take over the followed animal: from now on it moves as the keys say (EvoPossession).</summary>
+        void TakeOver()
+        {
+            if (liveRun == null || NoGraphicsNow) return;
+            if (rig.followId < 0) { Notify("Click an animal to follow it, then press Enter to take it over"); return; }
+            bool ok = possess.TakeOver(liveRun, data, rig.followId);
+            foreach (var n in possess.notices) Notify(n);
+            possess.notices.Clear();
+            if (!ok) return;
+            story.Stop(); rig.cinematic = false;
+            playing = true;
+            rig.distance = Mathf.Clamp(rig.distance, 4f, 16f); rig.pitch = 18f;
+            rig.possessed = true;
+            Notify("You're in control · W walk · A/D turn · Enter let go");
+        }
+
+        /// <summary>From the snapshots to the sim's present: the playhead jumps to the sim's newest tick (the sim normally
+        /// runs a little ahead of what is shown, so it's a short step forward).</summary>
+        void BeginLiveView()
+        {
+            liveView = true;
+            possess.BeforeTick(liveRun);                 // nothing to come from yet: everyone starts where they are
+            tick = liveRun.tick;
+        }
+
+        /// <summary>Back to the snapshots: run the sim on until the snapshot after the playhead exists, so the replay can
+        /// carry on from exactly here.</summary>
+        void EndLiveView()
+        {
+            liveView = false;
+            long need = ((long)Mathf.Floor(tick) / data.every + 2) * data.every;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!liveRun.Done && liveRun.tick < need && sw.Elapsed.TotalMilliseconds < 200) liveRun.Tick();
+            data.PullLive(liveRun);
+        }
+
+        void LetGo(string why)
+        {
+            if (!possess.Active) return;
+            if (possess.choosing) playing = true;       // the chooser paused the game
+            possess.Release(liveRun);
+            wasChoosing = false;
+            if (why != null) Notify(why);
+        }
+
+        /// <summary>Anything that takes the camera or the present away lets go of the animal.</summary>
+        void CheckPossession()
+        {
+            if (!possess.Active) return;
+            // choosing: the camera goes with the card you're on (a click on a card changes it from OnGUI, after Update)
+            if (possess.choosing) rig.followId = possess.FocusId;
+            if (liveRun == null || NoGraphicsNow) LetGo("You let go");
+            else if (rig.followId != possess.FocusId || rig.cinematic || story.active) LetGo("You let go");
+            else if (tick < liveRun.tick - 4 * data.every) LetGo("You let go (went back in time)");
+        }
+
+        /// <summary>A ring over the animal a bite would go for: coral in reach, faint when too far, green for kin
+        /// (never bitten).</summary>
+        void BiteReticle()
+        {
+            if (!possess.BiteTarget(liveRun, out int tid, out _, out int bs)) return;
+            foreach (var a in animals)
+            {
+                if (a.id != tid) continue;
+                var wp = creatures.WorldPos(a, rig.target);
+                var sp = cam.WorldToScreenPoint(EvoCreatures.Curved(wp + wp.normalized * 0.6f));
+                if (sp.z <= 0) return;
+                float size = Mathf.Clamp(320f / sp.z, 22f, 72f);
+                if (bs == 0) size *= 1f + 0.08f * Mathf.Sin(Time.realtimeSinceStartup * 10f);    // pulses when a bite would land
+                var c = bs == 0 ? EvoUI.Coral : bs == 2 ? EvoUI.Leaf : EvoUI.Paper;
+                var r = new Rect(sp.x - size / 2, Screen.height - sp.y - size / 2, size, size);
+                EvoUI.Round(r, new Color(c.r, c.g, c.b, bs == 1 ? 0.45f : 0.95f), size / 2, bs == 0 ? 3f : 2f);
+                string tip = bs == 0 ? "Space: bite" : bs == 2 ? "kin" : null;
+                if (tip != null) EvoUI.Shadowed(new Rect(r.center.x - 70, r.yMax + 2, 140, 20), tip, EvoUI.centreSmallLight, c, 1f);
+                return;
+            }
+        }
+
+        /// <summary>A ring over the plant F would eat from: green and pulsing in reach (and while eating), faint when
+        /// its fruit is too far, grey when picked clean.</summary>
+        System.Func<int, float> liveFruitFn;
+        float LiveFruit(int b)
+        {
+            if (liveRun == null || b < 0 || b >= SimKernel.NB) return 0f;
+            return liveRun.k.bfallow[b] != 0 ? -1f : (float)(liveRun.k.berries[b] / SimRun.BERRY_MAX);
+        }
+
+        void FoodReticle()
+        {
+            if (!possess.EatTarget(liveRun, out int p, out float ff, out int st) || st == 3) return;
+            ref var k = ref liveRun.k;
+            var pp = EvoPlanet.ToUnity(new Vector3((float)k.bpos[p * 3], (float)k.bpos[p * 3 + 1], (float)k.bpos[p * 3 + 2]));
+            var up = pp.normalized;
+            float lift = Mathf.Clamp((float)k.bfh[p], 0.4f, 6f) + 0.4f;                  // about where its fruit hangs
+            var wp = up * (world.BaseR + world.HeightP(pp) + lift);
+            var sp = cam.WorldToScreenPoint(EvoCreatures.Curved(wp));
+            if (sp.z <= 0) return;
+            bool eating = possess.Eating && possess.EatPlant == p;
+            float size = Mathf.Clamp(300f / sp.z, 20f, 64f);
+            if (st == 0 || eating) size *= 1f + 0.08f * Mathf.Sin(Time.realtimeSinceStartup * (eating ? 16f : 8f));
+            var c = st == 0 || eating ? EvoUI.Leaf : st == 1 ? EvoUI.Paper : new Color(0.6f, 0.6f, 0.6f, 1f);
+            var r = new Rect(sp.x - size / 2, Screen.height - sp.y - size / 2, size, size);
+            EvoUI.Round(r, new Color(c.r, c.g, c.b, st == 0 || eating ? 0.95f : 0.45f), size / 2, st == 0 ? 3f : 2f);
+            string tip = eating ? $"eating · {ff * 100f:0}%" : st == 0 ? $"F: eat · fruit {ff * 100f:0}%" : st == 1 ? "fruit · get closer" : "picked clean";
+            EvoUI.Shadowed(new Rect(r.center.x - 80, r.yMax + 2, 160, 20), tip, EvoUI.centreSmallLight, c, 1f);
+        }
+
+        /// <summary>Controlling an animal: a slim see-through strip at the top with the time, the game speed and the keys.</summary>
+        void GameStrip()
+        {
+            float light = Mathf.Max(0, Mathf.Sin(tick / EvoLighting.DayTicks * Mathf.PI * 2));
+            string text = $"LIVE  ·  day {Mathf.FloorToInt(tick / EvoLighting.DayTicks) + 1}, {(light > 0.05f ? "daytime" : "night")}  ·  {CtlSpeeds[controlSpeedIndex]:0} ticks/s  [ ]"
+                        + $"  ·  {(journalOpen ? "JOURNAL" : playing ? "P pause" : "PAUSED · P to play")}  ·  J journal  ·  Enter let go";
+            var st = EvoUI.centreSmallLight;
+            float w = st.CalcSize(new GUIContent(text)).x + 36f;
+            var r = new Rect((Screen.width - w) * 0.5f, 14f, w, 28f);
+            EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.38f), 14f);
+            GUI.Label(r, text, st);
+            gameHud.Pillars(new Vector2(r.xMax + 14f, r.y + 3f), hudInfo.pillars);
+        }
+
+        void Notify(string text)
+        {
+            if (banner == null || Time.realtimeSinceStartup >= bannerUntil - 1f) { banner = text; bannerUntil = Time.realtimeSinceStartup + 4f; }
+            else if (bannerQueue.Count < 8) bannerQueue.Enqueue(text);
+        }
+
+        void NextBanner()
+        {
+            if (bannerQueue.Count > 0 && (banner == null || Time.realtimeSinceStartup >= bannerUntil))
+            { banner = bannerQueue.Dequeue(); bannerUntil = Time.realtimeSinceStartup + 4f; }
+        }
+
+        void ToggleJournal()
+        {
+            journalOpen = !journalOpen;
+            if (journalOpen) { playingBeforeJournal = playing; playing = false; }
+            else playing = playingBeforeJournal;
+        }
+
+        /// <summary>Where a point in the world is on screen (GUI coordinates); false behind the camera or the globe.</summary>
+        bool OnScreen(Vector3 wp, out Vector2 gui)
+        {
+            gui = default;
+            if (data.IsPlanet && Vector3.Dot(wp.normalized, cam.transform.position - wp) < -2f) return false;
+            var sp = cam.WorldToScreenPoint(EvoCreatures.Curved(wp));
+            if (sp.z <= 0) return false;
+            gui = new Vector2(sp.x, Screen.height - sp.y);
+            return true;
+        }
+
+        bool AnimalOnScreen(int animalId, float lift, out Vector2 gui, out float depth)
+        {
+            gui = default; depth = 0f;
+            foreach (var a in animals)
+            {
+                if (a.id != animalId) continue;
+                var wp = creatures.WorldPos(a, rig.target);
+                depth = Vector3.Distance(cam.transform.position, wp);
+                return OnScreen(wp + wp.normalized * lift, out gui);
+            }
+            return false;
+        }
+
+        int homeStageShown = -2; Vector3 homePShown;
+        int coverSig, clearVersion = -1;
+        readonly List<(double x, double y, double z, double r)> simClear = new List<(double, double, double, double)>();
+        EvoColonies colonies;
+        EvoCanopy canopy;
+
+        /// <summary>Live play: hand the player's home to the world (EvoNests draws its stones and cairn, the ground memory
+        /// beds the ground round it), and rebuild the floor when the home appears, moves or grows a stage.</summary>
+        void HomeVisuals()
+        {
+            bool on = false; Vector3 pU = default; int stage = 0;
+            var h = possess.journal?.current;
+            if (liveRun != null && h != null && liveRun.k.homeOn)
+            {
+                on = true; stage = h.stage;
+                pU = EvoPlanet.ToUnity(new Vector3((float)h.x, (float)h.y, (float)h.z));
+            }
+            if (world.nests != null) { world.nests.homeOn = on; world.nests.homeP = pU; world.nests.homeStage = stage; }
+            var cl = world.plants.clearings;
+            cl.Clear();
+            if (on) cl.Add((pU, (float)(SimRun.HOME_CLEAR * SimRun.HOME_CLEAR)));
+            if (colonies != null)
+                foreach (var c in colonies.colonies) { float cr = EvoColonies.ClearRadius(c.stage); cl.Add((c.p, cr * cr)); }
+            if (data.IsPlanet)
+            {
+                canopy ??= new EvoCanopy(data);
+                canopy.Update(tick);
+                colonies ??= new EvoColonies(data) { isWet = p => world.SpotAt(p).wet || world.UnderRiver(p) };
+                colonies.Update(tick);
+                if (world.nests != null) world.nests.colonies = colonies.colonies;
+            }
+            if (world.cover != null)
+            {
+                // keep the ground clear under the home's bed and each colony's (EvoNests.DrawSite: bed 2.5 m x (1.1 + 0.3 stage))
+                var cs = world.cover.sites;
+                int before = cs.Count, sig = 0;
+                cs.Clear();
+                if (on) { cs.Add((pU, (float)SimRun.HOME_CLEAR)); sig = 1 + stage; }
+                if (colonies != null) foreach (var c in colonies.colonies) { cs.Add((c.p, EvoColonies.ClearRadius(c.stage))); sig = sig * 7 + c.stage + 1; }
+                if (cs.Count != before || sig != coverSig) world.cover.Invalidate();
+                coverSig = sig;
+            }
+            // live play: the sim keeps the colonies' ground clear too (the home's it clears itself: ClearForHome)
+            if (liveRun != null && colonies != null && colonies.version != clearVersion)
+            {
+                clearVersion = colonies.version;
+                simClear.Clear();
+                foreach (var c in colonies.colonies)
+                {
+                    var s = EvoPlanet.ToSim(c.p);
+                    simClear.Add((s.x, s.y, s.z, EvoColonies.ClearRadius(c.stage)));
+                }
+                liveRun.SetClearings(simClear);
+            }
+            if (world.cover != null)
+            {
+                var m = world.cover.memory;
+                m.homeOn = on; m.homeP = pU; m.homeR = 5f + 2f * stage;
+                int shown = on ? stage : -2;
+                if (shown != homeStageShown || (on && (pU - homePShown).sqrMagnitude > 1f)) world.cover.Invalidate();
+            }
+            homeStageShown = on ? stage : -2; homePShown = pU;
+        }
+
+        /// <summary>The game's markers in the world: what your young were born with, the one Tab picked out, your home.</summary>
+        void GameMarkers()
+        {
+            ref var k = ref liveRun.k;
+            var line = possess.line;
+            var small = EvoUI.centreSmallLight;
+            // pups with something new (a bud, or genes from another kind), near the camera
+            foreach (var kv in line.notes)
+            {
+                if (!AnimalOnScreen(kv.Key, 1.4f, out var g, out float depth) || depth > 45f) continue;
+                var c = kv.Value.hybrid ? EvoUI.Sun : EvoUI.Teal;
+                float w = small.CalcSize(new GUIContent(kv.Value.text)).x + 16f;
+                var r = new Rect(g.x - w / 2, g.y - 26f, w, 18f);
+                EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.45f), 9f);
+                EvoUI.Round(new Rect(r.x, r.y, r.width, r.height), new Color(c.r, c.g, c.b, 0.9f), 9f, 1.5f);
+                GUI.Label(r, kv.Value.text, small);
+            }
+            // the one Tab picked out: a teal ring and a small card
+            int sel = possess.selected;
+            if (sel >= 0 && k.alive[sel])
+            {
+                int sid = (int)k.ids[sel];
+                if (AnimalOnScreen(sid, 0.6f, out var g, out float depth))
+                {
+                    float size = Mathf.Clamp(340f / Mathf.Max(1f, depth), 24f, 76f);
+                    EvoUI.Round(new Rect(g.x - size / 2, g.y - size / 2, size, size), new Color(EvoUI.Teal.r, EvoUI.Teal.g, EvoUI.Teal.b, 0.95f), size / 2, 3f);
+                    long age = k.age[sel];
+                    float e = (float)(k.energy[sel] / k.stats[sel * SimKernel.NS + 3]);
+                    string grown = age >= EvoLineage.Grown ? "grown · hold Tab to become it" : $"grows up in {EvoLineage.Grown - age} ticks";
+                    string note = line.notes.TryGetValue(sid, out var nt) ? nt.text : null;
+                    string text = $"gen {line.GenOf(sid)} · energy {e * 100f:0}% · {grown}" + (note != null ? "\n" + note : "") + "\nbacked: your heir if you die near it";
+                    var st = new GUIStyle(EvoUI.centreSmallLight) { wordWrap = true };
+                    var cr = new Rect(g.x - 130f, g.y + size / 2 + 6f, 260f, st.CalcHeight(new GUIContent(text), 248f) + 10f);
+                    EvoUI.Round(cr, new Color(0.05f, 0.06f, 0.09f, 0.55f), 10f);
+                    GUI.Label(new Rect(cr.x + 6, cr.y + 5, cr.width - 12, cr.height - 10), text, st);
+                }
+            }
+            // home: a marker where it is, or pinned to the screen edge pointing the way
+            var home = possess.journal.current;
+            if (home != null && k.homeOn)
+            {
+                var pS = new Vector3((float)home.x, (float)home.y, (float)home.z);
+                var pU = EvoPlanet.ToUnity(pS).normalized;
+                pU *= data.planet.R + world.WaterOrGroundP(pU * data.planet.R);
+                int hs = possess.Slot;
+                double d = hs >= 0 ? SimPlanet.Dist3(k.pos[hs * 3], k.pos[hs * 3 + 1], k.pos[hs * 3 + 2], home.x, home.y, home.z) : 0;
+                string next = home.Next();
+                string label = EvoJournal.StageNames[home.stage] + (next != null ? $" · {next}" : "") + $" · {d:0} away";
+                bool vis = OnScreen(pU + pU.normalized * 2f, out var g);
+                const float m = 40f;
+                if (!vis)
+                {
+                    // behind: point from the screen centre toward where it is, pinned to the edge
+                    var sp = cam.WorldToScreenPoint(pU);
+                    var dir = new Vector2(sp.x - Screen.width * 0.5f, -(sp.y - Screen.height * 0.5f));
+                    if (sp.z < 0) dir = -dir;
+                    if (dir.sqrMagnitude < 1e-3f) dir = Vector2.up;
+                    dir.Normalize();
+                    float sx = (Screen.width * 0.5f - m) / Mathf.Max(1e-3f, Mathf.Abs(dir.x)), sy = (Screen.height * 0.5f - m) / Mathf.Max(1e-3f, Mathf.Abs(dir.y));
+                    g = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f) + dir * Mathf.Min(sx, sy);
+                }
+                else { g.x = Mathf.Clamp(g.x, m, Screen.width - m); g.y = Mathf.Clamp(g.y, m, Screen.height - m); }
+                var hc = home.stage >= 3 ? EvoUI.Sun : home.stage == 2 ? EvoUI.Coral : EvoUI.Teal;
+                EvoUI.Round(new Rect(g.x - 7, g.y - 7, 14, 14), new Color(hc.r, hc.g, hc.b, 0.95f), 7f);
+                EvoUI.Round(new Rect(g.x - 11, g.y - 11, 22, 22), new Color(1, 1, 1, 0.8f), 11f, 1.5f);
+                float w = small.CalcSize(new GUIContent(label)).x + 16f;
+                var r = new Rect(Mathf.Clamp(g.x - w / 2, 8f, Screen.width - w - 8f), g.y + 14f, w, 18f);
+                EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.45f), 9f);
+                GUI.Label(r, label, small);
+            }
+            NestMarkers(small);
+        }
+
+        readonly List<(double d, int q)> nestNear = new List<(double, int)>();
+
+        /// <summary>Clutches near the animal you play (the nearest 10 within 30): what nest, how many eggs, whose (yours, your
+        /// kind's, another kind's), and beside one, whether Space smashes it (SimKernel.Smash) or what it would take.</summary>
+        void NestMarkers(GUIStyle small)
+        {
+            ref var k = ref liveRun.k;
+            int hs = possess.Slot;
+            if (hs < 0 || !k.alive[hs]) return;
+            double hx = k.pos[hs * 3], hy = k.pos[hs * 3 + 1], hz = k.pos[hs * 3 + 2];
+            nestNear.Clear();
+            for (int q = 0; q < SimKernel.NNEST; q++)
+            {
+                if (k.neggs[q] <= 0) continue;
+                double d = SimPlanet.Dist3(k.npos[q * 3], k.npos[q * 3 + 1], k.npos[q * 3 + 2], hx, hy, hz);
+                if (d < 30.0) nestNear.Add((d, q));
+            }
+            if (nestNear.Count == 0) return;
+            nestNear.Sort((a, b) => a.d.CompareTo(b.d));
+            bool fly = k.flying[hs];
+            bool wet = k.wsd[SimPlanet.CellOf(hx, hy, hz, SimKernel.NWW)] > 0f;
+            double reach = k.stats[hs * SimKernel.NS + 4] + 1.5;
+            long hid = k.ids[hs];
+            int gh = hs * SimKernel.NG;
+            for (int n = 0; n < nestNear.Count && n < 10; n++)
+            {
+                var (d, q) = nestNear[n];
+                int t = (int)k.ntype[q];
+                var pU = EvoPlanet.ToUnity(new Vector3((float)k.npos[q * 3], (float)k.npos[q * 3 + 1], (float)k.npos[q * 3 + 2])).normalized;
+                pU *= data.planet.R + world.WaterOrGroundP(pU * data.planet.R) + (t == SimKernel.N_HIGH ? 3f : 0.8f);
+                if (!OnScreen(pU, out var g)) continue;
+                bool mine = k.nowner[q] == hid;
+                int gn = q * SimKernel.NG;
+                double cd = System.Math.Abs(k.ngenes[gn + 12] - k.genes[gh + 12]) + System.Math.Abs(k.ngenes[gn + 13] - k.genes[gh + 13]) + System.Math.Abs(k.ngenes[gn + 14] - k.genes[gh + 14]);
+                bool kin = cd < SimKernel.KIN_CD;
+                long eggs = k.neggs[q];
+                string text = $"{SimRun.NestNames[t]} · {eggs} egg{(eggs == 1 ? "" : "s")} · {(mine ? "yours" : kin ? "your kind's" : "another kind's")}";
+                if (!mine && d < reach)
+                    text += k.SmashReach(hs, q, fly, wet) ? " · Space: smash" :
+                            t == SimKernel.N_DEN ? " · needs digging claws" : t == SimKernel.N_SPAWN ? " · in the water" : " · out of reach";
+                var c = mine ? EvoUI.Teal : kin ? EvoUI.Sun : EvoUI.Coral;
+                float w = small.CalcSize(new GUIContent(text)).x + 16f;
+                var r = new Rect(g.x - w / 2, g.y - 9f, w, 18f);
+                EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.45f), 9f);
+                EvoUI.Round(r, new Color(c.r, c.g, c.b, 0.9f), 9f, 1.5f);
+                GUI.Label(r, text, small);
+            }
+        }
+
+        static readonly (string key, string what)[] PauseKeys = {
+            ("W  ·  Shift", "walk  ·  run"),
+            ("A / D", "turn"),
+            ("F", "eat from the plant in front of you (it needs fruit; hold to keep eating)"),
+            ("Space", "bite  (beside a nest that isn't yours: smash an egg)"),
+            ("R", "fly / land  (once your kind has wings)"),
+            ("X", "alarm call: warns your kind nearby"),
+            ("B", "fed: breed now  ·  not fed: breeding on its own / by hand  ·  by a willing partner: mate"),
+            ("Q", "rally call: your kind follows you for a while"),
+            ("hold Q", "standing still: make a home here (your kind settles round it)"),
+            ("Tab", "back the next of your young  (your heir if you die near it)"),
+            ("hold Tab", "become that young one, once it's grown"),
+            ("J", "field journal: the four pillars and what you've done"),
+            ("P  ·  [ ]", "pause / play  ·  game speed"),
+            ("Enter / Esc", "let go of the animal"),
+            ("mouse", "drag to look around  ·  scroll to zoom"),
+        };
+
+        /// <summary>Play mode, paused (P): the controls, and what the markers mean.</summary>
+        void PausePanel()
+        {
+            var key = new GUIStyle(EvoUI.body) { fontStyle = FontStyle.Bold, normal = { textColor = EvoUI.Sun } };
+            var what = new GUIStyle(EvoUI.body) { wordWrap = true, normal = { textColor = EvoUI.Paper } };
+            float w = Mathf.Min(620f, Screen.width - 80f), rowH = 22f;
+            float h = 96f + PauseKeys.Length * rowH + 64f;
+            var r = new Rect((Screen.width - w) / 2, Mathf.Max(56f, (Screen.height - h) / 2), w, h);
+            EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.78f), 18f);
+            GUI.Label(new Rect(r.x, r.y + 16, w, 30), "Paused", new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = EvoUI.Paper } });
+            GUI.Label(new Rect(r.x, r.y + 48, w, 20), "P to play", new GUIStyle(EvoUI.centreSmallLight));
+            float y = r.y + 82f, kx = r.x + 30f, kw = 110f;
+            foreach (var (k, d) in PauseKeys)
+            {
+                GUI.Label(new Rect(kx, y, kw, rowH), k, key);
+                GUI.Label(new Rect(kx + kw + 10f, y, w - kw - 70f, rowH), d, what);
+                y += rowH;
+            }
+            y += 12f;
+            var small = new GUIStyle(EvoUI.small) { wordWrap = true, normal = { textColor = new Color(1, 1, 1, 0.75f) } };
+            GUI.Label(new Rect(kx, y, w - 60f, 44f),
+                "Markers: the ring over an animal is your bite (coral in reach, green = kin, never bitten). Nests near you are tagged " +
+                "teal (yours), yellow (your kind's) or coral (another kind's). Your home is the dot with its stage; off screen it points the way.", small);
+        }
+
+        // ---------------------------------------------------------------- the world browser (watching, not playing)
+        enum BrowseKind { Nests, Colonies, Home }
+        int browseColony = -1;
+        BrowseKind browseKind = BrowseKind.Nests;
+        int browseNestId = -1;
+        Rect browserRect;
+        readonly List<NestLife> browseList = new List<NestLife>();
+        static readonly string[] NestKindNames = { "Den", "Spawning bed", "Mound", "Tree nest" };
+
+        /// <summary>Nests with eggs in them at the playhead, in the order they were laid.</summary>
+        void ActiveNests(List<NestLife> list)
+        {
+            list.Clear();
+            var ns = data.nests;
+            for (int i = data.NestIndex(tick); i < ns.Count; i++)
+            {
+                var n = ns[i];
+                if (n.laid > tick) break;
+                if (tick < n.end && n.EggsAt(tick) > 0) list.Add(n);
+            }
+        }
+
+        bool HomeAvailable(out Vector3 pU, out EvoJournal.Home home)
+        {
+            pU = default; home = possess.journal?.current;
+            if (liveRun == null || home == null || !liveRun.k.homeOn) return false;
+            pU = EvoPlanet.ToUnity(new Vector3((float)home.x, (float)home.y, (float)home.z));
+            return true;
+        }
+
+        void LookAtObject(Vector3 pU, float dist)
+        {
+            story.Stop(); rig.cinematic = false; rig.followId = -1;
+            rig.LookAt(pU, dist);
+        }
+
+        /// <summary>A small card under the HUD: pick a kind of world object (nests, your home) and click through them; the
+        /// camera flies to each. Only while watching (in play mode the camera stays on your animal).</summary>
+        void WorldBrowser()
+        {
+            if (!data.IsPlanet) { browserRect = default; return; }
+            bool hasHome = HomeAvailable(out var homeP, out var home);
+            if (browseKind == BrowseKind.Home && !hasHome) browseKind = BrowseKind.Nests;
+            var r = new Rect(Margin, HudRect.yMax + 8f, 336f, 78f);
+            browserRect = r;
+            EvoUI.Card(r);
+            GUI.Label(new Rect(r.x + 16, r.y + 8, 120, 22), "World", EvoUI.heading);
+            float cx = r.x + 96f;
+            if (EvoUI.Chip(new Rect(cx, r.y + 9, 62, 22), "Nests", browseKind == BrowseKind.Nests)) browseKind = BrowseKind.Nests;
+            if (EvoUI.Chip(new Rect(cx + 66, r.y + 9, 80, 22), "Colonies", browseKind == BrowseKind.Colonies)) browseKind = BrowseKind.Colonies;
+            if (hasHome && EvoUI.Chip(new Rect(cx + 150, r.y + 9, 62, 22), "Home", browseKind == BrowseKind.Home))
+            {
+                browseKind = BrowseKind.Home;
+                LookAtObject(homeP, 14f);
+            }
+            var row = new Rect(r.x + 16, r.y + 40, r.width - 32, 28);
+            if (browseKind == BrowseKind.Home)
+            {
+                string next = home.Next();
+                string label = $"Your {EvoJournal.StageNames[home.stage]}" + (next != null ? $"  ·  next: {next}" : "");
+                if (EvoUI.Button(row, label, EvoUI.Teal)) LookAtObject(homeP, 14f);
+                return;
+            }
+            if (browseKind == BrowseKind.Colonies) { BrowseColonies(row); return; }
+            ActiveNests(browseList);
+            if (browseList.Count == 0) { GUI.Label(row, "No nests with eggs right now", EvoUI.small); return; }
+            int cur = browseList.FindIndex(n => n.id == browseNestId);
+            var prev = new Rect(row.x, row.y, 30, row.height);
+            var main = new Rect(row.x + 36, row.y, row.width - 72, row.height);
+            var nextR = new Rect(row.xMax - 30, row.y, 30, row.height);
+            int go = 0;
+            if (EvoUI.Button(prev, "<", EvoUI.Ink)) go = -1;
+            if (EvoUI.Button(nextR, ">", EvoUI.Ink)) go = 1;
+            string text;
+            if (cur >= 0)
+            {
+                var n = browseList[cur];
+                int eggs = n.EggsAt(tick);
+                text = $"{NestKindNames[Mathf.Clamp(n.type, 0, 3)]} {cur + 1} / {browseList.Count}  ·  {eggs} egg{(eggs == 1 ? "" : "s")}";
+            }
+            else text = $"{browseList.Count} nest{(browseList.Count == 1 ? "" : "s")} with eggs  ·  click to visit";
+            if (EvoUI.Button(main, text, EvoUI.Teal)) go = 1;
+            if (go != 0)
+            {
+                int i = cur < 0 ? (go > 0 ? 0 : browseList.Count - 1) : (cur + go + browseList.Count) % browseList.Count;
+                var n = browseList[i];
+                browseNestId = n.id;
+                LookAtObject(n.type == 3 ? n.p + n.p.normalized * 2f : n.p, 7f);
+            }
+        }
+
+        /// <summary>The world browser on colonies: biggest first; each click flies to the next.</summary>
+        void BrowseColonies(Rect row)
+        {
+            var list = colonies?.colonies;
+            if (list == null || list.Count == 0) { GUI.Label(row, "No colonies yet: no kind keeps nesting in one place", EvoUI.small); return; }
+            if (browseColony >= list.Count) browseColony = -1;
+            var prev = new Rect(row.x, row.y, 30, row.height);
+            var main = new Rect(row.x + 36, row.y, row.width - 72, row.height);
+            var nextR = new Rect(row.xMax - 30, row.y, 30, row.height);
+            int go = 0;
+            if (EvoUI.Button(prev, "<", EvoUI.Ink)) go = -1;
+            if (EvoUI.Button(nextR, ">", EvoUI.Ink)) go = 1;
+            string text;
+            if (browseColony >= 0)
+            {
+                var c = list[browseColony];
+                string name = c.species < data.species.Count ? data.species[c.species].name : "?";
+                text = $"{name} {EvoJournal.StageNames[c.stage]}  ·  {c.nests} nests";
+            }
+            else text = $"{list.Count} colon{(list.Count == 1 ? "y" : "ies")}  ·  click to visit";
+            if (EvoUI.Button(main, text, EvoUI.Coral)) go = 1;
+            if (go != 0)
+            {
+                browseColony = browseColony < 0 ? (go > 0 ? 0 : list.Count - 1) : (browseColony + go + list.Count) % list.Count;
+                LookAtObject(list[browseColony].p, 22f);
+            }
+        }
+
+        static Material loaderMat;
+
+        /// <summary>While the world is being made: a spinning wireframe globe, a thin progress bar, the step now running
+        /// (and for how long), and the steps before it with their times, so a long step never looks like a hang.</summary>
+        /// <summary>reveal: 0 while loading; 0..1 as it goes: the globe pops (a quick springy swell) while the words fade,
+        /// then an iris opens from it to the edges of the screen, the globe growing with it and fading away.</summary>
+        void LoaderGUI(float reveal)
+        {
+            EvoUI.Init();
+            float W = Screen.width, H = Screen.height, now = Time.realtimeSinceStartup;
+            var back = new Color(0.04f, 0.05f, 0.08f, 1f);
+            float r = Mathf.Min(H * 0.13f, 110f), cx = W * 0.5f, cy = H * 0.4f;
+            if (reveal > 0f)
+            {
+                float pop = reveal < 0.25f ? Mathf.Sin(reveal / 0.25f * Mathf.PI) * 0.18f : 0f;          // the springy swell
+                float open = Mathf.Clamp01((reveal - 0.18f) / 0.82f);
+                open = open < 0.5f ? 4f * open * open * open : 1f - Mathf.Pow(-2f * open + 2f, 3f) / 2f;   // ease in-out
+                float diag = Mathf.Sqrt(W * W + H * H);
+                float hole = Mathf.Lerp(r * 0.98f, diag, open);
+                if (Event.current.type == EventType.Repaint)
+                {
+                    DrawIris(cx, cy, hole, diag + 10f, back);
+                    DrawGlobe(cx, cy, r * (1f + pop) * (1f + 2.5f * open), now * 0.5f, 1f - open);
+                }
+                GUI.color = new Color(1, 1, 1, 1f - Mathf.Clamp01(reveal / 0.2f));
+                var tStyle = new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = EvoUI.Paper } };
+                GUI.Label(new Rect(0, cy + r + 22, W, 32), "Ready", tStyle);
+                GUI.color = Color.white;
+                return;
+            }
+            var prev = GUI.color; GUI.color = back; GUI.DrawTexture(new Rect(0, 0, W, H), Texture2D.whiteTexture); GUI.color = prev;
+            if (Event.current.type == EventType.Repaint) DrawGlobe(cx, cy, r, now * 0.5f);
+            var title = new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = EvoUI.Paper } };
+            GUI.Label(new Rect(0, cy + r + 22, W, 32), live ? "Making a new world" : "Opening the run", title);
+            // progress: steps done of about how many a start takes
+            int total = live ? LiveSteps : ReplaySteps;
+            float frac = Mathf.Clamp01(loadLog.Count / (float)total);
+            var bar = new Rect(cx - 140, cy + r + 62, 280, 4);
+            EvoUI.Round(bar, new Color(1, 1, 1, 0.12f), 2f);
+            if (frac > 0) EvoUI.Round(new Rect(bar.x, bar.y, bar.width * frac, bar.height), EvoUI.Teal, 2f);
+            var cur = new GUIStyle(EvoUI.centreLight) { fontSize = 15 };
+            string dots = new string('.', 1 + (int)(now * 2.5f) % 3);
+            GUI.Label(new Rect(0, cy + r + 76, W, 24), (loadPhase ?? "Starting") + dots, cur);
+            var small = new GUIStyle(EvoUI.centreSmallLight) { normal = { textColor = new Color(1, 1, 1, 0.55f) } };
+            GUI.Label(new Rect(0, cy + r + 100, W, 18), $"{now - phaseStart:0.0}s  ·  {now - loadStart:0}s in all", small);
+            // the steps before, newest first, fading
+            float y = cy + r + 130;
+            for (int q = loadLog.Count - 1, k = 0; q >= 0 && k < 6; q--, k++)
+            {
+                var st = new GUIStyle(small) { normal = { textColor = new Color(1, 1, 1, 0.45f - 0.06f * k) } };
+                GUI.Label(new Rect(0, y, W, 18), $"{loadLog[q].text}  ·  {loadLog[q].secs:0.0}s", st);
+                y += 18;
+            }
+        }
+
+        static void LoaderMat()
+        {
+            if (loaderMat == null)
+            {
+                loaderMat = new Material(Shader.Find("Hidden/Internal-Colored")) { hideFlags = HideFlags.HideAndDontSave };
+                loaderMat.SetInt("_SrcBlend", (int)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                loaderMat.SetInt("_DstBlend", (int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+                loaderMat.SetInt("_Cull", (int)UnityEngine.Rendering.CullMode.Off);
+                loaderMat.SetInt("_ZWrite", 0);
+                loaderMat.SetInt("_ZTest", (int)UnityEngine.Rendering.CompareFunction.Always);
+            }
+        }
+
+        /// <summary>The backdrop with a round hole (radius inner) in it: a ring out to radius outer.</summary>
+        static void DrawIris(float cx, float cy, float inner, float outer, Color col)
+        {
+            LoaderMat();
+            GL.PushMatrix();
+            loaderMat.SetPass(0);
+            GL.LoadPixelMatrix(0, Screen.width, Screen.height, 0);
+            GL.Begin(GL.QUADS);
+            GL.Color(col);
+            const int N = 128;
+            for (int q = 0; q < N; q++)
+            {
+                float a0 = q * 2f * Mathf.PI / N, a1 = (q + 1) * 2f * Mathf.PI / N;
+                float c0 = Mathf.Cos(a0), s0 = Mathf.Sin(a0), c1 = Mathf.Cos(a1), s1 = Mathf.Sin(a1);
+                GL.Vertex3(cx + c0 * inner, cy + s0 * inner, 0); GL.Vertex3(cx + c0 * outer, cy + s0 * outer, 0);
+                GL.Vertex3(cx + c1 * outer, cy + s1 * outer, 0); GL.Vertex3(cx + c1 * inner, cy + s1 * inner, 0);
+            }
+            GL.End();
+            GL.PopMatrix();
+        }
+
+        /// <summary>A wireframe globe turning (latitude rings and meridians, the far side faint), tilted like a planet.</summary>
+        static void DrawGlobe(float cx, float cy, float r, float spin, float alpha = 1f)
+        {
+            LoaderMat();
+            GL.PushMatrix();
+            loaderMat.SetPass(0);
+            GL.LoadPixelMatrix(0, Screen.width, Screen.height, 0);
+            GL.Begin(GL.LINES);
+            var col = EvoUI.Teal;
+            float tilt = 0.41f, ct = Mathf.Cos(tilt), stl = Mathf.Sin(tilt), cs = Mathf.Cos(spin), ss = Mathf.Sin(spin);
+            Vector3 P(float lat, float lon)
+            {
+                float x = Mathf.Cos(lat) * Mathf.Cos(lon), y = Mathf.Sin(lat), z = Mathf.Cos(lat) * Mathf.Sin(lon);
+                float x1 = x * cs - z * ss, z1 = x * ss + z * cs;               // spin about the axis
+                float y2 = y * ct - z1 * stl, z2 = y * stl + z1 * ct;           // tilt toward the viewer
+                return new Vector3(x1, y2, z2);
+            }
+            void Seg(Vector3 a, Vector3 b)
+            {
+                float front = Mathf.Clamp01((a.z + b.z) * 0.5f * 2f + 0.5f);   // z > 0 faces us
+                GL.Color(new Color(col.r, col.g, col.b, Mathf.Lerp(0.12f, 0.9f, front) * alpha));
+                GL.Vertex3(cx + a.x * r, cy - a.y * r, 0); GL.Vertex3(cx + b.x * r, cy - b.y * r, 0);
+            }
+            const int N = 48;
+            for (int la = -2; la <= 2; la++)                                     // rings every 30 degrees
+            {
+                float lat = la * Mathf.PI / 6f;
+                for (int q = 0; q < N; q++) Seg(P(lat, q * 2f * Mathf.PI / N), P(lat, (q + 1) * 2f * Mathf.PI / N));
+            }
+            for (int m = 0; m < 6; m++)                                          // meridians every 30 degrees
+            {
+                float lon = m * Mathf.PI / 6f;
+                for (int q = 0; q < N / 2; q++) Seg(P(-Mathf.PI / 2 + q * Mathf.PI / (N / 2), lon), P(-Mathf.PI / 2 + (q + 1) * Mathf.PI / (N / 2), lon));
+                for (int q = 0; q < N / 2; q++) Seg(P(-Mathf.PI / 2 + q * Mathf.PI / (N / 2), lon + Mathf.PI), P(-Mathf.PI / 2 + (q + 1) * Mathf.PI / (N / 2), lon + Mathf.PI));
+            }
+            GL.Color(new Color(col.r, col.g, col.b, 0.55f * alpha));            // the rim
+            for (int q = 0; q < 96; q++)
+            {
+                float a0 = q * 2f * Mathf.PI / 96, a1 = (q + 1) * 2f * Mathf.PI / 96;
+                GL.Vertex3(cx + Mathf.Cos(a0) * r, cy + Mathf.Sin(a0) * r, 0); GL.Vertex3(cx + Mathf.Cos(a1) * r, cy + Mathf.Sin(a1) * r, 0);
+            }
+            GL.End();
+            GL.PopMatrix();
+        }
+
+        /// <summary>J: the field journal (the game pauses). The pillars toward a kind that could settle, and the entries:
+        /// done, noted (seen but not yet done), and open.</summary>
+        // naming your own kind (only the player names a species; the rest go by their description)
+        string nameDraft; int nameFor = -1; bool nameEditing;
+        void NameField(Rect at, GUIStyle body, GUIStyle dim)
+        {
+            int sp = possess.species;
+            if (sp < 0 || sp >= data.species.Count) { nameEditing = false; return; }
+            if (nameFor != sp) { nameFor = sp; nameDraft = data.IsNamed(sp) ? data.species[sp].name : ""; }
+            GUI.Label(new Rect(at.x - 80, at.y + 3, 78, 20), "Your kind:", dim);
+            GUI.SetNextControlName("kindName");
+            string was = nameDraft;
+            nameDraft = GUI.TextField(at, nameDraft ?? "", 28);
+            nameEditing = GUI.GetNameOfFocusedControl() == "kindName";
+            if (nameDraft != was) data.NameSpecies(sp, nameDraft);
+            if (string.IsNullOrEmpty(nameDraft) && !nameEditing)
+                GUI.Label(new Rect(at.x + 6, at.y + 3, at.width - 8, 20), $"name it ({data.species[sp].common})", dim);
+            var e = Event.current;
+            if (nameEditing && e.type == EventType.KeyDown && (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.Escape))
+            { GUI.FocusControl(null); nameEditing = false; e.Use(); }
+        }
+
+        void JournalPanel()
+        {
+            var jr = possess.journal;
+            float w = Mathf.Min(760f, Screen.width - 80f), h = Mathf.Min(560f, Screen.height - 120f);
+            var r = new Rect((Screen.width - w) / 2, (Screen.height - h) / 2, w, h);
+            EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.72f), 18f);
+            var title = new GUIStyle(EvoUI.title) { normal = { textColor = Color.white } };
+            var head = new GUIStyle(EvoUI.heading) { normal = { textColor = Color.white } };
+            var body = new GUIStyle(EvoUI.body) { normal = { textColor = new Color(1, 1, 1, 0.92f) } };
+            var dim = new GUIStyle(EvoUI.body) { normal = { textColor = new Color(1, 1, 1, 0.4f) } };
+            GUI.Label(new Rect(r.x + 28, r.y + 18, w - 56, 32), "Field journal", title);
+            NameField(new Rect(r.xMax - 248, r.yMax - 36, 220, 24), body, dim);   // bottom right, under every page
+            int page = JournalTabs(r, dim);
+            if (page == 1) { SurvivalBody(r, head, body, dim); return; }
+            if (page == 2) { SpeciesPage(r, head, dim); return; }
+            GUI.Label(new Rect(r.x + 28, r.y + 50, w - 56, 20),
+                jr.Ready ? "Your kind is ready to settle down." : "Fill the pillars, in any order, and your kind will be ready to settle down.", body);
+            var line = possess.line;
+            GUI.Label(new Rect(r.x + 28, r.y + 72, w - 56, 20),
+                $"Your line: {line.alive} alive · {line.born} born · {line.deepest + 1} generations · {line.branches} branch{(line.branches == 1 ? "" : "es")}", dim);
+            float colW = (w - 56) / EvoJournal.PillarCount, top = r.y + 104;
+            for (int p = 0; p < EvoJournal.PillarCount; p++)
+            {
+                float x = r.x + 28 + p * colW, y = top;
+                var pc = EvoGameHud.PillarColour(p);
+                bool stub = p == (int)EvoJournal.Pillar.Fourth;
+                GUI.Label(new Rect(x, y, colW - 12, 24), EvoJournal.PillarNames[p], stub ? new GUIStyle(head) { normal = { textColor = new Color(1, 1, 1, 0.4f) } } : head);
+                y += 28;
+                EvoUI.Round(new Rect(x, y, colW - 20, 6), new Color(1, 1, 1, 0.15f), 3f);
+                float f = jr.Fill((EvoJournal.Pillar)p);
+                if (f > 0) EvoUI.Round(new Rect(x, y, (colW - 20) * f, 6), pc, 3f);
+                y += 16;
+                if (stub) { GUI.Label(new Rect(x, y, colW - 16, 40), "still to come", dim); continue; }
+                foreach (var e in jr.entries)
+                {
+                    if ((int)e.pillar != p) continue;
+                    if (y > r.yMax - 40) break;
+                    var st = new GUIStyle(e.done ? body : dim) { wordWrap = true, fontSize = 12 };
+                    if (e.noted && !e.done) st.normal.textColor = new Color(pc.r, pc.g, pc.b, 0.9f);
+                    float eh = st.CalcHeight(new GUIContent(e.title), colW - 32);
+                    // a dot: filled when done, a ring when seen but not yet done, faint when still open
+                    var dot = new Rect(x, y + 4, 9, 9);
+                    if (e.done) EvoUI.Round(dot, pc, 4.5f);
+                    else if (e.noted) EvoUI.Round(dot, pc, 4.5f, 1.5f);
+                    else EvoUI.Round(dot, new Color(1, 1, 1, 0.25f), 4.5f, 1f);
+                    GUI.Label(new Rect(x + 15, y, colW - 32, eh), e.title, st);
+                    y += eh + 4;
+                }
+            }
+            GUI.Label(new Rect(r.x + 28, r.yMax - 30, w - 316, 18), "filled: done   ·   ring: seen, not yet done   ·   J or Esc to close", dim);
+        }
+
+        /// <summary>Choosing who carries your line on: a card for each (A / D or 1-3 to look, Enter to become it).
+        /// The camera is on the one you're looking at, drawn in its own body.</summary>
+        void ChooserPanel()
+        {
+            var ch = possess.choiceText;
+            int n = ch.Count;
+            if (n == 0) return;
+            var title = new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = Color.white } };
+            var sub = new GUIStyle(EvoUI.body) { alignment = TextAnchor.MiddleCenter, normal = { textColor = new Color(1, 1, 1, 0.85f) } };
+            string head = possess.ChooseAlive ? "Who should you become?" : (possess.DeathMessage ?? "You died") + ". Who carries your line on?";
+            var hr = new Rect(0, 26, Screen.width, 34);
+            EvoUI.Round(new Rect(Screen.width * 0.5f - 330, hr.y - 6, 660, 70), new Color(0.05f, 0.06f, 0.09f, 0.45f), 16f);
+            GUI.Label(hr, head, title);
+            GUI.Label(new Rect(0, hr.yMax + 2, Screen.width, 20),
+                "the freshest of your line, as different from each other as the sim made them  ·  A / D look  ·  Enter become"
+                + (possess.ChooseAlive ? "  ·  Esc stay as you are" : ""), sub);
+
+            float cw = 290f, gap = 16f, total = n * cw + (n - 1) * gap;
+            float x0 = (Screen.width - total) * 0.5f, y = Screen.height - 60f - 150f;
+            var body = new GUIStyle(EvoUI.body) { wordWrap = true, fontSize = 12, normal = { textColor = new Color(1, 1, 1, 0.92f) } };
+            var nameS = new GUIStyle(EvoUI.heading) { normal = { textColor = Color.white } };
+            for (int i = 0; i < n; i++)
+            {
+                var r = new Rect(x0 + i * (cw + gap), y, cw, 150f);
+                bool on = i == possess.choice;
+                EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, on ? 0.7f : 0.45f), 14f);
+                if (on) EvoUI.Round(r, EvoUI.Coral, 14f, 2.5f);
+                GUI.Label(new Rect(r.x + 16, r.y + 10, cw - 32, 24), $"{i + 1}", nameS);
+                GUI.Label(new Rect(r.x + 16, r.y + 38, cw - 32, r.height - 48), ch[i], body);
+                if (GUI.Button(r, GUIContent.none, GUIStyle.none))
+                {
+                    if (on) possess.Choose(liveRun, data, i);
+                    else possess.choice = i;
+                }
+            }
+        }
+
+        void GameOverCard()
+        {
+            if (gameOverText == null) return;
+            if (Time.realtimeSinceStartup > gameOverUntil) { gameOverText = null; return; }
+            float w = 560f, h = 150f;
+            var r = new Rect((Screen.width - w) / 2, Screen.height * 0.32f, w, h);
+            EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.75f), 18f);
+            var title = new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = Color.white } };
+            var body = new GUIStyle(EvoUI.body) { alignment = TextAnchor.MiddleCenter, wordWrap = true, normal = { textColor = new Color(1, 1, 1, 0.9f) } };
+            GUI.Label(new Rect(r.x, r.y + 18, w, 32), "Your kind is gone", title);
+            GUI.Label(new Rect(r.x + 24, r.y + 56, w - 48, 60), gameOverText, body);
+            GUI.Label(new Rect(r.x, r.yMax - 30, w, 18), "Click an animal and press Enter to begin a new line   ·   Enter to close", new GUIStyle(body) { fontSize = 11 });
+        }
+
+        public void ToggleStory()
+        {
+            if (story.active) story.Stop();
+            else { story.Start(); playing = true; rig.cinematic = false; }
+        }
+
+        void CheckEvents()
+        {
+            foreach (var e in data.events)
+                if (e.Key > lastTick && e.Key <= tick) { banner = $"t={e.Key:N0} · {e.Value}"; bannerUntil = Time.realtimeSinceStartup + 4f; }
+            foreach (var u in data.unlocks)
+                if (u.Key > lastTick && u.Key <= tick) { banner = $"t={u.Key:N0} · {u.Value} can now evolve"; bannerUntil = Time.realtimeSinceStartup + 4f; }
+            lastTick = tick;
+        }
+
+        // ------------------------------------------------------------ UI
+        // Clean white cards with round corners, ink outlines and hard shadows, pill buttons and chips (EvoUI).
+        const float TimelineH = 92f, LegendW = 300f, Margin = 16f, HudW = 452f;
+        float hudH = 200f;
+
+        Rect TimelineRect => new Rect(Margin, Screen.height - Margin - TimelineH, Screen.width - 2 * Margin, TimelineH);
+        Rect HudRect => new Rect(Margin, Margin, HudW, hudH);
+        Rect LegendRect => new Rect(Screen.width - LegendW - Margin, Margin, LegendW,
+                                    Mathf.Min(Screen.height - TimelineH - 3 * Margin - 8, 62 + 38 * (data?.species.Count ?? 0)));
+        Rect GraphRect => new Rect(TimelineRect.x + 12, TimelineRect.y + 12, TimelineRect.width - 24, TimelineRect.height - 24);
+
+        bool MouseOverUI()
+        {
+            if (!showUI || Mouse.current == null || (liveView && possess.Active)) return false;   // the game HUD has nothing to click
+            var p = Mouse.current.position.ReadValue();
+            var gp = new Vector2(p.x, Screen.height - p.y);
+            return TimelineRect.Contains(gp) || HudRect.Contains(gp) || LegendRect.Contains(gp) || (rig.followId >= 0 && followRect.Contains(gp))
+                || browserRect.Contains(gp) || (showSpeciesTimeline && SpeciesTimelineRect.Contains(gp));
+        }
+
+        void BuildTimelineTexture()
+        {
+            int w = 1024, h = 96, n = data.species.Count > 0 ? data.species[0].pop.Length : 0;
+            timelineTex = new Texture2D(w, h, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp };
+            var px = new Color32[w * h];
+            Color32 bg = Color.Lerp(EvoPalette.Get(8), EvoPalette.Get(9), 0.55f);   // pale paper under the populations
+            for (int i = 0; i < px.Length; i++) px[i] = bg;
+            if (n > 1)
+            {
+                float max = 1;
+                for (int b = 0; b < n; b++) { float s = 0; foreach (var sp in data.species) s += sp.pop[b]; max = Mathf.Max(max, s); }
+                for (int x = 0; x < w; x++)
+                {
+                    float fb = x / (float)(w - 1) * (n - 1); int b0 = Mathf.FloorToInt(fb), b1 = Mathf.Min(n - 1, b0 + 1); float f = fb - b0;
+                    float baseY = 0;
+                    foreach (var sp in data.species)
+                    {
+                        float v = Mathf.Lerp(sp.pop[b0], sp.pop[b1], f) / max * (h - 6);
+                        Color32 c = sp.colour;
+                        for (int y = Mathf.RoundToInt(baseY); y < Mathf.RoundToInt(baseY + v) && y < h; y++) px[y * w + x] = c;
+                        baseY += v;
+                    }
+                }
+            }
+            timelineTex.SetPixels32(px); timelineTex.Apply();
+        }
+
+        void OnGUI()
+        {
+            if (loading) { LoaderGUI(0f); return; }
+            if (revealStart >= 0f)
+            {
+                float rt = (Time.realtimeSinceStartup - revealStart) / RevealSecs;
+                if (rt < 1f) { LoaderGUI(rt); return; }               // the overlay opens on the world; the HUD comes after
+                revealStart = -1f;
+            }
+            if (data == null)
+            {
+                GUI.Label(new Rect(20, 20, 900, 60), $"Evolution replay: couldn't load '{runFolder}'.\n{loadError}");
+                return;
+            }
+            EvoUI.Init();
+            // story captions show even with the UI hidden (they are part of the film)
+            if (story != null && story.active && story.caption != null && story.captionAlpha > 0.01f)
+            {
+                float cy = Screen.height - (showUI ? TimelineH + 2 * Margin : 0) - 130;
+                EvoUI.Shadowed(new Rect(0, cy, Screen.width, 46), story.caption, EvoUI.caption, EvoUI.Paper, story.captionAlpha);
+                EvoUI.Shadowed(new Rect(0, cy + 46, Screen.width, 26), story.subcaption, EvoUI.captionSub, EvoPalette.Get(8), story.captionAlpha);
+            }
+            if (NoGraphicsNow) { NoGraphicsCard(); return; }
+            if (!showUI) return;
+            if (liveView && possess.Active)
+            {
+                // a game HUD instead of the panels: curved bars, the bite ring, a slim strip of game keys, the banner
+                if (possess.choosing) { ChooserPanel(); Banner(); return; }
+                GameMarkers();
+                BiteReticle();
+                FoodReticle();
+                if (possess.Read(liveRun, data, hudInfo)) gameHud.Draw(hudInfo);
+                GameStrip();
+                if (journalOpen) JournalPanel();
+                else if (!playing) PausePanel();
+                Banner();
+                return;
+            }
+            GameOverCard();
+            Hud();
+            Legend();
+            FollowCard();
+            WorldBrowser();
+            Banner();
+            SpeciesTimelineCard();
+            Timeline();
+        }
+
+        // the species share right now (no graphics: counted from the newest snapshot twice a second)
+        readonly List<KeyValuePair<int, int>> shares = new List<KeyValuePair<int, int>>();
+        int shareTotal; float shareAt;
+
+        void UpdateShares()
+        {
+            if (Time.realtimeSinceStartup < shareAt) return;
+            shareAt = Time.realtimeSinceStartup + 0.5f;
+            var s = data.Snap(data.LastTick / data.every - 1);
+            if (s == null) return;
+            var counts = new int[data.species.Count];
+            shareTotal = 0;
+            for (int i = 0; i < s.n; i++)
+            {
+                int sp = data.SpeciesOf(s.ids[i]);
+                if (sp < 0 || sp >= counts.Length) continue;
+                counts[sp]++; shareTotal++;
+            }
+            shares.Clear();
+            for (int q = 0; q < counts.Length; q++) if (counts[q] > 0 && !string.IsNullOrEmpty(data.species[q].name)) shares.Add(new KeyValuePair<int, int>(q, counts[q]));
+            shares.Sort((a, b) => b.Value.CompareTo(a.Value));
+        }
+
+        /// <summary>No graphics: how the sim is getting on, and the species share now and over the run.</summary>
+        void NoGraphicsCard()
+        {
+            UpdateShares();
+            const int MaxRows = 10;
+            int rows = Mathf.Min(MaxRows, shares.Count);
+            float h = 156 + 40 + 22 + rows * 30 + 18 + 84 + 56;
+            var r = new Rect(Screen.width * 0.5f - 290, Mathf.Max(Margin, Screen.height * 0.5f - h * 0.5f), 580, h);
+            EvoUI.Card(r);
+            float x = r.x + 24, w = r.width - 48, y = r.y + 18;
+            GUI.Label(new Rect(x, y, 300, 30), "Evolution", EvoUI.title);
+            EvoUI.Tag(new Rect(x + 118, y + 5, 104, 20), "NO GRAPHICS", EvoUI.Teal);
+            y += 40;
+            GUI.Label(new Rect(x, y, w, 20), $"tick {liveRun.tick:N0} / {liveRun.cfg.ticks:N0}", EvoUI.bold);
+            y += 22;
+            GUI.Label(new Rect(x, y, w, 20), $"{simRate:N0} ticks a second  ·  {liveRun.Alive:N0} alive  ·  {shares.Count} species", EvoUI.body);
+            y += 30;
+            EvoUI.Bar(new Rect(x, y, w, 6), liveRun.tick / (float)Mathf.Max(1, liveRun.cfg.ticks), EvoUI.Leaf);
+            y += 24;
+            GUI.Label(new Rect(x, y, w, 18), liveRun.Done ? "The run is finished." : "Running as fast as it can…", EvoUI.small);
+            y += 30;
+
+            // species share now: one stacked bar, then the biggest species with their share
+            GUI.Label(new Rect(x, y, w, 24), "Species share", EvoUI.heading);
+            y += 30;
+            var bar = new Rect(x, y, w, 12);
+            EvoUI.Round(bar, EvoUI.Wash, 6f);
+            if (shareTotal > 0)
+            {
+                // drawn as overlapping round-ended segments, biggest last, so the stack reads as one rounded bar
+                float cum = 0f;
+                var segs = new List<(float a, float b, Color c)>();
+                foreach (var kv in shares) { float f = kv.Value / (float)shareTotal; segs.Add((cum, cum + f, data.species[kv.Key].colour)); cum += f; }
+                for (int q = segs.Count - 1; q >= 0; q--)
+                {
+                    var sg = segs[q];
+                    EvoUI.Round(new Rect(bar.x, bar.y, Mathf.Max(bar.height, sg.b * bar.width), bar.height), sg.c, 6f);
+                }
+            }
+            y += 22;
+            for (int q = 0; q < rows; q++)
+            {
+                var kv = shares[q]; var sp = data.species[kv.Key];
+                float f = kv.Value / (float)Mathf.Max(1, shareTotal);
+                EvoUI.Dot(new Rect(x, y + 7, 12, 12), sp.colour);
+                GUI.Label(new Rect(x + 20, y, 170, 26), sp.name, EvoUI.bold);
+                GUI.Label(new Rect(x + 194, y, 140, 26), sp.common, EvoUI.small);
+                EvoUI.Bar(new Rect(x + 340, y + 10, w - 340 - 96, 6), f, sp.colour);
+                GUI.Label(new Rect(x + w - 90, y, 90, 26), $"{f * 100f:0.#}%  ·  {kv.Value:N0}", new GUIStyle(EvoUI.body) { alignment = TextAnchor.MiddleRight });
+                y += 30;
+            }
+            if (shares.Count > MaxRows) GUI.Label(new Rect(x, y - 4, w, 18), $"and {shares.Count - MaxRows} more", EvoUI.small);
+            y += 18;
+            // over the run: the stacked populations (from the species analysis, which runs on with no graphics too)
+            var g = new Rect(x, y, w, 72);
+            EvoUI.Image(g, timelineTex, 8f);
+            EvoUI.Round(g, EvoUI.Hairline, 8f, 1f);
+            y += 84;
+            if (EvoUI.Button(new Rect(r.xMax - 164, y, 140, 32), "Watch it  (N)", EvoUI.Ink)) noGraphics = false;
+        }
+
+        void Hud()
+        {
+            var hud = HudRect;
+            EvoUI.Card(hud);
+            float x = hud.x + 20, y = hud.y + 14, w = hud.width - 40;
+            GUI.Label(new Rect(x, y, 140, 30), "Evolution", EvoUI.title);
+            EvoUI.Tag(new Rect(x + 118, y + 5, liveRun != null ? 48 : 64, 20), liveRun != null ? "LIVE" : "REPLAY", liveRun != null ? EvoUI.Coral : EvoUI.Teal);
+            y += 30;
+            GUI.Label(new Rect(x, y, w, 18), data.runName, EvoUI.small);
+            y += 24;
+            float light = Mathf.Max(0, Mathf.Sin(tick / EvoLighting.DayTicks * Mathf.PI * 2));
+            GUI.Label(new Rect(x, y, w, 20), $"tick {tick:N0} / {data.LastTick:N0}  ·  {animals.Count} alive  ·  {(light > 0.05f ? "day" : "night")}  ·  {world.plants.deadCount} plants bare", EvoUI.body);
+            y += 22;
+            if (data.IsPlanet)
+            {
+                // the climate where the camera looks
+                var tp = rig.target;
+                float lat = Mathf.Asin(Mathf.Clamp(tp.normalized.y, -1f, 1f)) * Mathf.Rad2Deg;
+                float T = data.planet.Temperature(tp, tick, data.ElevationAt(tp)); var wx = data.planet.Weather(tp, tick);
+                string feel = T < 0.15f ? "freezing" : T < 0.35f ? "cold" : T < 0.6f ? "mild" : T < 0.85f ? "warm" : "hot";
+                string sky = wx.y > 0.7f ? "raining" : wx.y > 0.55f ? "cloudy" : "clear";
+                float dl = data.planet.Daylight(tp, tick);
+                GUI.Label(new Rect(x, y, w, 18), $"{Mathf.Abs(lat):0}°{(lat >= 0 ? "N" : "S")}  ·  {data.ElevationAt(tp):0} up  ·  {feel}  ·  {sky}  ·  {(dl > 0.05f ? "day" : "night")} here", EvoUI.small);
+                y += 22;
+            }
+            // play, speed, no graphics
+            y += 6;
+            if (EvoUI.Button(new Rect(x, y, 84, 32), playing ? "Pause" : "Play", EvoUI.Ink)) playing = !playing;
+            // the speed: a quiet readout between two arrows
+            EvoUI.Round(new Rect(x + 94, y, 160, 32), EvoUI.Wash, 16f);
+            if (EvoUI.IconButton(new Rect(x + 96, y + 2, 28, 28), "‹")) speedIndex = Mathf.Max(0, speedIndex - 1);
+            GUI.Label(new Rect(x + 124, y, 100, 32), $"{Speeds[speedIndex]:0} ticks/s", EvoUI.centre);
+            if (EvoUI.IconButton(new Rect(x + 224, y + 2, 28, 28), "›")) speedIndex = Mathf.Min(Speeds.Length - 1, speedIndex + 1);
+            if (liveRun != null && EvoUI.Button(new Rect(x + w - 104, y, 104, 32), "No graphics", new Color(EvoUI.Ink.r, EvoUI.Ink.g, EvoUI.Ink.b, 0.07f), EvoUI.centreSmall)) noGraphics = true;
+            y += 44;
+            // view toggles, as chips (wrapping onto a second row when needed)
+            float cx = x, ch = 26f;
+            bool Chip(string text, bool on)
+            {
+                float cw = EvoUI.ChipWidth(text, ch);
+                if (cx + cw > x + w) { cx = x; y += ch + 6f; }
+                bool v = EvoUI.Chip(new Rect(cx, y, cw, ch), text, on);
+                cx += cw + 6f;
+                return v;
+            }
+            rig.cinematic = Chip("Cinematic", rig.cinematic);
+            bool sm = Chip("Story", story.active);
+            if (sm != story.active) ToggleStory();
+            if (data.IsPlanet) lighting.fullSun = Chip("Sun", lighting.fullSun);
+            if (!data.IsPlanet) globe = Chip("Globe", globe);
+            bool ts = Chip("Tilt", tiltShift);
+            if (ts != tiltShift) SetTiltShift(ts);
+            bool dof = Chip("Focus", lighting.depthOfField);
+            if (dof != lighting.depthOfField) { lighting.depthOfField = dof; if (dof) SetTiltShift(false); }
+            y += ch + 12f;
+            GUI.Label(new Rect(x, y, w, 18), possess.Active ? "you're in control · drag to look around · wheel to zoom · Enter to let go"
+                : liveRun != null ? "drag to orbit · wheel to zoom · WASD to pan · click an animal to follow, Enter to take it over"
+                : "drag to orbit · wheel to zoom · WASD to pan · click an animal to follow", EvoUI.small);
+            y += 20;
+            hudH = y - hud.y + 14;
+        }
+
+        void Legend()
+        {
+            var lr = LegendRect;
+            EvoUI.Card(lr);
+            GUI.Label(new Rect(lr.x + 18, lr.y + 12, 200, 26), "Species", EvoUI.heading);
+            GUI.Label(new Rect(lr.x + 18, lr.y + 36, lr.width - 36, 16), "alive now · click one to show only it", EvoUI.small);
+            var order = new List<int>();
+            for (int i = 0; i < data.species.Count; i++) order.Add(i);
+            order.Sort((a, b) => creatures.visibleCounts[b].CompareTo(creatures.visibleCounts[a]));
+            float ly = lr.y + 60;
+            var mouse = Event.current.mousePosition;
+            foreach (int i in order)
+            {
+                if (ly > lr.yMax - 44) break;
+                var sp = data.species[i]; int c = creatures.visibleCounts[i];
+                if (string.IsNullOrEmpty(sp.name)) continue;            // live: a slot no species has taken yet
+                var row = new Rect(lr.x + 10, ly, lr.width - 20, 34);
+                bool on = creatures.highlightSpecies == i, hover = row.Contains(mouse);
+                if (on) EvoUI.Round(row, new Color(sp.colour.r, sp.colour.g, sp.colour.b, 0.18f), 10f);
+                else if (hover) EvoUI.Round(row, EvoUI.Wash, 10f);
+                var old = GUI.color;
+                if (c == 0 && !on) GUI.color = new Color(1, 1, 1, 0.45f);      // none alive right now: faded
+                EvoUI.Dot(new Rect(row.x + 10, row.y + 10, 14, 14), sp.colour);
+                GUI.Label(new Rect(row.x + 34, row.y + 1, row.width - 90, 18), sp.name, EvoUI.bold);
+                GUI.Label(new Rect(row.x + 34, row.y + 18, row.width - 90, 15), sp.common, EvoUI.small);
+                string count = c.ToString("N0");
+                float tw = Mathf.Max(34f, EvoUI.centreSmall.CalcSize(new GUIContent(count)).x + 16f);
+                GUI.Label(new Rect(row.xMax - tw - 8, row.y, tw, row.height), count, new GUIStyle(EvoUI.bold) { alignment = TextAnchor.MiddleRight });
+                GUI.color = old;
+                if (GUI.Button(row, GUIContent.none, GUIStyle.none)) creatures.highlightSpecies = on ? -1 : i;
+                ly += 38;
+            }
+        }
+
+        /// <summary>The followed animal: its species, what it's doing, its energy and its part designs.</summary>
+        Rect followRect;
+
+        void FollowCard()
+        {
+            if (rig.followId < 0) return;
+            float bottom = Screen.height - TimelineH - 2 * Margin - 8;
+            AnimalState? f = null;
+            foreach (var a in animals) if (a.id == rig.followId) { f = a; break; }
+            string design = f.HasValue ? creatures.DesignOf(f.Value.species) : null;
+            float dh = design != null ? EvoUI.small.CalcHeight(new GUIContent(design), 296f) + 6f : 0f;
+            bool canTake = liveRun != null && f.HasValue;
+            float bh = canTake ? 44f : 0f;
+            var r = new Rect(Margin, bottom - (96 + dh + bh), 336, 96 + dh + bh);
+            followRect = r;
+            EvoUI.Card(r);
+            if (canTake && EvoUI.Button(new Rect(r.x + 18, r.yMax - 44, 300, 30), "Take over  (Enter)", EvoUI.Coral)) TakeOver();
+            if (f.HasValue && f.Value.species < data.species.Count)
+            {
+                var a = f.Value;
+                var sp = data.species[a.species];
+                EvoUI.Dot(new Rect(r.x + 18, r.y + 20, 16, 16), sp.colour);
+                GUI.Label(new Rect(r.x + 42, r.y + 13, 200, 30), sp.name, EvoUI.heading);
+                EvoUI.Tag(new Rect(r.xMax - 80, r.y + 17, 62, 20), $"#{a.id}", EvoUI.Ink);
+                string doing = a.flying ? "flying" : a.act == 1 ? "eating fruit" : a.act == 2 ? "eating meat" : a.act == 3 ? "drinking"
+                             : a.act == 4 ? "biting" : a.moving ? "on the move" : "resting";
+                GUI.Label(new Rect(r.x + 18, r.y + 44, 300, 18), $"{sp.common} · {doing}", EvoUI.small);
+                EvoUI.Bar(new Rect(r.x + 18, r.y + 72, 300, 6), a.energy, a.energy < 0.25f ? EvoUI.Coral : EvoUI.Leaf);
+                if (design != null) GUI.Label(new Rect(r.x + 18, r.y + 90, 300, dh), design, EvoUI.small);   // its part designs
+            }
+            else GUI.Label(new Rect(r.x + 18, r.y + 14, 300, 40), $"#{rig.followId} isn't alive at this time", EvoUI.body);
+        }
+
+        void Banner()
+        {
+            if (banner == null || Time.realtimeSinceStartup >= bannerUntil) return;
+            var size = EvoUI.heading.CalcSize(new GUIContent(banner));
+            // fades and slides up into place, fades out at the end
+            float left = bannerUntil - Time.realtimeSinceStartup, age = 4f - left;
+            float a = Mathf.Clamp01(age / 0.25f) * Mathf.Clamp01(left / 0.4f);
+            float ease = 1f - Mathf.Pow(1f - Mathf.Clamp01(age / 0.3f), 3f);
+            float bw = size.x + 44, bh = 40;
+            var r = new Rect((Screen.width - bw) / 2, Screen.height - TimelineH - 2 * Margin - 56 + (1f - ease) * 12f, bw, bh);
+            EvoUI.Toast(r, banner, a);
+        }
+
+        /// <summary>The timeline: stacked populations in a rounded window, unlocks as little flags, the playhead as a
+        /// knob on a line. Click or drag to seek.</summary>
+        void Timeline()
+        {
+            var tr = TimelineRect;
+            EvoUI.Card(tr);
+            var g = GraphRect;
+            EvoUI.Image(g, timelineTex, 8f);
+            float W = Mathf.Max(1f, data.endTick);
+            foreach (var u in data.unlocks)
+            {
+                float ux = g.x + u.Key / W * g.width;
+                EvoUI.Round(new Rect(ux - 0.5f, g.y + 3, 1f, g.height - 6), new Color(EvoUI.Paper.r, EvoUI.Paper.g, EvoUI.Paper.b, 0.7f), 0.5f);
+                EvoUI.Round(new Rect(ux - 3, g.yMax - 9, 6, 6), EvoUI.Paper, 3f);
+            }
+            if (data.IsLive && data.EarliestTick > data.FirstTick)
+            {
+                // live: older history is no longer kept (only the species share above is); it can't be seeked to
+                float ex = g.x + Mathf.Clamp01(data.EarliestTick / W) * g.width;
+                EvoUI.Round(new Rect(g.x, g.y, ex - g.x, g.height), new Color(EvoUI.Paper.r, EvoUI.Paper.g, EvoUI.Paper.b, 0.55f), 8f);
+            }
+            EvoUI.Round(g, EvoUI.Hairline, 8f, 1f);
+            float px = g.x + Mathf.Clamp01(tick / W) * g.width;
+            EvoUI.Round(new Rect(px - 1f, g.y - 3, 2, g.height + 6), EvoUI.Ink, 1f);
+            var knob = new Rect(px - 7, g.y - 9, 14, 14);
+            EvoUI.Shadow(knob, 7f, 1.5f);
+            EvoUI.Round(knob, EvoUI.Paper, 7f);
+            EvoUI.Round(new Rect(px - 3, g.y - 5, 6, 6), EvoUI.Ink, 3f);
+            var ev = Event.current;
+            if ((ev.type == EventType.MouseDown || ev.type == EventType.MouseDrag) && tr.Contains(ev.mousePosition))
+            {
+                tick = Mathf.Clamp((ev.mousePosition.x - g.x) / g.width * data.endTick, data.EarliestTick, data.LastTick - data.every);
+                lastTick = tick;
+                ev.Use();
+            }
+        }
+    }
+}

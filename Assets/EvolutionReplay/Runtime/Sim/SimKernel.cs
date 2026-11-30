@@ -1,0 +1,1981 @@
+// Port of sim.step() (sim.py) to Burst.
+//
+// The per-animal body of step() is split in two:
+//   PhaseA(i)  look, think, move, pay running costs: writes only animal i's own state
+//   PhaseB(i)  nurse, drop seeds, eat, attack, die, give birth: touches plants, carcasses, other animals, the RNG
+//
+// Serial mode (par = false) runs PhaseA(i); PhaseB(i) for each i in order, reading everyone's live state. That is
+// exactly the Python loop, operation for operation, so a tick matches Numba to rounding (validated by compare.py).
+// Since then the model itself has moved on from sim.py (CARCASS_MEAT, no biting close family), so compare.py would need
+// the same changes to match again.
+//
+// Parallel mode (par = true) runs PhaseA for all animals at once across worker threads, reading the others'
+// positions/headings/etc. from a snapshot taken at the start of the tick, then PhaseB serially. Everything that
+// writes shared state (events, seeds, nursing) is deferred to PhaseB. The behaviour is the same model, but
+// animals see each other as they were at the start of the tick instead of half-updated, so runs diverge from
+// Python's (statistically equivalent, not bit-identical).
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using Unity.Mathematics;
+using static EvolutionReplay.Sim.SimPlanet;
+
+namespace EvolutionReplay.Sim
+{
+    public unsafe struct SimKernel
+    {
+        // ---------------------------------------------------------------- constants (sim.py)
+        public const int MAXN = 16000, NB = 4800, NCAR = 10000, NFC = 55, NCELL = 6 * NFC * NFC, KMAX = 7, KS = 2 * KMAX + 1;
+        public const int NBR_W = KS * KS, NWW = 248;
+        public const int NG = SimTables.NG, NS = 35, NPG = 12, NSOC = 7, NI = 38, NH = 8, NO = 5, NW = NI * NH + NH * NO;
+        const double CELL = 10.0, BERRY_MAX = 8.0;
+        const double COMFORT = 0.2, THERM = 0.07, THIRST = 1.0 / 1200, DRINK = 0.08, DRINK_RANGE = 3.0, DEHYD = 0.02, WATER_SMELL = 60.0;
+        const double BUSH_TRAMPLE = 1.0 / 350, BUSH_HEAL = 1.0 / 2500; const long BUSH_FALLOW = 3000;
+        const int K_NUT = 5;
+        const int PG_H = 0, PG_TH = 1, PG_SU = 2, PG_CO = 3, PG_FH = 7, PG_WR = 8, PG_BL = 9, PG_SC = 10;
+        const double SWALLOW = 0.02; const long GUT_MIN = 350, GUT_VAR = 550;
+        public const double KIN_CD = 0.2; const double KIN_NEAR = 15.0; public const long YOUNG = 500;
+        const double NURSE = 0.03; const long CALL_TICKS = 12, CALL_CD = 150; const double CALL_COST = 0.4, CALL_HEAR = 25.0;
+        const double CONFUSE_PER = 0.035, PACK_BONUS = 0.35;
+        // meat in a carcass per unit of body mass. Eating it gives 4 * diet energy per unit, so a carcass is worth at most
+        // 12 x mass, exactly what a parent pays for a child: killing and eating your own young can't make a profit
+        // (at 5.0, as in sim.py, it returned ~19 x mass and hunters evolved into legless cannibal families; at 2.5
+        // hunting was too thin and the predators died out by ~70k ticks).
+        // (SimConfig.meatValue, 0.25 by default, now lifts a full meat eater's take to ~13.5 x mass; the kin bite rule is what
+        // keeps packs from farming their own young, and hunter-on-hunter kills stayed under 1% in testing.)
+        const double CARCASS_MEAT = 3.0;
+        const int SOC_CALL = 0, SOC_CALLCD = 1, SOC_PSLOT = 2, SOC_UNBUR = 3, SOC_STORYCD = 4, SOC_BITTEN = 5, SOC_KIN = 6;
+        const double LEG_DRAG = 0.3, TURN_COST = 0.08, UPKEEP_EXP = 1.25;
+        // body_len (SimTables.G_BODY_LEN, -1..1): a long slim body loses heat (it likes it warmer), swims better and
+        // turns slower; a short round one keeps heat and turns fast
+        const int G_BLEN = 44;
+        const double BLEN_INS = 0.25, BLEN_SWIM = 0.2, BLEN_TURN = 0.2;
+        const double SPROUT_P = 0.01, SPROUT_SIZE = 0.15, LOSE_BELOW = 0.08;
+        const double MUT_P = 0.2, MUT_BODY = 0.03, MUT_COLOUR = 0.015, MUT_PART_A = 0.035, MUT_PART_B = 0.09;
+        const double WING_FLIGHT = 0.7, GAS_FLOAT = 1.0, BURROW_DIG = 0.4; const long BURROW_AFTER = 12;
+        const long HOP_TICKS = 8, JUMP_COOLDOWN = 60, INK_COOLDOWN = 250;
+        const double SENSE_MAX = 60.0;
+        // plankton: every water cell holds a stock (PLANK_FULL energy) that filter feeders eat down and that grows back
+        // slowly (PLANK_REGROW of the gap a tick: ~3,000 ticks to recover). A feeder's take is its filter rate x the
+        // season x how full its cell is (the full rate down to PLANK_SAT, less below it) x how hard it swims: a filter
+        // only sieves the water pushed through it, so at rest it gets RAM_REST of its rate, and the full rate at RAM_SPD of
+        // its top swimming speed (which costs energy: swimming costs grow with speed squared). A shoal that sits still
+        // starves itself out.
+        // On top of that the sea as a whole makes only PLANK_SUPPLY energy of plankton a tick, shared by every filter
+        // feeder by how much it sieves: when they want more than that, each gets supply / demand of its take (from the
+        // tick before, plankG). This is what caps them (~50-75 water dwellers); a bigger filter takes a bigger share of it
+        // but can't grow it. (The local stock alone never settled: the sea is so big that a population ate its way
+        // through it in waves, between ~100 and ~700, whatever the regrowth.)
+        // (It used to be free: a flat income anywhere in the water, even at rest, and filter feeders took over the sea.
+        // Richer coasts and a thin open sea were tried, but with no sense to find the coast the founders drifted out to
+        // sea and died.)
+        const double PLANK_FULL = 2.0, PLANK_REGROW = 1.0 / 3000, PLANK_SAT = 1.0, RAM_REST = 0.2, RAM_SPD = 0.5;
+        const double PLANK_SUPPLY = 3.0;
+        // shallows: water this close to the shore (wsd, in sim units; cells are ~2 across) is shallow enough to wade, so
+        // swimming speed is doubled within SHALLOW_FULL of the shore and eases back to plain swimming by SHALLOW_END.
+        // Deep water is unchanged. ~13% of the water is shallow: shore margins, rivers and streams.
+        const double SHALLOW_FULL = 4.0, SHALLOW_END = 6.0, SHALLOW_MUL = 2.0;
+        const long EV_BIRTH = 1, EV_STARVE = 2, EV_OLD = 3, EV_KILLED = 4, EV_INK = 5, EV_ALARM = 6, EV_CONFUSE = 7, EV_PACK = 8, EV_AMBUSH = 9, EV_LITTER = 10;
+        // nests: a = nest slot. NEST b = owner slot; HATCH b = how many; EGGS (one eaten or trampled) b = raider slot or -1;
+        // NEST_LOST b = cause (1 too cold, 2 the water left, 3 its tree died)
+        const long EV_NEST = 11, EV_HATCH = 12, EV_EGGS = 13, EV_NEST_LOST = 14;
+        // a mating (a = the breeder, b = its mate: matings.bin, for telling species apart); deaths by thirst, by heat or
+        // cold (exposure) and by poison, told apart from plain starving by what drained the most energy lately (drain)
+        const long EV_MATE = 15, EV_THIRST = 16, EV_EXPOSURE = 17, EV_POISON = 18;
+
+        // ---------------------------------------------------------------- young, gestation and nests
+        // Young are weak: speed and bite grow with them (Grown). A hatchling starts smaller than a live-born young.
+        // Live birth takes gestTicks (SimConfig.gestation, 120): the cost is set aside at conception (so a pregnancy never drains the mother), she
+        // is a little slower near the end, and if she starves (below REABSORB of full) she reabsorbs it, getting most back.
+        // The nest gene is the chance that a breeding animal lays a clutch instead; the body chooses which nest it can
+        // build (NestType). Eggs are cheaper per young than live birth but hatch weaker and lie exposed while they
+        // incubate; every kind of nest has its raiders. An egg is worth at most half its cost to whoever eats it, so
+        // nobody profits from eating eggs it laid (and look-alikes can't eat each other's, like the kin bite rule).
+        public const int NNEST = 1024;
+        public const int N_DEN = 0, N_SPAWN = 1, N_MOUND = 2, N_HIGH = 3;
+        const int G_NEST = 46, G_BROOD = 36;
+        // the steepest ground a nest can go on (tan of the slope): mounds 25°, dens 40° (dug into a bank). Tree nests sit in
+        // their tree and spawning beds under water, so they have no limit.
+        const double MOUND_SLOPE = 0.466, DEN_SLOPE = 0.839;
+        const double REABSORB = 0.1, REABSORB_BACK = 0.7, NEST_KEEP = 0.35, EGG_MEAT = 0.5, RAID_P = 0.12, TALL_TREE = 1.6;
+        static int ClutchMin(int t) => t == N_DEN ? 2 : t == N_SPAWN ? 6 : t == N_MOUND ? 3 : 1;
+        static int ClutchMax(int t) => t == N_DEN ? 3 : t == N_SPAWN ? 12 : t == N_MOUND ? 5 : 2;
+        static double EggCost(int t) => t == N_DEN ? 6.0 : t == N_SPAWN ? 2.0 : t == N_MOUND ? 4.0 : 7.0;     // x body mass
+        static double BuildCost(int t) => t == N_DEN ? 2.5 : t == N_SPAWN ? 0.0 : 1.0;                        // x body mass
+        static double Incubation(int t) => t == N_DEN ? 250.0 : t == N_SPAWN ? 150.0 : t == N_MOUND ? 300.0 : 200.0;
+        static double HatchGrown(int t) => t == N_DEN ? 0.2 : t == N_SPAWN ? 0.08 : t == N_MOUND ? 0.2 : 0.3;
+        static double EggFood(int t) => t == N_DEN ? 0.6 : t == N_SPAWN ? 0.7 : t == N_MOUND ? 0.6 : 0.55;   // share of the egg the hatchling starts with
+
+        // ---------------------------------------------------------------- per-tick inputs
+        public long tick;
+        public bool par;
+        // tuning (SimConfig): gestation ticks (0 = born at once, as before), how weak young are (0 = as strong as adults),
+        // and a scale on the nest gene (0 = nobody nests)
+        public long gestTicks; public double youngWeak, nestScale; public bool birthChoice;
+        // hunting experiments (SimConfig): preyNonKin = the "nearest animal" inputs (5-9) and the bite target skip look-alike
+        // kin (kin have their own inputs, 16-20), so a pack mate no longer hides the prey behind it; meatSmell = meat eaters
+        // smell carcasses from further: range x (1 + meatSmell * diet), up to KMAX cells
+        public bool preyNonKin; public double meatSmell;
+        // same kind (SameKind): looks alike (colour within KIN_CD) AND eats alike (diet within KIN_DIET). Look-alikes of the
+        // same kind can't bite each other (so packs can't farm each other's young) and the hunting inputs skip them; a grazer
+        // that merely looks like a hunter is fair game. Mimicry then protects only if hunters evolve or learn to avoid the
+        // pattern, as in nature. mimicImmune (SimConfig, off) restores the old rule: any look-alike was immune.
+        public bool mimicImmune; public const double KIN_DIET = 0.3;
+        public bool satiation; public const double SATED = 0.9;
+        // (since the mating signal: "looks alike" is the signal hue, the glow the animals court with, not the coat colour)
+        bool SameKind(int a, int b, double colourDist) => HueDist(genes[a * NG + SimTables.G_SIG_HUE], genes[b * NG + SimTables.G_SIG_HUE]) < KIN_HUE
+                                                          && (mimicImmune || math.abs(genes[a * NG + 7] - genes[b * NG + 7]) < KIN_DIET);
+        public const double KIN_HUE = 0.06;
+        static double HueDist(double a, double b) { double d = math.abs(a - b) % 1.0; return math.min(d, 1.0 - d); }
+        /// <summary>How welcome j is as a mate to i: j's signal hue against i's preferred hue (a smooth fall-off, its width
+        /// i's pickiness), times how brightly j shines.</summary>
+        double MateMatch(int i, int j)
+        {
+            int gi = i * NG, gj = j * NG;
+            double d = HueDist(genes[gj + SimTables.G_SIG_HUE], genes[gi + SimTables.G_PREF_HUE]) / math.max(0.02, genes[gi + SimTables.G_PREF_W]);
+            return math.exp(-0.5 * d * d) * (0.4 + 0.6 * genes[gj + SimTables.G_SIG_AMP]);
+        }
+        /// <summary>A fixed die per pair (0..1, the same both ways and every tick), so whether two animals take to each
+        /// other is settled once: retrying every tick can't wear a mismatch down.</summary>
+        static double PairDie(long a, long b)
+        {
+            unchecked
+            {
+                ulong lo = (ulong)math.min(a, b), hi = (ulong)math.max(a, b);
+                ulong h = lo * 0x9E3779B97F4A7C15UL ^ (hi + 0x632BE59BD9B4E019UL) * 0xC2B2AE3D27D4EB4FUL;
+                h ^= h >> 31; h *= 0x94D049BB133111EBUL; h ^= h >> 29;
+                return (h >> 11) * (1.0 / 9007199254740992.0);
+            }
+        }
+        // meatBreed (0..1): meat eaters (diet above 0.5, fully at 0.9) may breed on the child's cost plus 30% of their store
+        // instead of 2.5 x the child's cost. Their food comes in lumps (a kill now and then), so the usual ~85% of a full
+        // store took several kills in a row. The child's cost is unchanged (it must stay = a carcass, see CARCASS_MEAT).
+        public double meatBreed;
+        // meatStore: a meat eater's energy store can hold (1 + meatStore) x as much (gorge, then fast between kills). Only the
+        // cap grows: breeding, laying and reabsorbing still go by the normal store, so a bigger tank doesn't delay breeding.
+        // meatValue: meat (carcasses and bites) gives (1 + meatValue) x the energy to a meat eater. Both scale in from diet 0.5
+        // to full at 0.9. Note above 0 a carcass is worth more than a child costs (see CARCASS_MEAT); the kin bite rule keeps
+        // packs from farming their own young, but differently coloured hunters can profit from eating each other.
+        public double meatStore, meatValue;
+        double Carnivore(int gi) => math.saturate((genes[gi + 7] - 0.5) / 0.4);
+        // mating (SimConfig.mating): a breeder looks for a mate near it (MATE_R): an adult look-alike (KIN_CD), fed, not its
+        // parent, child or sibling. The young get each gene from one or the other, and each hidden unit of the brain (its
+        // in and out weights together) from one or the other: whole units, since single weights only mean something with
+        // the rest of their unit. With no mate around it waits up to MATE_WAIT ticks, then breeds alone.
+        // The player's own animal still breeds alone unless the player picks a partner (EvoPossession).
+        public bool mating;
+        const double MATE_R = 25.0; const long MATE_WAIT = 300; const int MATE_CELLS = 3;   // cells (CELL = 10) searched either side: covers MATE_R
+        // scavenging (SimConfig.scavenge): meat eaters (diet > 0.3) with antennae smell carcasses further (SCENT_ANT per unit),
+        // and carcasses rot: from ROT_START ticks after death, fully by ROT_START + ROT_SPAN. Rotten meat is worth less and
+        // poisons whoever eats it, unless it tolerates toxins (poison_skin, fully from ROT_TOL): old carcasses become food
+        // only for scavengers, a resource the hunters don't compete for.
+        public bool scavenge;
+        const double SCENT_ANT = 20.0, ROT_START = 300.0, ROT_SPAN = 600.0, ROT_LOSS = 0.5, ROT_TOX = 2.0, ROT_TOL = 0.6;
+        [NativeDisableParallelForRestriction] public NativeArray<double> mateBrain;
+        [NativeDisableParallelForRestriction] public NativeArray<long> mateWait, cborn;
+        // [0] breedings with a mate, [1] breedings alone, [2] rotten meat eaten (rot > 0.5), [3] of it by the toxin tolerant
+        [NativeDisableParallelForRestriction] public NativeArray<double> xstat;
+        double Tolerance(int gi) => math.saturate(genes[gi + 33] / ROT_TOL);
+        // site fidelity (SimConfig.siteFidelity): each animal remembers its site, where it last nested or (never yet) where it
+        // was born. While it has no clutch, the own-nest inputs (31, 32) point there instead, at SITE_W strength (a memory,
+        // not eggs to keep warm). Nothing makes it go back: whether it does is up to its brain's weights, so lineages that
+        // gain from returning (nests guarded together, a known patch) evolve the pull and others lose it. Colonies, if any,
+        // form on their own.
+        public bool siteFid;
+        const double SITE_W = 0.5;
+        [NativeDisableParallelForRestriction] public NativeArray<double> site;
+        const double LIVE_GROWN = 0.35;      // birthChoice: how grown a live-born young is (hatchlings: HatchGrown)
+        public double sx, sy, sz;     // sun direction (parallel mode: set by the driver)
+        int nEv, nEvMax;
+        // the player (live play, EvoPossession): one animal whose five brain outputs come from the keyboard instead of
+        // its network. Everything else (senses, costs, eating, breeding, dying) is the sim's as usual. Matched by slot
+        // and id, so a newborn that later takes the slot is never steered.
+        public bool ctrlOn; public int ctrlSlot; public long ctrlId;
+        public double ctrlTurn, ctrlSpeed, ctrlBite, ctrlFly, ctrlCall;   // -1..1 each, like the brain's tanh outputs
+        // the player eats on purpose (EvoPossession, F): only while ctrlEatOn, and only from that plant (slot and uid);
+        // every other animal eats whatever is in reach, as always
+        public bool ctrlEatOn; public int ctrlEatPlant; public long ctrlEatUid;
+        // breeding (EvoPossession): manual = never on its own, only on ctrlBreedNow (cleared by the driver after a tick);
+        // ctrlMateOn: breed with that partner (another animal, even of another kind): the young get each gene from one or
+        // the other at random, so genes the line never had can come in
+        public bool ctrlBreedManual, ctrlBreedNow, ctrlMateOn; public int ctrlMateSlot; public long ctrlMateId;
+        // the player's home (EvoPossession): animals that answered the rally call there (homeBound) drift back to it
+        public bool homeOn; public double homeX, homeY, homeZ;
+        const double HOME_NEST = 15.0;      // home-bound egg-layers lay within this of home
+
+        // ---------------------------------------------------------------- state (same names and layout as step()'s arguments)
+        [NativeDisableParallelForRestriction] public NativeArray<bool> alive, flying, burrowed;
+        [NativeDisableParallelForRestriction] public NativeArray<double> pos, hdir, energy, genes, brain, stats, bpos, berries, bfert,
+            cpos, cmeat, meat_eaten, poison, last_spd, hyd, bvig, food_kind, tstat, elev, grad, belev, bgrow, bpg, bmul, bval,
+            bclim, seedbuf, bdry, bnearw;
+        /// <summary>Per plant: how high its fruit hangs (planet units), which an animal must reach (FoodEff). Its height
+        /// for the old plants; for an L-system tree, the lower quartile of its fruit (TreeForest.Grown.FruitReach).</summary>
+        [NativeDisableParallelForRestriction] public NativeArray<double> bfh;
+        [NativeDisableParallelForRestriction] public NativeArray<long> age, ids, parent, bkind, unlock_mask, next_id, ev_buf, kills,
+            grid_head, grid_next, bgrid_head, bgrid_next, car_next, cgrid_head, cgrid_next, dead_tick, jump_cd, hop, ink_cd,
+            blind, ink_flash, still, bfallow, soc, glob, acell, buid, gut;
+        // what each animal is doing, for the replay only (never read by the sim): action << 8 | ticks left.
+        // 1 eating from a plant, 2 eating a carcass, 3 drinking, 4 biting
+        [NativeDisableParallelForRestriction] public NativeArray<long> act;
+        [NativeDisableParallelForRestriction] public NativeArray<float> wsd, wnear, fresh;
+        [NativeDisableParallelForRestriction] public NativeArray<int> nbr;
+        // young, gestation, nests (see the constants)
+        [NativeDisableParallelForRestriction] public NativeArray<double> grow0, pregE, pregK, npos, negg, ntime, ntemp, ngenes, nbrain;
+        // the player's game (EvoPossession): a mate's genome kept through a pregnancy, ticks left following a rally call,
+        // bound to the player's home (inherited by the young)
+        [NativeDisableParallelForRestriction] public NativeArray<double> mateGenes;
+        [NativeDisableParallelForRestriction] public NativeArray<bool> pregMate, homeBound;
+        [NativeDisableParallelForRestriction] public NativeArray<long> rally;
+        // food energy each animal took in (plants, carcasses, bites, eggs) since the driver last read it (SimRun.BrainSync)
+        [NativeDisableParallelForRestriction] public NativeArray<double> intake;
+        // the inherited brain (gbrain) and the lived one (brain). The network runs on brain; young inherit gbrain only (with
+        // mutation), and at birth brain = gbrain. Anything that changes brain during a life (BrainSync now, learning later)
+        // is never passed on: no Lamarckian inheritance.
+        [NativeDisableParallelForRestriction] public NativeArray<double> gbrain;
+        // the ethogram (SimRun.Ethogram): on ticks with ethNow, PhaseA keeps each animal's inputs, outputs and a few extras
+        // (ETH_X: the targeted plant's toxin or -1, distance to the food target, to the nearest animal, to the parent,
+        // the targeted plant's kind or -1).
+        // Read-only for the sim: nothing reads these back, and no dice are rolled.
+        public bool ethNow;
+        public const int ETH_X = 5;
+        [NativeDisableParallelForRestriction] public NativeArray<float> ethIn, ethOut, ethX;
+        // toxic plants (SimConfig.toxins): plant gene PG_TX. Eating one costs TOX_PLANT x toxin x the energy it gives (less
+        // for the toxin tolerant, poison_skin), at once: a full-toxin plant costs ~1.5x what it gives. (It first went into the
+        // poison store, but that drains at most 0.06 a tick: grazers carried a backlog of ~40 they never paid, so one more
+        // toxic meal cost nothing, toxic plants became free food and avoiding them never paid.) toxTaken: each animal's
+        // lifetime total (the ethogram's before/after-poisoning tests). The cue the eater
+        // sees is only the fruit's colour (colour vision, inputs 33-34); what violet means it has to learn or evolve.
+        // Toxic founders start at that hue; afterwards hue and toxin evolve apart (mimicry can appear).
+        [NativeDisableParallelForRestriction] public NativeArray<double> toxTaken;
+        // ---------------------------------------------------------------- learning within a life (SimConfig.learning)
+        // Only the lived brain (brain) learns; young inherit gbrain, so nothing learned is passed on by birth. It can be
+        // passed on by imitation (SimRun.Imitation): the young copy what adults do.
+        // From its own food (learnOn): when an animal first targets a plant it keeps what it sensed then (tgtIn); on its
+        // first bite of that plant it nudges its lived brain by the meal's worth r (-1..1: net energy / energy, so a toxic
+        // meal is negative): toward approaching such plants faster and turning toward them (r > 0) or slower and away (r < 0).
+        // One plain gradient step through the net (Teach), rate LEARN_LR x the learn gene. Upkeep: LEARN_UPKEEP x (learn +
+        // social) a tick: a brain that learns costs energy.
+        // learnBase (SimConfig.learnBaseline): a meal's worth is judged against the animal's own recent meals (mealAvg, a
+        // running mean of what first bites gave it) instead of against nothing: r = (net - mean) / mean. Without it every
+        // meal that isn't toxic counts +1, so it can only learn "approach more"; with it a poor plant teaches "not that one".
+        public bool learnBase;
+        [NativeDisableParallelForRestriction] public NativeArray<double> mealAvg;
+        public bool learnOn, keepIO;
+        public bool learnMeals, learnFear; public double learnUpkeep;   // experiments (set from SimConfig): which lessons, and the upkeep's scale          // keepIO: keep every animal's inputs/outputs each tick (imitation reads them)
+        public const int G_LEARN = 48, G_SOCIAL = 49, G_WINDOW = 50, G_MODEL = 51;
+        public const double LEARN_LR = 0.5, LEARN_STEP = 0.5, LEARN_TURN = 1.0, LEARN_UPKEEP = 0.002, W_CLIP = 4.0, LEARN_CAP = 1.5;
+        // pain and alarms (see ColourLesson): bitten and surviving teaches the biter's colour, by how much it hurt
+        // (PAIN_FULL energy = a full lesson); an alarm call teaches the colour of the nearest stranger the CALLER could see
+        // (gaze following), at ALARM_W of a full lesson, once per call, and never a look-alike's colour (too familiar
+        // to fear). callCol / callOk / callT: what a caller was looking at; heard: the caller each animal heard this tick.
+        // Fear is learned in one go, as in animals (one bite is remembered): FEAR_LR x the learn gene, 5x a meal's rate.
+        public const double PAIN_FULL = 3.0, ALARM_W = 0.4, FEAR_LR = 2.5;
+        // only a real alarm teaches: the caller must be fleeing (speed output above ALARM_FLEE) from a stranger within
+        // ALARM_NEAR. A relaxed animal calling, or one calling at a stranger far off, teaches nothing.
+        public const double ALARM_FLEE = 0.5, ALARM_NEAR = 12.0;
+        [NativeDisableParallelForRestriction] public NativeArray<long> painT;   // when it was last bitten (habituation: SimRun.Forget)
+        [NativeDisableParallelForRestriction] public NativeArray<float> callCol, scratchIn;
+        [NativeDisableParallelForRestriction] public NativeArray<bool> callOk;
+        [NativeDisableParallelForRestriction] public NativeArray<long> callT, lessonFrom, lessonT;
+        [NativeDisableParallelForRestriction] public NativeArray<int> heard;
+        // seeDiet (SimConfig.seeDiet, off): input 8 = the nearest animal's diet gene. Off, prey must tell hunters by how
+        // they look (colour, inputs 35-37; size, 7) or learn it.
+        public bool seeDiet;
+        [NativeDisableParallelForRestriction] public NativeArray<float> tgtIn;
+        [NativeDisableParallelForRestriction] public NativeArray<long> tgtB, tgtU;
+        [NativeDisableParallelForRestriction] public NativeArray<bool> tgtUsed;
+        // colour vision: the colour of what it looks at. Inputs 33, 34: the hue of the plant it is heading for, round the
+        // colour wheel (cos, sin of 2 pi hue; 0, 0 when the target isn't a plant). Inputs 35-37: the nearest animal it
+        // sees, its r, g, b (each 2c - 1; 0 when none). No colour is special: what violet fruit or a red stranger means is
+        // for the brain to learn (SimKernel.Teach, SimRun.Imitation) or evolve. It works the same for food, for prey and for
+        // hunters, and it makes mimicry possible (looking like something that bites or poisons).
+        public bool toxOn; public double toxHarm;    // toxHarm 0: the warning hue and cue stay, the poison goes (a control)
+        public const int PG_TX = SimTables.PG_TX;
+        public const double TOX_PLANT = 2.5, TOX_WARN = SimTables.TOX_HUE;
+        // plankton per water cell (NWW grid): the stock when last touched, and the tick it was (it regrows lazily, on read)
+        [NativeDisableParallelForRestriction] public NativeArray<double> plankS;
+        [NativeDisableParallelForRestriction] public NativeArray<long> plankT;
+        // what each animal filtered this tick and from which cell: PhaseA reads the stock, PhaseB (serial) takes it away
+        [NativeDisableParallelForRestriction] public NativeArray<double> filtTake;
+        [NativeDisableParallelForRestriction] public NativeArray<int> filtCell;
+        // the sea's plankton: [0] the share of its take each filter feeder gets this tick (supply / last tick's demand,
+        // at most 1), [1] this tick's demand, summed in PhaseB
+        [NativeDisableParallelForRestriction] public NativeArray<double> plankG;
+        [NativeDisableParallelForRestriction] public NativeArray<long> preg, pregN, nestOf, nowner, nslot, ntype, neggs, nplant, nuid, nstall,
+            ngrid_head, ngrid_next, nest_next;
+
+        public Climate clim;
+        public MtRng rng;
+        [ReadOnly] public NativeArray<long> partIdx, isPart, isColour, isMirror, isChain;
+        // how hard each animal is held by a gripping biter (LimbChains.Grip): its speed next tick x (1 - held). Set in PhaseB,
+        // used up in the animal's own PhaseA.
+        [NativeDisableParallelForRestriction] public NativeArray<double> held;
+        // what has drained each animal lately (decaying sums, ~200 ticks): [0] running costs (upkeep, moving), [1] thirst,
+        // [2] heat or cold, [3] poison. When it runs out of energy, the cause is the biggest extra drain if it was a real
+        // share of the running costs, else plain starving (DeathCause)
+        [NativeDisableParallelForRestriction] public NativeArray<double> drain;
+        const double DRAIN_KEEP = 0.995, DRAIN_SHARE = 0.5;
+        // the environment's pressure (SimConfig.rampTicks): 0 at the start, up to SimConfig.rampMax; heat and cold bite
+        // harder (narrower comfort band, bigger cost) and plants regrow more slowly. Set by the driver each tick.
+        public double ramp;
+
+        long DeathCause(int i)
+        {
+            int o = i * 4;
+            double extra = math.max(drain[o + 1], math.max(drain[o + 2], drain[o + 3]));
+            if (extra < DRAIN_SHARE * drain[o]) return EV_STARVE;
+            return extra == drain[o + 1] ? EV_THIRST : extra == drain[o + 2] ? EV_EXPOSURE : EV_POISON;
+        }
+        [ReadOnly] public NativeArray<double> partMass, partUpkeep, lo, hi;
+
+        // ---------------------------------------------------------------- scratch: PhaseA -> PhaseB hand-off, snapshots
+        [NativeDisableParallelForRestriction] public NativeArray<int> aaA;
+        [NativeDisableParallelForRestriction] public NativeArray<double> adA, attA, pdA;
+        [NativeDisableParallelForRestriction] public NativeArray<bool> hasParA, alarmA, seedA, newborn;
+        [NativeDisableParallelForRestriction] public NativeArray<double> pos0, hdir0, ls0;
+        [NativeDisableParallelForRestriction] public NativeArray<bool> bur0;
+        [NativeDisableParallelForRestriction] public NativeArray<long> call0;
+        public NativeArray<int> nEvOut;               // [0] events this tick, [1] animals alive at the end of the tick
+        public NativeArray<byte> snapBuf;             // PackSnapshot's output (one replay snapshot, as written to the chunk files)
+        int freeFrom;                                 // births: every slot below this is taken this tick (see PhaseB)
+
+        // ---------------------------------------------------------------- helpers
+        /// <summary>Fruit an animal can't reach still falls: a share of it, eaten off the ground by anyone.</summary>
+        const double WINDFALL = 0.35;
+
+        double FoodEff(long kind, double reach, int gi, bool fly, double h, double thorns)
+        {
+            double e;
+            if (fly)
+            {
+                if (h < 1.3) return 0.0;
+                e = 0.7;
+            }
+            else
+            {
+                e = math.min(1.0, math.max(0.0, 1.0 + (reach - 0.75 * h) * 3.0));
+                e /= 1.0 + 0.5 * math.max(0.0, reach - 1.2 - 1.5 * math.max(0.0, h - 0.6));
+                e = math.max(e, WINDFALL);                  // windfall under it
+            }
+            if (kind == K_NUT) e *= 0.25 + 0.75 * math.min(1.0, stats[gi / NG * NS + 32] + 0.5 * genes[gi + 10]);
+            if (thorns > 0.0) e *= 1.0 - 0.7 * thorns * (1.0 - math.min(1.0, 0.8 * genes[gi + 15] + 0.7 * genes[gi + 19]));
+            return e;
+        }
+
+        public void DerivedPublic(int slot) => Derived(slot);
+
+        // stats from the limb chains (LimbChains): [30] blunt (shell-cracking), [31] hold (grip: slows a bitten animal), [32]
+        // handling (opening nuts), [33] leg support (leg strength / what the body needs: below 1 the legs buckle and it
+        // slows), [34] the legs' traction (climbing)
+        const double SEG_P = 0.02, CHAIN_SPROUT = 0.005, SIG_UP = 0.012;
+
+        void Derived(int slot)
+        {
+            int gi = slot * NG, o = slot * NS;
+            double size = genes[gi];
+            double* gp = (double*)NativeArrayUnsafeUtility.GetUnsafePtr(genes) + gi;
+            // --- the limb chains, summed up in the old terms (written back into the mirror genes: SimTables.MIRRORS)
+            double cMass = 0, cUp = 0, feet = 0, legL = 0, legS = 0, legT = 0, atk = 0, pierceW = 0, bluntW = 0;
+            double hornsE = 0, clawsE = 0, senseE = 0, trunkE = 0, tailE = 0, tailL = 0, tentE = 0, digE = 0, manip = 0, hold = 0, frontReach = 0;
+            for (int k = 0; k < LimbChains.MAXC; k++)
+            {
+                var c = LimbChains.Measure(gp + LimbChains.Off(k), size);
+                if (!c.Present) continue;
+                double m = c.mult;
+                cMass += LimbChains.Mass(c); cUp += LimbChains.Upkeep(c);
+                feet += c.legW * m; legL += c.legW * m * c.L; legS += c.legW * m * c.S; legT += c.legW * m * c.tract;
+                double w = LimbChains.Weapon(c) * (1.0 - 0.7 * c.legW);       // legs kick, but weakly
+                if (w > 0.0)
+                {
+                    double tp = c.pierce + 0.8 * c.blunt;
+                    atk += m * w; pierceW += m * w * c.pierce / tp; bluntW += m * w * 0.8 * c.blunt / tp;
+                }
+                hornsE += c.headW * m * w / 0.6; clawsE += c.armW * m * w / 1.2;
+                double gr = LimbChains.Grip(c) * (1.0 - c.legW) * (1.0 - c.tailW);
+                manip += m * gr; hold += m * gr * c.fork;
+                senseE += m * c.sense * c.L * (c.headW + 0.5 * c.armW) / 0.72;
+                if (m < 1.5 && c.headW > 0.5) trunkE += c.headW * c.grip * c.L / 0.6;
+                else tentE += (1.0 - c.legW) * (1.0 - c.tailW) * m * math.saturate((c.n - 2.0) / 2.0) * c.L * c.grip / 0.864;
+                tailE += c.tailW * c.L / 1.1; tailL = math.max(tailL, c.tailW * c.L);
+                digE += 1.333 * m * c.blunt * c.tract * (c.legW * math.saturate((c.u - 0.6) / 0.15) + c.armW);
+                if (c.u > 0.6) frontReach = math.max(frontReach, c.L * (1.0 - c.legW));
+            }
+            double legLen = feet > 0.0 ? legL / feet : 0.2, tract = feet > 0.0 ? legT / feet : 0.0;
+            double jumpE = 0.0;                                   // rear legs clearly longer than the rest: a jumper
+            for (int k = 0; k < LimbChains.MAXC && feet > 0.0; k++)
+            {
+                var c = LimbChains.Measure(gp + LimbChains.Off(k), size);
+                if (c.Present && c.legW > 0.0)
+                    jumpE += c.legW * c.mult * 0.5 * math.saturate((0.4 - c.u) / 0.2) * math.saturate((c.L / legLen - 1.0) / 0.2);
+            }
+            Mirror(gi, 1, feet); Mirror(gi, 2, legLen); Mirror(gi, 10, hornsE); Mirror(gi, 18, senseE); Mirror(gi, 19, trunkE);
+            Mirror(gi, 20, clawsE); Mirror(gi, 23, tailE); Mirror(gi, 25, digE); Mirror(gi, 27, tentE); Mirror(gi, 31, jumpE);
+            Mirror(gi, 42, (tailL - 1.1) / 0.6);
+            // --- the rest of the body
+            double legs = feet, leg_len = legLen;
+            double eyes = math.floor(genes[gi + 3] + 0.5), eye_size = genes[gi + 4];
+            double mouth = genes[gi + 6], wings = genes[gi + 9], horns = hornsE, fat = genes[gi + 11];
+            double shell = genes[gi + 15], spikes = genes[gi + 16], fins = genes[gi + 17], ant = senseE;
+            double glow = genes[gi + 21], camo = genes[gi + 22];
+            double tail = tailE, gas = genes[gi + 24], dig = digE, venom = genes[gi + 26], tent = tentE;
+            double stalk = genes[gi + 28], pits = genes[gi + 29], ears = genes[gi + 30], jump = jumpE, filt = genes[gi + 32];
+            double frill = genes[gi + 35], roots = genes[gi + 37];
+            double glide = math.min(wings, 1.0);
+            double coat = genes[gi + 38], blen = genes[gi + G_BLEN], amp = genes[gi + SimTables.G_SIG_AMP];
+            double mass = size * size + cMass + 0.8 * fat + 0.1 * coat;
+            double upkeep = (0.010 * size * size + cUp + 0.004 * eyes * eye_size
+                             + 0.003 * mouth + 0.002 * fat + 0.003 * coat + SIG_UP * amp * amp);
+            for (int k = 0; k < partIdx.Length; k++)
+            {
+                int q = (int)partIdx[k];
+                if (isMirror[q] == 1) continue;                   // a limb part: its cost is in the chains
+                double sz_ = genes[gi + q];
+                if (sz_ > 0.0)
+                {
+                    mass += partMass[k] * sz_;
+                    upkeep += partUpkeep[k] * math.pow(sz_, UPKEEP_EXP);
+                }
+            }
+            // legs that can't carry the body buckle: speed falls off fast below full support
+            double support = legs > 0.0 ? legS / (LimbChains.K_SUP * mass) : 0.0;
+            double legpow = (1.0 - math.exp(-legs / 2.0)) * leg_len * math.pow(math.saturate(support), 1.5) * (0.85 + 0.3 * tract) + 0.25 * tent;
+            double balance = 1.0 + (legs <= 2.5 ? 0.18 : 0.08) * math.min(tail, 2.0);
+            stats[o + 0] = mass;
+            stats[o + 1] = (1.2 * legpow * balance / math.sqrt(mass) / (1.0 + 0.25 * fins) / (1.0 + 0.12 * dig)
+                            / (1.0 + 0.1 * roots) * (1.0 + 0.25 * glide));
+            stats[o + 2] = upkeep;
+            stats[o + 3] = 40.0 * size * size + 80.0 * fat;
+            stats[o + 4] = 0.6 * size + 0.5 * mouth + frontReach;
+            stats[o + 5] = math.max(0.0, 0.5 * horns + 0.3 * size + 0.6 * shell - 0.15 * gas);
+            stats[o + 6] = wings >= WING_FLIGHT ? 2.5 * wings / math.sqrt(mass) : 0.0;
+            stats[o + 7] = eyes * eye_size * 12.0 * (1.2 - 0.4 * genes[gi + 5]) * (1.0 + 0.5 * stalk);
+            stats[o + 8] = 0.6 + 2.4 * genes[gi + 5];
+            stats[o + 9] = eyes < 0.5 ? 0.0 : 1.0;
+            stats[o + 10] = ((0.12 * stats[o + 1] + (0.9 * fins + 0.25 * tail + 0.35 * tent + 0.1 * gas) / math.sqrt(mass))
+                             / (1.0 + LEG_DRAG * legs * leg_len)) * (1.0 + BLEN_SWIM * blen);
+            stats[o + 11] = 4.0 * ant;
+            stats[o + 12] = 3.0 * spikes;
+            stats[o + 13] = math.min(1.0, fins + gas);
+            stats[o + 14] = (0.4 * mouth + 0.5 * atk) * size;
+            stats[o + 15] = math.min(0.8, 0.25 * pierceW);
+            stats[o + 16] = math.max(0.4, 1.0 - 0.2 * camo);
+            stats[o + 17] = glow;
+            stats[o + 18] = 0.012 * math.pow(dig, 0.8);
+            stats[o + 19] = 1.5 * venom;
+            stats[o + 20] = 1.0 / ((1.0 + 0.15 * gas) * (1.0 + 0.4 * glide));
+            stats[o + 21] = 0.2 * tent;
+            stats[o + 22] = 1.0 + 0.1 * stalk;
+            stats[o + 23] = 6.0 * pits;
+            stats[o + 24] = 8.0 * ears;
+            stats[o + 25] = 0.9 * jump / math.sqrt(mass);
+            stats[o + 26] = 0.03 * math.pow(filt, 0.8);     // filter feeding (0.02 before the plankton was shared: it barely paid its own upkeep)
+            stats[o + 27] = 0.03 * roots;
+            stats[o + 28] = 1.0 + 0.3 * frill;
+            stats[o + 29] = gas >= GAS_FLOAT ? 1.0 : 0.0;
+            stats[o + 30] = math.min(0.8, 0.25 * bluntW * math.sqrt(mass));
+            stats[o + 31] = math.min(0.6, 0.3 * hold);
+            stats[o + 32] = manip;
+            stats[o + 33] = support;
+            stats[o + 34] = tract;
+        }
+
+        void Mirror(int gi, int q, double v) => genes[gi + q] = math.clamp(v, lo[q], hi[q]);
+
+        /// <summary>The limb chains of a newborn at gene row gs mutate (LimbChains): a segment added or dropped, segment
+        /// sizes nudged, tip values nudged; an empty slot can sprout a one-segment stub with a tip near nothing; a chain
+        /// whose thinnest segment wastes away is lost. Absent chains keep drifting socket genes, so a sprout can come up
+        /// anywhere.</summary>
+        void MutateChains(int gs)
+        {
+            for (int k = 0; k < LimbChains.MAXC; k++)
+            {
+                int b = gs + LimbChains.Off(k);
+                int n = (int)math.clamp(math.floor(genes[b] + 0.5), 0, LimbChains.MAXS);
+                if (n > 0 && rng.Random() < SEG_P)
+                {
+                    if ((n == 1 || rng.Random() < 0.5) && n < LimbChains.MAXS)
+                    {
+                        genes[b + LimbChains.LEN + n] = 0.9 * genes[b + LimbChains.LEN + n - 1];
+                        genes[b + LimbChains.RAD + n] = 0.9 * genes[b + LimbChains.RAD + n - 1];
+                        n++;
+                    }
+                    else { n--; genes[b + LimbChains.LEN + n] = 0.0; genes[b + LimbChains.RAD + n] = 0.0; }
+                }
+                else if (n == 0 && rng.Random() < CHAIN_SPROUT)
+                {
+                    n = 1;
+                    genes[b + LimbChains.LEN] = 0.15 + 0.15 * rng.Random();
+                    genes[b + LimbChains.RAD] = 0.04 + 0.03 * rng.Random();
+                    for (int t = 0; t < 5; t++) genes[b + LimbChains.GRIP + t] = 0.02 + 0.04 * rng.Random();
+                }
+                if (rng.Random() < MUT_P) genes[b + LimbChains.U] += rng.Normal() * 0.02;
+                if (rng.Random() < MUT_P) genes[b + LimbChains.TH] += rng.Normal() * 0.02;
+                if (rng.Random() < MUT_P) genes[b + LimbChains.PAIR] += rng.Normal() * 0.05;
+                double rmin = double.MaxValue;
+                for (int s = 0; s < n; s++)
+                {
+                    int ql = b + LimbChains.LEN + s, qr = b + LimbChains.RAD + s;
+                    if (rng.Random() < MUT_P) genes[ql] += rng.Normal() * (0.02 + 0.06 * genes[ql]);
+                    if (rng.Random() < MUT_P) genes[qr] += rng.Normal() * (0.004 + 0.06 * genes[qr]);
+                    rmin = math.min(rmin, genes[qr]);
+                }
+                if (n > 0)
+                    for (int t = 0; t < 5; t++)
+                        if (rng.Random() < MUT_P) genes[b + LimbChains.GRIP + t] += rng.Normal() * 0.04;
+                if (n > 0 && rmin < LimbChains.RAD_LOSE) n = 0;   // wasted away
+                if (n == 0)
+                    for (int f = LimbChains.LEN; f < LimbChains.PER; f++) genes[b + f] = 0.0;
+                genes[b] = n;
+                for (int f = 1; f < LimbChains.PER; f++) genes[b + f] = math.clamp(genes[b + f], lo[b - gs + f], hi[b - gs + f]);
+            }
+        }
+
+        /// <summary>Which chains come from the mate (bit k set), for a mated birth or clutch: whole chains, never mixed.</summary>
+        long ChainMask() { long m = 0; for (int k = 0; k < LimbChains.MAXC; k++) if (rng.Random() < 0.5) m |= 1L << k; return m; }
+        static int ChainOf(int q) => (q - LimbChains.BASE) / LimbChains.PER;
+
+        void DropCarcass(double x, double y, double z, double meat)
+        {
+            long k = car_next[0];
+            cpos[(int)k * 3] = x; cpos[(int)k * 3 + 1] = y; cpos[(int)k * 3 + 2] = z; cmeat[(int)k] = meat; cborn[(int)k] = tick;
+            car_next[0] = (k + 1) % NCAR;
+        }
+
+        void DropSeed(double x, double y, double z, int i)
+        {
+            long k = glob[4];
+            if (k < seedbuf.Length / 5)
+            {
+                int o = (int)k * 5;
+                seedbuf[o] = x; seedbuf[o + 1] = y; seedbuf[o + 2] = z;
+                seedbuf[o + 3] = gut[i * 3]; seedbuf[o + 4] = gut[i * 3 + 1];
+                glob[4] = k + 1;
+            }
+            gut[i * 3] = -1;
+        }
+
+        void Ev(long code, long a, long b)
+        {
+            int o = nEv * 3;
+            ev_buf[o] = code; ev_buf[o + 1] = a; ev_buf[o + 2] = b; nEv++;
+        }
+
+        // "other animal" reads: live state in serial mode, start-of-tick snapshot in parallel mode
+        double OPos(int j, int c) => par ? pos0[j * 3 + c] : pos[j * 3 + c];
+        double OHdir(int j, int c) => par ? hdir0[j * 3 + c] : hdir[j * 3 + c];
+        double OLastSpd(int j) => par ? ls0[j] : last_spd[j];
+        bool OBurrowed(int j) => par ? bur0[j] : burrowed[j];
+        long OCall(int j) => par ? call0[j] : soc[j * NSOC + SOC_CALL];
+
+        // ---------------------------------------------------------------- the plants (start of step())
+        public void Plant(int b)
+        {
+            if (bfallow[b] > 0)
+            {
+                bfallow[b] -= 1;
+                if (bfallow[b] == 0) bfallow[b] = -1;
+                return;
+            }
+            if (bfallow[b] < 0) return;
+            if (tick % 10 == 0 || bgrow[b] < 0.0)
+            {
+                bool new_ = bgrow[b] < 0.0;
+                double x = bpos[b * 3], y = bpos[b * 3 + 1], z = bpos[b * 3 + 2];
+                double bl_ = Daylight(x, y, z, sx, sy, sz);
+                double bt_ = Temperature(clim, x, y, z, tick, bl_, belev[b]);
+                Weather(clim, x, y, z, tick, out _, out double br_);
+                int pg = b * NPG;
+                double cold_ = bpg[pg + PG_CO];
+                double hot_ = math.min(1.0, math.max(0.0, (bt_ - 0.5) / 0.4));
+                double succ_ = bpg[pg + PG_SC], broad_ = bpg[pg + PG_BL], wr_ = bpg[pg + PG_WR];
+                double g_ = Growth(bt_ + 0.25 * cold_, math.max(br_, 0.7 * succ_)) * (1.0 - 0.35 * cold_ * hot_);
+                g_ *= 1.0 - 0.6 * bdry[b] * (1.0 - succ_);
+                double warm_ = math.min(1.0, math.max(0.0, (bt_ - 0.4) / 0.4));
+                double lush_ = math.min(1.0, math.max(0.0, (bt_ - 0.55) / 0.3)) * br_ * (1.0 - bdry[b]);
+                g_ *= (1.0 + 0.8 * broad_ * lush_) * (1.0 - 0.5 * broad_ * bdry[b]) * (1.0 - 0.4 * broad_ * (1.0 - warm_));
+                g_ *= (1.0 + 0.3 * wr_ * bnearw[b]) * (1.0 - 0.55 * wr_ * (1.0 - bnearw[b]));
+                bgrow[b] = g_;
+                bclim[b] = new_ ? math.max(0.15, bgrow[b]) : 0.9975 * bclim[b] + 0.0025 * bgrow[b];
+            }
+            berries[b] = math.min(BERRY_MAX, berries[b] + 0.012 * bfert[b] * 1.3 * bgrow[b] * (0.3 + 0.7 * bvig[b]) * bmul[b] * (1.0 - 0.15 * math.min(1.0, ramp)));
+            if (bclim[b] < 0.05)
+            {
+                bvig[b] -= 1.0 / 1500;
+                if (bvig[b] <= 0.0) { bvig[b] = 0.0; berries[b] = 0.0; bfallow[b] = BUSH_FALLOW; }
+            }
+            else bvig[b] = math.min(1.0, bvig[b] + BUSH_HEAL);
+        }
+
+        // ---------------------------------------------------------------- grids (and, in parallel mode, the snapshot)
+        public void Grids()
+        {
+            for (int i = 0; i < MAXN; i++) soc[i * NSOC + SOC_BITTEN] = 0;
+            for (int c = 0; c < NCELL; c++) cgrid_head[c] = -1;
+            for (int k = 0; k < NCAR; k++)
+            {
+                if (cmeat[k] > 0.0)
+                {
+                    cmeat[k] *= 0.998;
+                    if (cmeat[k] < 0.3) cmeat[k] = 0.0;
+                    else
+                    {
+                        int c = CellOf(cpos[k * 3], cpos[k * 3 + 1], cpos[k * 3 + 2], NFC);
+                        cgrid_next[k] = cgrid_head[c]; cgrid_head[c] = k;
+                    }
+                }
+            }
+            for (int c = 0; c < NCELL; c++) ngrid_head[c] = -1;
+            for (int n = 0; n < NNEST; n++)
+                if (neggs[n] > 0)
+                {
+                    int c = CellOf(npos[n * 3], npos[n * 3 + 1], npos[n * 3 + 2], NFC);
+                    ngrid_next[n] = ngrid_head[c]; ngrid_head[c] = n;
+                }
+            for (int c = 0; c < NCELL; c++) grid_head[c] = -1;
+            for (int i = 0; i < MAXN; i++)
+            {
+                if (alive[i])
+                {
+                    int c = CellOf(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], NFC);
+                    acell[i] = c;
+                    grid_next[i] = grid_head[c]; grid_head[c] = i;
+                    if (par)
+                    {
+                        for (int q = 0; q < 3; q++) { pos0[i * 3 + q] = pos[i * 3 + q]; hdir0[i * 3 + q] = hdir[i * 3 + q]; }
+                        ls0[i] = last_spd[i]; bur0[i] = burrowed[i]; call0[i] = soc[i * NSOC + SOC_CALL];
+                    }
+                }
+                newborn[i] = false;
+            }
+        }
+
+        // ---------------------------------------------------------------- one animal: look, think, move, costs
+        public void PhaseA(int i, double* inp, double* hid, double* outv)
+        {
+            int gi = i * NG, si = i * NS, so = i * NSOC;
+            double diet = genes[gi + 7];
+            for (int q = 0; q < 4; q++) drain[i * 4 + q] *= DRAIN_KEEP;
+            if (poison[i] > 0.0)
+            {
+                double dp = math.min(poison[i], 0.06);
+                poison[i] -= dp; energy[i] -= dp; drain[i * 4 + 3] += dp;
+            }
+            double px_ = pos[i * 3], py_ = pos[i * 3 + 1], pz_ = pos[i * 3 + 2];
+            double hx = hdir[i * 3], hy = hdir[i * 3 + 1], hz = hdir[i * 3 + 2];
+            double nx_ = px_ / R, ny_ = py_ / R, nz_ = pz_ / R;
+            double lx_ = ny_ * hz - nz_ * hy, ly_ = nz_ * hx - nx_ * hz, lz_ = nx_ * hy - ny_ * hx;
+            double light = Daylight(px_, py_, pz_, sx, sy, sz);
+            double sight_mult = 0.4 + 0.6 * light;
+            int wc = CellOf(px_, py_, pz_, NWW);
+            double elev_i = elev[wc];
+            bool wetA = wsd[wc] > 0.0;
+            double temp_i = Temperature(clim, px_, py_, pz_, tick, light, elev_i);
+            Weather(clim, px_, py_, pz_, tick, out _, out double rain_i);
+            double seas = 0.4 + 0.9 * Growth(temp_i, rain_i);
+            double dark = 1.0 - light;
+            double eye_r = stats[si + 7] * math.min(1.0, sight_mult + 0.2 * stats[si + 17] * dark);
+            double fov = stats[si + 8], ant_r = stats[si + 11];
+            if (blind[i] > 0) { blind[i] -= 1; eye_r = 0.0; }
+            double heat_r = stats[si + 23] * (0.6 + 0.4 * dark);
+            double ear_r = stats[si + 24];
+            eye_r = math.min(eye_r, SENSE_MAX);
+            double sense = math.min(SENSE_MAX, math.max(math.max(eye_r + (eye_r > 0 ? 6.0 * dark : 0.0), ant_r), math.max(heat_r, ear_r)));
+            if (jump_cd[i] > 0) jump_cd[i] -= 1;
+            if (ink_cd[i] > 0) ink_cd[i] -= 1;
+            if (ink_flash[i] > 0) ink_flash[i] -= 1;
+            if ((act[i] & 255) > 0) { act[i] -= 1; if ((act[i] & 255) == 0) act[i] = 0; }
+            if (soc[so + SOC_CALL] > 0) soc[so + SOC_CALL] -= 1;
+            if (soc[so + SOC_CALLCD] > 0) soc[so + SOC_CALLCD] -= 1;
+            if (soc[so + SOC_STORYCD] > 0) soc[so + SOC_STORYCD] -= 1;
+            soc[so + SOC_UNBUR] = burrowed[i] ? 0 : math.min(100000L, soc[so + SOC_UNBUR] + 1);
+            double hear_r = CALL_HEAR + ear_r;
+            double scan = math.min(SENSE_MAX, math.max(sense, hear_r));
+            bool fly_now = flying[i];
+            int ci = (int)acell[i];
+            double meatR = math.min(KMAX * CELL, (scan + (scavenge && diet > 0.3 ? SCENT_ANT * genes[gi + 18] : 0.0)) * (1.0 + meatSmell * diet));
+            int k = math.min((int)(math.max(scan, meatR) / CELL) + 1, KMAX);
+            double ch = 1.0, sh = 0.0;
+            double fx = 0.0, fy = 0.0, fval = 0.0, fd = 1e9; int aa = -1; double ad = 1e9; int fb = -1;   // fb: the food target, if a plant
+            double fscore = 0.0;
+            double smx = 0.0, smy = 0.0;
+            double kd = 1e9, kdx = 0.0, kdy = 0.0; long kin_n = 0; double ka_c = 0.0, ka_s = 0.0;
+            double cdd = 1e9, cdx = 0.0, cdy = 0.0; int cj = -1;     // cj: the caller it hears
+            double nkd = 1e9; int nk = -1;                            // nk: the nearest stranger (not a look-alike) it sees
+            double st4 = stats[si + 4];
+            double g12 = genes[gi + 12], g13 = genes[gi + 13], g14 = genes[gi + 14];
+            if (scan > 0)
+            {
+                for (int ox = -k; ox <= k; ox++)
+                {
+                    for (int oy = -k; oy <= k; oy++)
+                    {
+                        int c = nbr[ci * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                        if (c < 0) continue;
+                        if (diet < 0.95)
+                        {
+                            long b = bgrid_head[c];
+                            while (b >= 0)
+                            {
+                                int bi = (int)b;
+                                double v = berries[bi] * (1.0 - diet) * FoodEff(bkind[bi], st4, gi, fly_now, bfh[bi], bpg[bi * NPG + PG_TH]) * bval[bi];
+                                if (v > 0.5)
+                                {
+                                    Local(px_, py_, pz_, hx, hy, hz, bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], out double dx, out double dy, out double d);
+                                    if (d < scan && d > 0.5)
+                                    {
+                                        double wsm = v / (d * (1.0 + d / 10.0));
+                                        smx += dx * wsm; smy += dy * wsm;
+                                    }
+                                    double sc_ = v / (d + 4.0);
+                                    if (sc_ > fscore && (d < ant_r || (d < eye_r && math.abs(math.atan2(dx * -sh + dy * ch, dx * ch + dy * sh)) < fov)))
+                                    { fscore = sc_; fd = d; fx = dx; fy = dy; fval = v; fb = bi; }
+                                }
+                                b = bgrid_next[bi];
+                            }
+                        }
+                        if (diet > 0.05)
+                        {
+                            long q = cgrid_head[c];
+                            while (q >= 0)
+                            {
+                                int qi = (int)q;
+                                double v = cmeat[qi] * diet;
+                                if (v > 0.5)
+                                {
+                                    Local(px_, py_, pz_, hx, hy, hz, cpos[qi * 3], cpos[qi * 3 + 1], cpos[qi * 3 + 2], out double dx, out double dy, out double d);
+                                    if (d < meatR && d > 0.5)
+                                    {
+                                        double wsm = v / (d * (1.0 + d / 10.0));
+                                        smx += dx * wsm; smy += dy * wsm;
+                                    }
+                                    double sc_ = v / (d + 4.0);
+                                    if (sc_ > fscore && (d < ant_r || (d < eye_r && math.abs(math.atan2(dx * -sh + dy * ch, dx * ch + dy * sh)) < fov)))
+                                    { fscore = sc_; fd = d; fx = dx; fy = dy; fval = v; fb = -1; }
+                                }
+                                q = cgrid_next[qi];
+                            }
+                        }
+                        // clutches it could get at smell and look like food (so egg thieves can find nests)
+                        if (diet > 0.3 || genes[gi + 32] > 0.3)
+                        {
+                            long nq = ngrid_head[c];
+                            while (nq >= 0)
+                            {
+                                int nn = (int)nq; nq = ngrid_next[nn];
+                                if (!CanRaid(i, nn, fly_now, wetA, diet)) continue;
+                                double v = neggs[nn] * negg[nn] * EGG_MEAT * math.max(diet, 0.6) * 0.5;
+                                if (v <= 0.5) continue;
+                                Local(px_, py_, pz_, hx, hy, hz, npos[nn * 3], npos[nn * 3 + 1], npos[nn * 3 + 2], out double dx, out double dy, out double d);
+                                if (d < scan && d > 0.5)
+                                {
+                                    double wsm = v / (d * (1.0 + d / 10.0));
+                                    smx += dx * wsm; smy += dy * wsm;
+                                }
+                                double sc_ = v / (d + 4.0);
+                                if (sc_ > fscore && (d < ant_r || (d < eye_r && math.abs(math.atan2(dx * -sh + dy * ch, dx * ch + dy * sh)) < fov)))
+                                { fscore = sc_; fd = d; fx = dx; fy = dy; fval = v; fb = -1; }
+                            }
+                        }
+                        long jl = grid_head[c];
+                        while (jl >= 0)
+                        {
+                            int j = (int)jl;
+                            if (j != i)
+                            {
+                                Local(px_, py_, pz_, hx, hy, hz, OPos(j, 0), OPos(j, 1), OPos(j, 2), out double dx, out double dy, out double d);
+                                double er_j = eye_r > 0 ? eye_r * stats[j * NS + 16] + 2.0 * stats[j * NS + 17] * dark : 0.0;
+                                bool seen = d < heat_r;
+                                if (!OBurrowed(j))
+                                    seen = seen || d < ant_r || (d < ear_r && OLastSpd(j) > 0.05) ||
+                                           (d < er_j && math.abs(math.atan2(dx * -sh + dy * ch, dx * ch + dy * sh)) < fov);
+                                double kcd = 1e9;
+                                if (seen) { int gj = j * NG; kcd = math.abs(genes[gj + 12] - g12) + math.abs(genes[gj + 13] - g13) + math.abs(genes[gj + 14] - g14); }
+                                if (d < ad && seen && (!preyNonKin || !SameKind(i, j, kcd))) { ad = d; aa = j; }
+                                if (OCall(j) > 0 && d < hear_r && d < cdd) { cdd = d; cdx = dx; cdy = dy; cj = j; }
+                                if (seen && kcd >= KIN_CD && d < nkd) { nkd = d; nk = j; }
+                                if (seen)
+                                {
+                                    if (kcd < KIN_CD)
+                                    {
+                                        if (d < kd) { kd = d; kdx = dx; kdy = dy; }
+                                        if (d < KIN_NEAR)
+                                        {
+                                            kin_n += 1;
+                                            ka_c += OHdir(j, 0) * hx + OHdir(j, 1) * hy + OHdir(j, 2) * hz;
+                                            ka_s += OHdir(j, 0) * lx_ + OHdir(j, 1) * ly_ + OHdir(j, 2) * lz_;
+                                        }
+                                    }
+                                }
+                            }
+                            jl = grid_next[j];
+                        }
+                    }
+                }
+            }
+            // --- think
+            for (int q = 0; q < NI; q++) inp[q] = 0.0;
+            inp[0] = 1.0;
+            inp[1] = energy[i] / stats[si + 3];
+            if (fd < 1e8)
+            {
+                inp[2] = (fx * ch + fy * sh) / sense; inp[3] = (fx * -sh + fy * ch) / sense;
+                inp[4] = math.min(1.0, fval / BERRY_MAX);
+            }
+            if (aa >= 0)
+            {
+                Local(px_, py_, pz_, hx, hy, hz, OPos(aa, 0), OPos(aa, 1), OPos(aa, 2), out double dx, out double dy, out _);
+                inp[5] = (dx * ch + dy * sh) / sense; inp[6] = (dx * -sh + dy * ch) / sense;
+                inp[7] = stats[aa * NS + 0] * stats[aa * NS + 28] / stats[si + 0] - 1.0;
+                int ga = aa * NG;
+                inp[8] = seeDiet ? genes[ga + 7] : 0.0;
+                double cd = math.abs(genes[ga + 12] - g12) + math.abs(genes[ga + 13] - g13) + math.abs(genes[ga + 14] - g14);
+                inp[9] = 1.0 - cd;
+                inp[12] = math.min(1.0, genes[ga + 33] + 0.5 * genes[ga + 16]);
+            }
+            inp[10] = light;
+            double wdist = wsd[wc];
+            bool in_water = wdist > 0.0;
+            double shallowMul = 1.0 + (SHALLOW_MUL - 1.0) * math.saturate((SHALLOW_END - wdist) / (SHALLOW_END - SHALLOW_FULL));
+            inp[11] = in_water ? 1.0 : 0.0;
+            inp[13] = 1.0 - hyd[i];
+            float fd_ = fresh[wc];
+            if (fd_ <= 0.0 && -fd_ < WATER_SMELL)
+            {
+                Local(px_, py_, pz_, hx, hy, hz, wnear[wc * 3], wnear[wc * 3 + 1], wnear[wc * 3 + 2], out double wdx, out double wdy, out _);
+                inp[14] = (wdx * ch + wdy * sh) / WATER_SMELL; inp[15] = (wdx * -sh + wdy * ch) / WATER_SMELL;
+            }
+            double sn = math.max(sense, 1.0);
+            if (kd < 1e8) { inp[16] = (kdx * ch + kdy * sh) / sn; inp[17] = (kdx * -sh + kdy * ch) / sn; }
+            heard[i] = cj;
+            if (kin_n > 0) { inp[18] = ka_c / kin_n; inp[19] = ka_s / kin_n; inp[20] = math.min(1.0, kin_n / 6.0); }
+            soc[so + SOC_KIN] = kin_n;
+            if (cdd < 1e8) { inp[21] = (cdx * ch + cdy * sh) / hear_r; inp[22] = (cdx * -sh + cdy * ch) / hear_r; inp[23] = 1.0; }
+            int ps = (int)soc[so + SOC_PSLOT]; bool has_par = false; double pdx = 0.0, pdy = 0.0, pd = 0.0;
+            if (age[i] < YOUNG && ps >= 0 && alive[ps] && ids[ps] == parent[i])
+            {
+                has_par = true;
+                Local(px_, py_, pz_, hx, hy, hz, OPos(ps, 0), OPos(ps, 1), OPos(ps, 2), out pdx, out pdy, out pd);
+                inp[24] = math.max(-1.0, math.min(1.0, (pdx * ch + pdy * sh) / 20.0));
+                inp[25] = math.max(-1.0, math.min(1.0, (pdx * -sh + pdy * ch) / 20.0));
+            }
+            double smm = math.sqrt(smx * smx + smy * smy);
+            if (smm > 1e-9)
+            {
+                double sk = math.min(1.0, smm * 2.0) / smm;
+                inp[26] = (smx * ch + smy * sh) * sk; inp[27] = (smx * -sh + smy * ch) * sk;
+            }
+            long myNest = nestOf[i];
+            if (myNest >= 0 && neggs[(int)myNest] > 0 && nowner[(int)myNest] == ids[i])
+            {
+                int mn = (int)myNest;
+                Local(px_, py_, pz_, hx, hy, hz, npos[mn * 3], npos[mn * 3 + 1], npos[mn * 3 + 2], out double ndx, out double ndy, out _);
+                inp[31] = math.max(-1.0, math.min(1.0, (ndx * ch + ndy * sh) / 20.0));
+                inp[32] = math.max(-1.0, math.min(1.0, (ndx * -sh + ndy * ch) / 20.0));
+            }
+            else if (siteFid)
+            {
+                Local(px_, py_, pz_, hx, hy, hz, site[i * 3], site[i * 3 + 1], site[i * 3 + 2], out double sdx, out double sdy, out _);
+                inp[31] = SITE_W * math.max(-1.0, math.min(1.0, (sdx * ch + sdy * sh) / 20.0));
+                inp[32] = SITE_W * math.max(-1.0, math.min(1.0, (sdx * -sh + sdy * ch) / 20.0));
+            }
+            double ins = genes[gi + 38] + 0.25 * genes[gi + 11] - BLEN_INS * genes[gi + G_BLEN];
+            double pref = 0.75 - 0.28 * ins;
+            inp[28] = math.max(-1.0, math.min(1.0, (temp_i - pref) * 3.0));
+            double ex_ = -nz_ * nx_, ey_ = -nz_ * ny_, ez_ = 1.0 - nz_ * nz_;
+            double el_ = math.sqrt(ex_ * ex_ + ey_ * ey_ + ez_ * ez_);
+            if (el_ > 1e-6)
+            {
+                double sg = nz_ > 0 ? -1.0 : 1.0;
+                inp[29] = sg * (ex_ * hx + ey_ * hy + ez_ * hz) / el_; inp[30] = sg * (ex_ * lx_ + ey_ * ly_ + ez_ * lz_) / el_;
+            }
+            if (fb >= 0)
+            {   // colour vision: the fruit it is heading for
+                double fh_ = 2.0 * math.PI * bpg[fb * NPG + PG_FH];
+                inp[33] = math.cos(fh_); inp[34] = math.sin(fh_);
+            }
+            if (aa >= 0)
+            {   // ... and the animal nearest it
+                int ga_ = aa * NG;
+                inp[35] = 2.0 * genes[ga_ + 12] - 1.0; inp[36] = 2.0 * genes[ga_ + 13] - 1.0; inp[37] = 2.0 * genes[ga_ + 14] - 1.0;
+            }
+            if (learnOn && fb >= 0 && (tgtB[i] != fb || tgtU[i] != buid[fb]))
+            {   // a new plant in its sights: remember what it sensed as it set off for it
+                tgtB[i] = fb; tgtU[i] = buid[fb]; tgtUsed[i] = false;
+                for (int q = 0; q < NI; q++) tgtIn[i * NI + q] = (float)inp[q];
+            }
+            if (learnOn) energy[i] -= learnUpkeep * LEARN_UPKEEP * (genes[gi + G_LEARN] + genes[gi + G_SOCIAL]);
+            int wb = i * NW;
+            for (int h = 0; h < NH; h++)
+            {
+                double s = 0.0;
+                for (int q = 0; q < NI; q++) s += brain[wb + q * NH + h] * inp[q];
+                hid[h] = math.tanh(s);
+            }
+            for (int o = 0; o < NO; o++)
+            {
+                double s = 0.0;
+                for (int h = 0; h < NH; h++) s += brain[wb + NI * NH + h * NO + o] * hid[h];
+                outv[o] = math.tanh(s);
+            }
+            bool ctrl = ctrlOn && i == ctrlSlot && ids[i] == ctrlId;
+            if (ctrl) { outv[0] = ctrlTurn; outv[1] = ctrlSpeed; outv[2] = ctrlBite; outv[3] = ctrlFly; outv[4] = ctrlCall; }
+            if (ethNow || keepIO)
+            {
+                for (int q = 0; q < NI; q++) ethIn[i * NI + q] = (float)inp[q];
+                for (int o = 0; o < NO; o++) ethOut[i * NO + o] = (float)outv[o];
+            }
+            if (ethNow)
+            {
+                ethX[i * ETH_X + 0] = fb >= 0 && toxOn ? (float)bpg[fb * NPG + PG_TX] : -1f;
+                ethX[i * ETH_X + 1] = fd < 1e8 ? (float)fd : -1f;
+                ethX[i * ETH_X + 2] = ad < 1e8 ? (float)ad : -1f;
+                ethX[i * ETH_X + 3] = has_par ? (float)pd : -1f;
+                ethX[i * ETH_X + 4] = fb >= 0 ? (float)bkind[fb] : -1f;
+            }
+            // --- alarm call
+            alarmA[i] = false;
+            if (outv[4] > 0.5 && soc[so + SOC_CALLCD] == 0)
+            {
+                soc[so + SOC_CALL] = CALL_TICKS; soc[so + SOC_CALLCD] = CALL_CD; energy[i] -= CALL_COST;
+                callT[i] = tick; callOk[i] = nk >= 0 && nkd < ALARM_NEAR && outv[1] > ALARM_FLEE;   // a real alarm: fleeing from a stranger close by
+                if (nk >= 0) { callCol[i * 3] = (float)genes[nk * NG + 12]; callCol[i * 3 + 1] = (float)genes[nk * NG + 13]; callCol[i * 3 + 2] = (float)genes[nk * NG + 14]; }
+                if (kin_n >= 3)
+                {
+                    if (par) alarmA[i] = true;
+                    else if (tick - glob[0] >= 40 && nEv < nEvMax) { glob[0] = tick; Ev(EV_ALARM, i, kin_n); }
+                }
+            }
+            // --- move
+            double st0 = stats[si + 0], st1 = stats[si + 1];
+            double turn = outv[0] * 0.25 / (1.0 + 1.0 * last_spd[i] / math.max(st1, 0.05)) * (1.0 - BLEN_TURN * genes[gi + G_BLEN]);
+            double follow = 0.0;
+            if (has_par && pd > 2.5 && !ctrl)            // a young animal the player steers isn't pulled after its parent
+            {
+                follow = 1.0 - (double)age[i] / YOUNG;
+                double dang = math.atan2(pdy, pdx);
+                turn += math.max(-0.3, math.min(0.3, dang)) * follow;
+            }
+            // answering the player's rally call: follow the caller for a while (a hungry animal gives up); animals bound to
+            // the player's home drift back to it, so they breed and nest there
+            double rallyD = 0.0;
+            if (rally[i] > 0 && !ctrl)
+            {
+                rally[i] -= 1;
+                int ls = ctrlSlot;
+                if (!ctrlOn || ls < 0 || ls >= MAXN || !alive[ls] || ids[ls] != ctrlId || energy[i] < 0.4 * stats[si + 3]) rally[i] = 0;
+                else
+                {
+                    Local(px_, py_, pz_, hx, hy, hz, OPos(ls, 0), OPos(ls, 1), OPos(ls, 2), out double rdx, out double rdy, out double rd);
+                    if (rd > 4.0) { rallyD = rd; turn += math.max(-0.3, math.min(0.3, math.atan2(rdy, rdx))) * 0.8; }
+                }
+            }
+            else if (homeOn && homeBound[i] && !ctrl)
+            {
+                Local(px_, py_, pz_, hx, hy, hz, homeX, homeY, homeZ, out double hdx_, out double hdy_, out double hd_);
+                if (hd_ > 12.0) turn += math.max(-0.15, math.min(0.15, math.atan2(hdy_, hdx_)));
+            }
+            TurnDir(pos, hdir, i, turn);
+            bool wants_fly = outv[3] > 0.0 && stats[si + 6] > 0.05;
+            flying[i] = wants_fly;
+            double spd, cost;
+            if (wants_fly)
+            {
+                spd = stats[si + 6] * (0.5 + 0.5 * outv[1]);
+                cost = 0.012 * st0 * (0.5 + 0.5 * outv[1]);
+            }
+            else if (in_water)
+            {
+                spd = stats[si + 10] * shallowMul * math.max(0.0, outv[1]);
+                if (stats[si + 29] > 0.0) spd = math.max(spd, 0.6 * st1 * math.max(0.0, outv[1]));
+                cost = 0.004 * st0 * spd * spd * stats[si + 20] + 0.03 * st0 * (1.0 - stats[si + 13]);
+            }
+            else
+            {
+                spd = st1 * math.max(0.0, outv[1]);
+                cost = 0.004 * st0 * spd * spd * stats[si + 20];
+                if (stats[si + 25] > 0.0 && hop[i] == 0 && jump_cd[i] == 0 && outv[1] > 0.7)
+                {
+                    hop[i] = HOP_TICKS; jump_cd[i] = JUMP_COOLDOWN;
+                    energy[i] -= 0.08 * st0 * genes[gi + 31];
+                }
+                if (hop[i] > 0) { hop[i] -= 1; spd += stats[si + 25]; }
+            }
+            spd *= 1.0 - 0.5 * math.abs(outv[0]);
+            spd *= 0.55 + 0.45 * Young(i);                                        // young are slow...
+            if (preg[i] > 0) spd *= 1.0 - 0.15 * (1.0 - preg[i] / (double)math.max(1L, gestTicks));   // ...and so is a mother near her time
+            if (!wants_fly && !in_water)
+            {
+                double g0 = grad[wc * 3], g1 = grad[wc * 3 + 1], g2 = grad[wc * 3 + 2];
+                double slope = g0 * hdir[i * 3] + g1 * hdir[i * 3 + 1] + g2 * hdir[i * 3 + 2];
+                double steep = math.sqrt(g0 * g0 + g1 * g1 + g2 * g2);
+                double grab = 1.0 - 0.4 * stats[si + 34];          // gripping feet climb better
+                spd *= (1.0 / (1.0 + 3.0 * grab * math.max(0.0, slope))) * (1.0 + 0.4 * math.min(0.3, math.max(0.0, -slope)));
+                if (steep > 0.9) spd *= 0.35 + 0.25 * stats[si + 34];
+                energy[i] -= 0.02 * st0 * math.max(0.0, slope) * spd;
+            }
+            if (follow > 0.0 && !wants_fly)
+                spd = math.max(spd, math.min(in_water ? stats[si + 10] * shallowMul : st1, 0.08 * pd) * follow);
+            if (rallyD > 0.0 && !wants_fly)
+                spd = math.max(spd, math.min(in_water ? stats[si + 10] * shallowMul : st1, 0.06 * rallyD));
+            spd *= 1.0 - held[i]; held[i] = 0.0;
+            StepAlong(pos, hdir, i, spd);
+            last_spd[i] = spd;
+            // nursing touches the parent's energy: inline in serial mode, deferred to PhaseB in parallel mode
+            hasParA[i] = has_par; pdA[i] = pd;
+            if (!par && has_par && pd < 4.0 && energy[ps] > 0.5 * stats[ps * NS + 3])
+            { energy[ps] -= NURSE; energy[i] += 0.9 * NURSE; }
+            if (spd < 0.05 && !wants_fly && !in_water) still[i] += 1; else still[i] = 0;
+            burrowed[i] = still[i] >= BURROW_AFTER && genes[gi + 25] >= BURROW_DIG;
+            double running = stats[si + 2] * (burrowed[i] ? 0.67 : 1.0) + cost + TURN_COST * math.abs(turn) * st0;
+            energy[i] -= running; drain[i * 4] += running;
+            // a harsher world (ramp): a narrower comfort band, and what's outside it costs more
+            double stress = math.max(0.0, math.abs(temp_i - pref) - COMFORT * (1.0 - 0.25 * ramp)) * (burrowed[i] ? 0.5 : 1.0);
+            double therm = THERM * (1.0 + 0.5 * ramp) * stress * st0;     // (full ramp: 0.4 / x2 killed off the hunters, big and few, by ~30k ticks on 3 seeds of 3)
+            energy[i] -= therm; drain[i * 4 + 2] += therm;
+            tstat[i] = temp_i;
+            hyd[i] -= THIRST;
+            // a body built for the water (fins or a filter mouth) living in it takes its water from the water and its food,
+            // salt or fresh (it used to die of thirst at sea, with only fresh water to drink)
+            bool marine = in_water && !wants_fly && (genes[gi + 17] >= 0.5 || genes[gi + 32] >= 0.5);
+            if (marine) hyd[i] = math.min(1.0, hyd[i] + DRINK);
+            else if (fd_ > -DRINK_RANGE && !wants_fly)
+            {
+                if (hyd[i] < 0.92) Act(i, ACT_DRINK, 12 + (long)((1.0 - hyd[i]) * 220));   // the thirstier, the longer it drinks
+                hyd[i] = math.min(1.0, hyd[i] + DRINK);
+            }
+            if (hyd[i] < 0.0) { hyd[i] = 0.0; energy[i] -= DEHYD * st0; drain[i * 4 + 1] += DEHYD * st0; }
+            // filter feeding: from the plankton in its cell (see PLANK_*), taken away in PhaseB
+            filtTake[i] = 0.0;
+            if (stats[si + 26] > 0.0 && in_water && !wants_fly && wsd[wc] > 0.0)
+            {
+                double stock = Plankton(wc), full = math.min(1.0, stock / PLANK_SAT);
+                double ram = RAM_REST + (1.0 - RAM_REST) * math.saturate(spd / math.max(1e-6, RAM_SPD * stats[si + 10] * shallowMul));
+                double take = math.min(stats[si + 26] * seas * full * ram * plankG[0], stock);
+                energy[i] += take; intake[i] += take;
+                filtTake[i] = take; filtCell[i] = wc;
+            }
+            if (stats[si + 27] > 0.0 && still[i] >= BURROW_AFTER)
+            {
+                int cn_ = CellOf(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], NFC);
+                int bb = -1; double bd = 5.0;
+                for (int ox = -1; ox < 2; ox++)
+                    for (int oy = -1; oy < 2; oy++)
+                    {
+                        int c = nbr[cn_ * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                        long b = c >= 0 ? bgrid_head[c] : -1;
+                        while (b >= 0)
+                        {
+                            int bi = (int)b;
+                            double d = Dist3(bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
+                            if (d < bd) { bd = d; bb = bi; }
+                            b = bgrid_next[bi];
+                        }
+                    }
+                if (bb >= 0) energy[i] += stats[si + 27] * bfert[bb] * seas;
+            }
+            if (genes[gi + 8] > 0.0 && !wants_fly)
+            {
+                double sunf = spd < 0.05 ? 1.0 : 0.3;
+                energy[i] += 0.06 * genes[gi + 8] * light * sunf;
+            }
+            if (stats[si + 18] > 0.0 && !wants_fly && !in_water && spd < 0.05) energy[i] += stats[si + 18] * seas;
+            seedA[i] = false;
+            if (gut[i * 3] >= 0)
+            {
+                gut[i * 3 + 2] -= 1;
+                if (gut[i * 3 + 2] <= 0)
+                {
+                    if (par) seedA[i] = true;
+                    else DropSeed(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], i);
+                }
+            }
+            aaA[i] = aa; adA[i] = ad; attA[i] = outv[2];
+        }
+
+        // ---------------------------------------------------------------- one animal: everything that touches shared state
+        // the plankton in a water cell now: the stock when last touched, grown back toward PLANK_FULL since
+        double Plankton(int wc)
+        {
+            long t0 = plankT[wc];
+            if (t0 < 0) return PLANK_FULL;                            // never touched: full
+            return PLANK_FULL - (PLANK_FULL - plankS[wc]) * math.exp(-PLANK_REGROW * (tick - t0));
+        }
+
+        public void PhaseB(int i)
+        {
+            int gi = i * NG, si = i * NS, so = i * NSOC;
+            if (filtTake[i] > 0.0)
+            {
+                int pc = filtCell[i];
+                plankS[pc] = math.max(0.0, Plankton(pc) - filtTake[i]); plankT[pc] = tick;
+                plankG[1] += filtTake[i] / math.max(1e-6, plankG[0]);
+                filtTake[i] = 0.0;
+            }
+            double diet = genes[gi + 7];
+            if (par)
+            {
+                if (alarmA[i] && tick - glob[0] >= 40 && nEv < nEvMax) { glob[0] = tick; Ev(EV_ALARM, i, soc[so + SOC_KIN]); }
+                int ps = (int)soc[so + SOC_PSLOT];
+                if (hasParA[i] && pdA[i] < 4.0 && energy[ps] > 0.5 * stats[ps * NS + 3])
+                { energy[ps] -= NURSE; energy[i] += 0.9 * NURSE; }
+                if (seedA[i]) DropSeed(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], i);
+            }
+            // --- an alarm heard: learn to fear what the caller was looking at (once per call; never a look-alike's colour)
+            int hc = heard[i];
+            if (learnOn && learnFear && hc >= 0 && hc != i && alive[hc] && callOk[hc] && (lessonFrom[i] != ids[hc] || lessonT[i] != callT[hc]))
+            {
+                lessonFrom[i] = ids[hc]; lessonT[i] = callT[hc];
+                double cr = callCol[hc * 3], cg = callCol[hc * 3 + 1], cb = callCol[hc * 3 + 2];
+                if (math.abs(cr - genes[gi + 12]) + math.abs(cg - genes[gi + 13]) + math.abs(cb - genes[gi + 14]) >= KIN_CD)
+                { ColourLesson(i, cr, cg, cb, ALARM_W, CUE_ANIMAL | CUE_CALL); xstat[9] += 1; }
+            }
+            bool wants_fly = flying[i];
+            double px = pos[i * 3], py = pos[i * 3 + 1], pz = pos[i * 3 + 2];
+            // --- eat
+            bool meEat = ctrlOn && i == ctrlSlot && ids[i] == ctrlId;
+            if (!burrowed[i])
+            {
+                double reach = stats[si + 4] + 1.0;
+                double bite = 0.4 * genes[gi + 6] * math.sqrt(genes[gi + 0]) / (1.0 + 0.3 * genes[gi + 32]);
+                int cn_ = CellOf(px, py, pz, NFC);
+                for (int ox = -1; ox < 2; ox++)
+                    for (int oy = -1; oy < 2; oy++)
+                    {
+                        int c = nbr[cn_ * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                        if (c < 0) continue;
+                        if (diet < 0.95)
+                        {
+                            long b = bgrid_head[c];
+                            while (b >= 0)
+                            {
+                                int bi = (int)b;
+                                double eff = FoodEff(bkind[bi], stats[si + 4], gi, wants_fly, bfh[bi], bpg[bi * NPG + PG_TH]);
+                                bool allowed = !meEat || (ctrlEatOn && bi == ctrlEatPlant && buid[bi] == ctrlEatUid);
+                                if (bfallow[bi] == 0 && eff > 0.0 && allowed)
+                                {
+                                    if (Dist3(bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], px, py, pz) < reach)
+                                    {
+                                        bvig[bi] -= BUSH_TRAMPLE * (0.5 + 0.5 * genes[gi + 0]);
+                                        if (bvig[bi] <= 0.0) { bvig[bi] = 0.0; berries[bi] = 0.0; bfallow[bi] = BUSH_FALLOW; }
+                                        // appetite follows diet: a meat eater barely picks at fruit it gets little from
+                                        double take = math.min(berries[bi], bite * math.saturate((0.95 - diet) / 0.45));
+                                        berries[bi] -= take;
+                                        if (take > 0.0) Act(i, ACT_PLANT, 14);
+                                        double gain_ = take * 4.0 * (1.0 - diet) * eff * bval[bi];
+                                        energy[i] += gain_; intake[i] += gain_;
+                                        food_kind[(int)bkind[bi]] += gain_;
+                                        double tox_ = 0.0;
+                                        if (toxOn && bpg[bi * NPG + PG_TX] > 0.0 && gain_ > 0.0)
+                                        {
+                                            tox_ = toxHarm * TOX_PLANT * bpg[bi * NPG + PG_TX] * gain_ * (1.0 - Tolerance(gi));
+                                            energy[i] -= tox_; intake[i] -= tox_; toxTaken[i] += tox_; drain[i * 4 + 3] += tox_;
+                                            xstat[4] += gain_; xstat[5] += tox_;          // toxic food eaten, poison taken
+                                        }
+                                        if (learnOn && learnMeals && gain_ > 0.0 && tgtB[i] == bi && tgtU[i] == buid[bi] && !tgtUsed[i])
+                                        {   // the first bite of the plant it set off for: was it worth it?
+                                            tgtUsed[i] = true;
+                                            double r;
+                                            if (!learnBase) r = math.clamp((gain_ - tox_) / gain_, -1.0, 1.0);
+                                            else
+                                            {
+                                                double net_ = gain_ - tox_, avg_ = mealAvg[i];
+                                                r = avg_ > 1e-6 ? math.clamp((net_ - avg_) / avg_, -1.0, 1.0) : 0.0;
+                                                mealAvg[i] = avg_ > 1e-6 ? 0.9 * avg_ + 0.1 * net_ : math.max(net_, 1e-5);
+                                            }
+                                            double sx_ = tgtIn[i * NI + 3] > 0 ? 1.0 : tgtIn[i * NI + 3] < 0 ? -1.0 : 0.0;
+                                            Teach(i, tgtIn, i * NI, r * LEARN_TURN * sx_, r * LEARN_STEP, 0.0, false, LEARN_LR * genes[gi + G_LEARN], CUE_FOOD);
+                                            xstat[6] += 1; if (r < 0) xstat[7] += 1;
+                                        }
+                                        if (gut[i * 3] < 0 && rng.Random() < SWALLOW * take * bpg[bi * NPG + PG_SU])
+                                        {
+                                            gut[i * 3] = bi; gut[i * 3 + 1] = buid[bi];
+                                            gut[i * 3 + 2] = GUT_MIN + (long)(rng.Random() * GUT_VAR);
+                                        }
+                                        hyd[i] = math.min(1.0, hyd[i] + (0.01 + 0.1 * bpg[bi * NPG + PG_SC]) * take);
+                                    }
+                                }
+                                b = bgrid_next[bi];
+                            }
+                        }
+                        if (diet > 0.05 && !wants_fly)
+                        {
+                            long q = cgrid_head[c];
+                            while (q >= 0)
+                            {
+                                int qi = (int)q;
+                                if (cmeat[qi] > 0.0)
+                                {
+                                    if (Dist3(cpos[qi * 3], cpos[qi * 3 + 1], cpos[qi * 3 + 2], px, py, pz) < reach)
+                                    {
+                                        // appetite follows diet: a plant eater with a trace of meat in its diet only nibbles a
+                                        // carcass (it used to strip a hunter's kill as fast as the hunter, for 5% of the value)
+                                        double take = math.min(cmeat[qi], bite * 1.5 * math.saturate((diet - 0.05) / 0.45));
+                                        cmeat[qi] -= take;
+                                        if (take > 0.0) Act(i, ACT_MEAT, 14);
+                                        double mg = take * 4.0 * diet * (1.0 + meatValue * Carnivore(gi));
+                                        if (scavenge)
+                                        {
+                                            double rot = math.saturate((tick - cborn[qi] - ROT_START) / ROT_SPAN);
+                                            if (rot > 0.0)
+                                            {
+                                                double tol = Tolerance(gi);
+                                                mg *= 1.0 - ROT_LOSS * rot * (1.0 - tol);
+                                                poison[i] += take * ROT_TOX * rot * (1.0 - tol);
+                                                if (rot > 0.5) { xstat[2] += take; if (tol > 0.5) xstat[3] += take; }
+                                            }
+                                        }
+                                        energy[i] += mg; intake[i] += mg;
+                                        meat_eaten[0] += take;
+                                    }
+                                }
+                                q = cgrid_next[qi];
+                            }
+                        }
+                        if (diet > 0.3 || genes[gi + 32] > 0.3)
+                        {
+                            long nq = ngrid_head[c];
+                            while (nq >= 0) { int nn = (int)nq; nq = ngrid_next[nn]; Raid(i, nn, reach, wants_fly, diet); }
+                        }
+                    }
+            }
+            // --- the player smashes nests: biting beside someone else's clutch breaks an egg every SMASH_EVERY ticks
+            if (ctrlOn && i == ctrlSlot && ids[i] == ctrlId && attA[i] > 0.3 && tick % SMASH_EVERY == 0) Smash(i, wants_fly, diet);
+            // --- attack
+            int aa = aaA[i];
+            double ad = adA[i];
+            // parallel mode: the serial loop measured prey earlier in the order (aa < i) after they had moved, so a
+            // fleeing animal could get out of reach; give them the same chance (measured from where i looked from)
+            if (par && aa >= 0 && aa < i)
+                ad = Dist3(pos0[i * 3], pos0[i * 3 + 1], pos0[i * 3 + 2], pos[aa * 3], pos[aa * 3 + 1], pos[aa * 3 + 2]);
+            // no biting close family: your own parent, your children, or your brothers and sisters
+            bool family = aa >= 0 && (parent[aa] == ids[i] || parent[i] == ids[aa] || (parent[i] >= 0 && parent[i] == parent[aa]));
+            // ...nor anything that looks like kin (the colour likeness herds and packs go by). Otherwise a pack of hunters
+            // could live on each other's young (cousins aren't family): a newborn carries its whole birth energy plus half
+            // its parent's surplus, so eating one returns about twice what it cost, and the pack sat in one spot breeding
+            // and eating its own young ("burial grounds"). Only its own kind is spared (SameKind: looks and eats alike);
+            // prey that merely looks like its hunters is not (it used to be: mimicry as a hard immunity, -simMimicImmune 1).
+            if (aa >= 0 && !family)
+            {
+                int gk = aa * NG;
+                family = SameKind(i, aa, math.abs(genes[gk + 12] - genes[gi + 12]) + math.abs(genes[gk + 13] - genes[gi + 13]) + math.abs(genes[gk + 14] - genes[gi + 14]));
+            }
+            // satiation: a full animal (SATED of what it can store, a meat eater's bigger store included) doesn't attack. Brains
+            // alone bit more when full (59-72% of chances against 42-51% hungry): surplus killing, prey crashed, then the hunters.
+            // satiation (SimConfig, on) ties hunting to hunger, so hunters press harder when prey is scarce and ease off when not.
+            bool sated = satiation && energy[i] >= SATED * stats[si + 3] * (1.0 + meatStore * Carnivore(gi));
+            if (attA[i] > 0.3 && !sated && aa >= 0 && !family && alive[aa] && ad < stats[si + 4] + stats[si + 21] + 0.5 * genes[aa * NG + 0])
+            {
+                int ga = aa * NG, sa = aa * NS, soa = aa * NSOC;
+                if (flying[aa] == flying[i] && genes[ga + 34] > 0.05 && ink_cd[aa] == 0)
+                {
+                    ink_cd[aa] = INK_COOLDOWN; ink_flash[aa] = 10;
+                    blind[i] = (long)(20 + 30 * genes[ga + 34]);
+                    energy[aa] -= 1.5 * genes[ga + 34];
+                    if (tick - glob[3] >= 30 && nEv < nEvMax) { glob[3] = tick; Ev(EV_INK, aa, i); }
+                }
+                else if (flying[aa] == flying[i] && rng.Random() < math.min(0.25, CONFUSE_PER * soc[soa + SOC_KIN]))
+                {
+                    energy[i] -= 0.03;
+                    if (tick - glob[1] >= 40 && soc[so + SOC_STORYCD] == 0 && soc[soa + SOC_KIN] >= 4 && nEv < nEvMax)
+                    { glob[1] = tick; soc[so + SOC_STORYCD] = 300; Ev(EV_CONFUSE, aa, i); }
+                }
+                else if (flying[aa] == flying[i])
+                {
+                    Act(i, ACT_BITE, 14);
+                    energy[i] -= 0.03;
+                    poison[i] += 1.2 * genes[ga + 33];
+                    double dmg = stats[si + 14] * Young(i) - 0.5 * (stats[sa + 5] - 0.6 * genes[ga + 15] * (stats[si + 15] + stats[si + 30]));
+                    energy[i] -= stats[sa + 12] * math.max(0.0, 1.0 - 0.3 * genes[gi + 15]);
+                    dmg *= 1.0 + PACK_BONUS * math.min(3L, soc[soa + SOC_BITTEN]);
+                    soc[soa + SOC_BITTEN] += 1;
+                    if (dmg > 0)
+                    {
+                        double hit = math.min(energy[aa], dmg * 6.0 * stats[sa + 22]);
+                        energy[aa] -= hit;
+                        held[aa] = math.max(held[aa], stats[si + 31]);        // a gripping biter hangs on: it slows next tick
+                        if (learnOn && learnFear && energy[aa] > 0)
+                        {   // it survived the bite: learn the biter's colour (pain)
+                            ColourLesson(aa, genes[gi + 12], genes[gi + 13], genes[gi + 14], math.min(1.0, hit / PAIN_FULL), CUE_ANIMAL);
+                            painT[aa] = tick;
+                            xstat[8] += 1;
+                        }
+                        poison[aa] += stats[si + 19] * math.max(0.0, 1.0 - 0.3 * genes[ga + 15]);
+                        double eff = diet + (1.0 - diet) * math.min(1.0, genes[ga + 8] / 2.0) * 0.5;
+                        double bg = hit * eff * (1.0 + meatValue * Carnivore(gi));
+                        energy[i] += bg; intake[i] += bg;
+                        if (learnOn && learnFear && bg > 0.0)
+                        {   // a hunt that paid: learn the prey's look (a search image): that colour now sets off the chase
+                            ColourLesson(i, genes[ga + 12], genes[ga + 13], genes[ga + 14], math.min(1.0, bg / PAIN_FULL), CUE_ANIMAL, 0.0);
+                            xstat[8] += 1;
+                        }
+                        if (energy[aa] <= 0)
+                        {
+                            alive[aa] = false; kills[i] += 1; dead_tick[aa] = tick;
+                            if (gut[aa * 3] >= 0) DropSeed(pos[aa * 3], pos[aa * 3 + 1], pos[aa * 3 + 2], aa);
+                            DropCarcass(pos[aa * 3], pos[aa * 3 + 1], pos[aa * 3 + 2], CARCASS_MEAT * stats[sa + 0] * Grown(aa));
+                            Ev(EV_KILLED, aa, i);
+                            if (nEv < nEvMax)
+                            {
+                                if (soc[soa + SOC_BITTEN] >= 2) Ev(EV_PACK, aa, i);
+                                else if (soc[so + SOC_UNBUR] < 40) Ev(EV_AMBUSH, aa, i);
+                            }
+                        }
+                    }
+                }
+            }
+            energy[i] = math.min(energy[i], stats[si + 3] * (1.0 + meatStore * Carnivore(gi)));
+            age[i] += 1;
+            // --- die
+            if (energy[i] <= 0 || age[i] > 4000)
+            {
+                alive[i] = false; dead_tick[i] = tick;
+                if (gut[i * 3] >= 0) DropSeed(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], i);
+                DropCarcass(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], CARCASS_MEAT * stats[si + 0] * Grown(i) + 0.3 * math.max(0.0, energy[i]));
+                Ev(energy[i] <= 0 ? DeathCause(i) : EV_OLD, i, -1);
+                return;
+            }
+            // --- reproduce: a pregnancy runs its course (or is reabsorbed), or a new one starts, or a clutch is laid
+            if (preg[i] > 0)
+            {
+                if (energy[i] < REABSORB * stats[si + 3]) { energy[i] += REABSORB_BACK * pregE[i]; preg[i] = 0; pregE[i] = 0.0; pregMate[i] = false; }
+                else if (--preg[i] == 0) Deliver(i);
+                return;
+            }
+            if (nestOf[i] >= 0) return;                  // one clutch at a time: a nesting parent waits for it to hatch or fail
+            bool me = ctrlOn && i == ctrlSlot && ids[i] == ctrlId;
+            if (me && ctrlBreedManual && !ctrlBreedNow) return;      // the player breeds by hand
+            double child_cost = 12.0 * stats[si + 0];
+            double gate = math.max(0.7 * stats[si + 3], 2.5 * child_cost);
+            if (meatBreed > 0.0)
+            {
+                double mt = meatBreed * math.saturate((genes[gi + 7] - 0.5) / 0.4);
+                if (mt > 0.0) gate = math.lerp(gate, math.min(gate, child_cost + 0.3 * stats[si + 3]), mt);
+            }
+            if (energy[i] > gate && age[i] > 100)
+            {
+                int mate = -1;                                       // the player chose a partner (it agreed: EvoPossession)
+                if (me && ctrlBreedNow && ctrlMateOn)
+                {
+                    int ms = ctrlMateSlot;
+                    if (ms >= 0 && ms < MAXN && ms != i && alive[ms] && ids[ms] == ctrlMateId) mate = ms;
+                }
+                if (mating && !me && mate < 0)
+                {
+                    mate = FindMate(i);
+                    if (mate < 0 && mateWait[i] < MATE_WAIT) { mateWait[i] += 1; return; }   // look a while longer, then alone
+                }
+                if (birthChoice)
+                {
+                    // one strategy per animal: the nest gene picks, blurred near the middle so averages still mean something.
+                    // An egg-layer with nowhere to lay waits (it walks on and tries again), it never falls back to live birth.
+                    double pe = math.saturate((genes[gi + G_NEST] - 0.4) / 0.2);
+                    // bound to the player's home: lay there (wait until back within reach of it), so nests gather into a colony
+                    if (pe > 0.0 && homeOn && homeBound[i] && !me && Dist3(px, py, pz, homeX, homeY, homeZ) > HOME_NEST) return;
+                    if (pe > 0.0 && rng.Random() < pe) { TryLay(i, mate); return; }
+                }
+                else if (rng.Random() < genes[gi + G_NEST] * nestScale && TryLay(i, mate)) return;
+                double g36 = genes[gi + G_BROOD];
+                int nk = 1 + (int)math.min(2.0, g36 * 0.8 + rng.Random() * math.min(1.0, g36));
+                while (nk > 1 && energy[i] < 2.5 * child_cost * (1.0 + 0.1 * (nk - 1))) nk -= 1;
+                double each = child_cost * (1.0 + 0.1 * (nk - 1)) / nk;
+                double share = (energy[i] - each * nk) * 0.5 / nk;
+                pregE[i] = (each + share) * nk; pregK[i] = share; pregN[i] = nk; preg[i] = gestTicks;
+                energy[i] -= pregE[i];
+                pregMate[i] = mate >= 0;
+                mateWait[i] = 0; xstat[mate >= 0 ? 0 : 1] += 1;
+                if (mate >= 0)
+                {
+                    if (nEv < nEvMax) Ev(EV_MATE, i, mate);
+                    for (int q = 0; q < NG; q++) mateGenes[i * NG + q] = genes[mate * NG + q];
+                    for (int q = 0; q < NW; q++) mateBrain[i * NW + q] = gbrain[mate * NW + q];
+                    energy[mate] -= 0.1 * child_cost;                // the partner pays a little too
+                }
+                if (gestTicks <= 0) { preg[i] = 0; Deliver(i); }
+            }
+        }
+
+        /// <summary>A pregnancy comes to term: the young are born beside their mother and follow her.</summary>
+        void Deliver(int i)
+        {
+            int nk = (int)pregN[i];
+            for (int kid = 0; kid < nk; kid++)
+            {
+                int slot = NewAnimal(false, i, pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], 2.0, ids[i], i, pregK[i], birthChoice ? LIVE_GROWN : 0.25);
+                if (slot < 0) break;
+                Ev(EV_BIRTH, slot, i);
+            }
+            pregE[i] = 0.0; pregMate[i] = false;
+            if (nk >= 2 && tick - glob[2] >= 40 && nEv < nEvMax) { glob[2] = tick; Ev(EV_LITTER, i, nk); }
+        }
+
+        /// <summary>Which hidden unit a brain weight belongs to: input weights are [q * NH + h], output weights [NI * NH + h * NO + o].</summary>
+        static int UnitOf(int q) => q < NI * NH ? q % NH : (q - NI * NH) / NO;
+        /// <summary>A random set of hidden units (bit h set: unit h comes from the mate).</summary>
+        long UnitMask() { long m = 0; for (int h = 0; h < NH; h++) if (rng.Random() < 0.5) m |= 1L << h; return m; }
+
+        /// <summary>A mate for i (SimConfig.mating), or -1: the nearest adult look-alike within MATE_R (25) that is fed (40% of its
+        /// store) and not i's parent, child or sibling.</summary>
+        int FindMate(int i)
+        {
+            int gi = i * NG, cn = (int)acell[i];
+            double px = pos[i * 3], py = pos[i * 3 + 1], pz = pos[i * 3 + 2];
+            int best = -1; double bs = 0.0;
+            for (int ox = -MATE_CELLS; ox <= MATE_CELLS; ox++)
+                for (int oy = -MATE_CELLS; oy <= MATE_CELLS; oy++)
+                {
+                    int c = nbr[cn * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                    long jl = c >= 0 ? grid_head[c] : -1;
+                    while (jl >= 0)
+                    {
+                        int j = (int)jl; jl = grid_next[j];
+                        if (j == i || !alive[j] || age[j] < 100 || flying[j] != flying[i] || energy[j] < 0.4 * stats[j * NS + 3]) continue;
+                        if (parent[j] == ids[i] || parent[i] == ids[j] || (parent[i] >= 0 && parent[i] == parent[j])) continue;
+                        // both must take to each other: chance = how welcome each is to the other (MateMatch), fixed per pair
+                        double mij = MateMatch(i, j);
+                        if (mij * MateMatch(j, i) <= PairDie(ids[i], ids[j])) continue;
+                        double d = Dist3(pos[j * 3], pos[j * 3 + 1], pos[j * 3 + 2], px, py, pz);
+                        if (d >= MATE_R) continue;
+                        double sc = mij / (1.0 + d / MATE_R);           // the most welcome, then the nearest
+                        if (sc > bs) { bs = sc; best = j; }
+                    }
+                }
+            return best;
+        }
+
+        /// <summary>A new animal in the lowest free slot: genes (mutated) and brain from a parent animal (src) or from a
+        /// clutch's parent (fromNest, src = nest slot). Returns the slot, or -1 if the world is full.</summary>
+        int NewAnimal(bool fromNest, int src, double x, double y, double z, double spread, long parentId, int pslot, double e0, double g0)
+        {
+            // the lowest free slot (not alive, and not freed this tick). Within a tick slots only ever stop being free
+            // (filled, or died with dead_tick = tick), so the search carries on from the last one found.
+            int slot = -1;
+            for (int s = freeFrom; s < MAXN; s++)
+                if (!alive[s] && dead_tick[s] != tick) { slot = s; break; }
+            freeFrom = slot < 0 ? MAXN : slot + 1;
+            if (slot < 0) return -1;
+            int gs = slot * NG, gsrc = src * NG;
+            long cmask = !fromNest && pregMate[src] ? ChainMask() : 0;
+            for (int q = 0; q < NG; q++)
+            {
+                if (isChain[q] == 1)
+                {   // whole chains from one parent or the other (mutated below, MutateChains)
+                    genes[gs + q] = fromNest ? ngenes[gsrc + q] : ((cmask >> ChainOf(q)) & 1) != 0 ? mateGenes[gsrc + q] : genes[gsrc + q];
+                    continue;
+                }
+                if (isMirror[q] == 1) { genes[gs + q] = 0.0; continue; }     // worked out from the chains (Derived)
+                // a mated pregnancy: each gene from the mother or the mate at random (eggs were crossed when laid)
+                double v = fromNest ? ngenes[gsrc + q] : pregMate[src] && rng.Random() < 0.5 ? mateGenes[gsrc + q] : genes[gsrc + q];
+                if (isPart[q] == 1)
+                {
+                    if (v <= 0.0)
+                    {
+                        if (rng.Random() < SPROUT_P) v = SPROUT_SIZE * (0.7 + 0.6 * rng.Random());
+                    }
+                    else if (rng.Random() < MUT_P)
+                    {
+                        v += rng.Normal() * (MUT_PART_A + MUT_PART_B * v);
+                        if (v < LOSE_BELOW) v = 0.0;
+                    }
+                }
+                else if (rng.Random() < MUT_P)
+                    v += rng.Normal() * (isColour[q] == 1 ? MUT_COLOUR : MUT_BODY) * (hi[q] - lo[q]);
+                if (q == SimTables.G_SIG_HUE || q == SimTables.G_PREF_HUE) v = ((v % 1.0) + 1.0) % 1.0;   // hues go round the wheel
+                else v = math.min(hi[q], math.max(lo[q], v));
+                if (unlock_mask[q] == 0) v = 0.0;
+                genes[gs + q] = v;
+            }
+            MutateChains(gs);
+            for (int q = 0; q < 4; q++) drain[slot * 4 + q] = 0.0;
+            held[slot] = 0.0;
+            int bs = slot * NW, bsrc = src * NW;
+            long um = !fromNest && pregMate[src] ? UnitMask() : 0;     // a mated pregnancy: each hidden unit from one parent
+            for (int q = 0; q < NW; q++)
+            {
+                double v = fromNest ? nbrain[bsrc + q] : ((um >> UnitOf(q)) & 1) != 0 ? mateBrain[bsrc + q] : gbrain[bsrc + q];
+                if (rng.Random() < 0.1) v += rng.Normal() * 0.3;
+                gbrain[bs + q] = v; brain[bs + q] = v;        // born knowing only what it inherited
+            }
+            Derived(slot);
+            energy[slot] = e0;
+            alive[slot] = true; age[slot] = 0; flying[slot] = false; kills[slot] = 0; poison[slot] = 0.0; toxTaken[slot] = 0.0; tgtB[slot] = -1; tgtUsed[slot] = true; mealAvg[slot] = 0.0; lessonFrom[slot] = -1; callOk[slot] = false; painT[slot] = -100000;
+            last_spd[slot] = 0.0; jump_cd[slot] = 0; hop[slot] = 0; ink_cd[slot] = 0; blind[slot] = 0;
+            ink_flash[slot] = 0; act[slot] = 0; still[slot] = 0; burrowed[slot] = false; hyd[slot] = 0.8; gut[slot * 3] = -1;
+            grow0[slot] = g0; preg[slot] = 0; pregE[slot] = 0.0; nestOf[slot] = -1; mateWait[slot] = 0;
+            pregMate[slot] = false; rally[slot] = 0;
+            homeBound[slot] = pslot >= 0 && pslot < MAXN && homeBound[pslot];     // a colony's young stay with it
+            double ox_ = rng.Normal() * spread, oy_ = rng.Normal() * spread;
+            OffsetPoint(x, y, z, ox_, oy_, out double qx, out double qy, out double qz);
+            pos[slot * 3] = qx; pos[slot * 3 + 1] = qy; pos[slot * 3 + 2] = qz;
+            site[slot * 3] = qx; site[slot * 3 + 1] = qy; site[slot * 3 + 2] = qz;   // its birthplace, until it nests
+            hdir[slot * 3] = rng.Normal(); hdir[slot * 3 + 1] = rng.Normal(); hdir[slot * 3 + 2] = rng.Normal();
+            Tangent(pos, hdir, slot);
+            ids[slot] = next_id[0]; next_id[0] += 1; parent[slot] = parentId;
+            int ss = slot * NSOC;
+            soc[ss + SOC_CALL] = 0; soc[ss + SOC_CALLCD] = 0; soc[ss + SOC_PSLOT] = pslot;
+            soc[ss + SOC_UNBUR] = 100000; soc[ss + SOC_STORYCD] = 0; soc[ss + SOC_KIN] = 0;
+            newborn[slot] = true;
+            return slot;
+        }
+
+        // ---------------------------------------------------------------- nests
+        /// <summary>Which nest this body can build here, or -1: in the water, swimmers spawn; on land, diggers dig dens,
+        /// fliers (and anything that can reach) build up in a tall tree, and anyone heaps a mound of litter beside a
+        /// plant (bigger, fatter bodies prefer it). The best that fits wins. tree: the tall tree for a high nest.</summary>
+        int NestType(int i, bool wet, out int tree)
+        {
+            int gi = i * NG, si = i * NS;
+            tree = -1;
+            if (wet) return genes[gi + 17] >= 0.2 || genes[gi + 32] >= 0.2 || genes[gi + 1] < 0.5 ? N_SPAWN : -1;
+            double best = -1.0; int type = -1;
+            // how steep the ground is here (rise over run): a mound needs gentle ground, a den can go into a bank
+            int sc = CellOf(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], NWW);
+            double steep = math.sqrt(grad[sc * 3] * grad[sc * 3] + grad[sc * 3 + 1] * grad[sc * 3 + 1] + grad[sc * 3 + 2] * grad[sc * 3 + 2]);
+            if (genes[gi + 25] >= 0.2 && steep <= DEN_SLOPE) { best = 1.2 + 2.0 * genes[gi + 25]; type = N_DEN; }     // even small digging claws scrape a den
+            bool flier = stats[si + 6] > 0.05;
+            int plant = -1, tall = -1; double pd = 6.0, td = 4.0;
+            int cn_ = CellOf(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], NFC);
+            for (int ox = -1; ox < 2; ox++)
+                for (int oy = -1; oy < 2; oy++)
+                {
+                    int c = nbr[cn_ * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                    long b = c >= 0 ? bgrid_head[c] : -1;
+                    while (b >= 0)
+                    {
+                        int bi = (int)b; b = bgrid_next[bi];
+                        if (bfallow[bi] != 0 || bkind[bi] == 3) continue;                 // dead, or kelp
+                        double d = Dist3(bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
+                        if (d < pd) { pd = d; plant = bi; }
+                        double h = bpg[bi * NPG + PG_H];
+                        if (h >= TALL_TREE && d < td && (flier || stats[si + 4] >= 0.75 * h)) { td = d; tall = bi; }
+                    }
+                }
+            if (tall >= 0 && 1.5 > best) { best = 1.5; type = N_HIGH; }
+            if (plant >= 0 && steep <= MOUND_SLOPE)
+            {
+                double sm = 0.8 + 0.3 * genes[gi + 0] + 0.3 * genes[gi + 11];
+                if (sm > best) { best = sm; type = N_MOUND; }
+            }
+            if (type == N_HIGH) tree = tall;
+            return type;
+        }
+
+        /// <summary>Lay a clutch, if this body can build a nest here and can afford at least one egg while keeping NEST_KEEP
+        /// of its energy (it never lays itself into starving). Pays for the nest and the eggs at once.</summary>
+        bool TryLay(int i, int mate = -1)
+        {
+            int gi = i * NG, si = i * NS;
+            int wc = CellOf(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], NWW);
+            int t = NestType(i, wsd[wc] > 0.0, out int tree);
+            if (t < 0) return false;
+            double m = stats[si + 0];
+            int cmin = ClutchMin(t), cmax = ClutchMax(t);
+            int n = cmin + (int)math.round((cmax - cmin) * math.min(1.0, genes[gi + G_BROOD] / 1.5));
+            double egg = EggCost(t) * m, build = BuildCost(t) * m;
+            while (n >= 1 && energy[i] - build - n * egg < NEST_KEEP * stats[si + 3]) n--;
+            if (n < 1) return false;
+            int k = -1;
+            for (int q = 0; q < NNEST; q++) if (neggs[q] <= 0) { k = q; break; }
+            if (k < 0) return false;
+            for (int q = 0; q < 3; q++) npos[k * 3 + q] = tree >= 0 ? bpos[tree * 3 + q] : pos[i * 3 + q];
+            for (int q = 0; q < 3; q++) site[i * 3 + q] = npos[k * 3 + q];          // its site is now where it nested
+            nowner[k] = ids[i]; nslot[k] = i; ntype[k] = t; neggs[k] = n; negg[k] = egg; ntime[k] = 0.0; ntemp[k] = -1.0;
+            nplant[k] = tree; nstall[k] = 0; nuid[k] = nest_next[0]; nest_next[0] += 1;
+            // mated: the clutch gets one genome crossed from both parents
+            long cmask = mate >= 0 ? ChainMask() : 0;
+            if (mate >= 0 && nEv < nEvMax) Ev(EV_MATE, i, mate);
+            for (int q = 0; q < NG; q++)
+                ngenes[k * NG + q] = isChain[q] == 1 ? (((cmask >> ChainOf(q)) & 1) != 0 ? genes[mate * NG + q] : genes[gi + q])
+                                   : mate >= 0 && rng.Random() < 0.5 ? genes[mate * NG + q] : genes[gi + q];
+            long um = mate >= 0 ? UnitMask() : 0;
+            for (int q = 0; q < NW; q++) nbrain[k * NW + q] = ((um >> UnitOf(q)) & 1) != 0 ? gbrain[mate * NW + q] : gbrain[i * NW + q];
+            mateWait[i] = 0; xstat[mate >= 0 ? 0 : 1] += 1;
+            energy[i] -= build + n * egg;
+            if (mate >= 0) energy[mate] -= 1.2 * stats[si + 0];          // the partner pays a little too (a tenth of a child)
+            nestOf[i] = k;
+            if (nEv < nEvMax) Ev(EV_NEST, k, i);
+            return true;
+        }
+
+        bool OwnerHere(int k, out int os)
+        {
+            os = (int)nslot[k];
+            return os >= 0 && alive[os] && ids[os] == nowner[k];
+        }
+
+        /// <summary>A look-alike adult (the parent, or any of its kind in a colony) close to the nest and big enough
+        /// drives a raider off.</summary>
+        bool Guarded(int k, int raider)
+        {
+            int cn_ = CellOf(npos[k * 3], npos[k * 3 + 1], npos[k * 3 + 2], NFC);
+            int ng = k * NG;
+            double big = stats[raider * NS + 0] / 1.2;
+            for (int ox = -1; ox < 2; ox++)
+                for (int oy = -1; oy < 2; oy++)
+                {
+                    int c = nbr[cn_ * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                    long jl = c >= 0 ? grid_head[c] : -1;
+                    while (jl >= 0)
+                    {
+                        int j = (int)jl; jl = grid_next[j];
+                        if (j == raider || !alive[j] || age[j] < YOUNG || stats[j * NS + 0] < big) continue;
+                        int gj = j * NG;
+                        if (math.abs(genes[gj + 12] - ngenes[ng + 12]) + math.abs(genes[gj + 13] - ngenes[ng + 13]) + math.abs(genes[gj + 14] - ngenes[ng + 14]) >= KIN_CD) continue;
+                        if (Dist3(pos[j * 3], pos[j * 3 + 1], pos[j * 3 + 2], npos[k * 3], npos[k * 3 + 1], npos[k * 3 + 2]) < 4.0) return true;
+                    }
+                }
+            return false;
+        }
+
+        const long SMASH_EVERY = 4;
+
+        /// <summary>The player's animal breaks an egg in the nearest clutch it can get at (not its own): unlike a raid it
+        /// needn't be a meat eater or a stranger to the nest's kind, and it always breaks one (no searching), but the body
+        /// still has to reach it (SmashReach) and look-alike guards still drive it off. A meat eater eats what it breaks.</summary>
+        void Smash(int i, bool fly, double diet)
+        {
+            int cn = (int)acell[i];
+            double px = pos[i * 3], py = pos[i * 3 + 1], pz = pos[i * 3 + 2];
+            double bd = stats[i * NS + 4] + 1.5;
+            bool wet = wsd[CellOf(px, py, pz, NWW)] > 0.0;
+            int best = -1;
+            for (int ox = -1; ox < 2; ox++)
+                for (int oy = -1; oy < 2; oy++)
+                {
+                    int c = nbr[cn * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                    long nq = c >= 0 ? ngrid_head[c] : -1;
+                    while (nq >= 0)
+                    {
+                        int k = (int)nq; nq = ngrid_next[k];
+                        if (neggs[k] <= 0 || nowner[k] == ids[i] || !SmashReach(i, k, fly, wet)) continue;
+                        double d = Dist3(npos[k * 3], npos[k * 3 + 1], npos[k * 3 + 2], px, py, pz);
+                        if (d < bd) { bd = d; best = k; }
+                    }
+                }
+            if (best < 0) return;
+            if (Guarded(best, i)) { energy[i] -= 0.05; return; }
+            neggs[best] -= 1;
+            double food = EGG_MEAT * negg[best] * diet;        // a plant eater only tramples it
+            energy[i] += food; intake[i] += food;
+            Act(i, ACT_BITE, 14);
+            if (nEv < nEvMax) Ev(EV_EGGS, best, i);
+            if (neggs[best] <= 0 && OwnerHere(best, out int os)) nestOf[os] = -1;
+        }
+
+        /// <summary>Can this body get at nest k at all? A den takes digging claws, a trunk or tentacles; a tree nest wings or
+        /// a reach to three quarters of the tree; a spawning bed being in the water; a mound anyone. (EvoReplayDirector's
+        /// nest markers use the same rules.)</summary>
+        public bool SmashReach(int i, int k, bool fly, bool wet)
+        {
+            int gi = i * NG, t = (int)ntype[k];
+            if (t == N_SPAWN) return wet;
+            if (t == N_DEN) return genes[gi + 25] >= 0.5 || genes[gi + 19] >= 0.5 || genes[gi + 27] >= 0.5;
+            if (t == N_HIGH)
+            {
+                int b = (int)nplant[k];
+                double h = b >= 0 ? bpg[b * NPG + PG_H] : 0.0;
+                return fly || stats[i * NS + 4] >= 0.75 * h;
+            }
+            return true;
+        }
+
+        /// <summary>Can animal i get at nest k's eggs at all? Dens need a digger (or a trunk or tentacles to reach in), high
+        /// nests a flier or a long reach, spawn is eaten in the water (filter feeders sieve it up), a mound by any meat
+        /// eater. Never your own, never your kind's. wet: i is in the water.</summary>
+        bool CanRaid(int i, int k, bool fly, bool wet, double diet)
+        {
+            if (neggs[k] <= 0 || nowner[k] == ids[i]) return false;
+            int gi = i * NG, ng = k * NG, t = (int)ntype[k];
+            if (math.abs(ngenes[ng + 12] - genes[gi + 12]) + math.abs(ngenes[ng + 13] - genes[gi + 13]) + math.abs(ngenes[ng + 14] - genes[gi + 14]) < KIN_CD) return false;
+            if (t == N_SPAWN) return wet && (diet > 0.3 || genes[gi + 32] > 0.3);
+            if (diet <= 0.3) return false;
+            if (t == N_DEN) return genes[gi + 25] >= 0.5 || genes[gi + 19] >= 0.5 || genes[gi + 27] >= 0.5;
+            if (t == N_HIGH)
+            {
+                int b = (int)nplant[k];
+                double h = b >= 0 ? bpg[b * NPG + PG_H] : 0.0;
+                return fly || stats[i * NS + 4] >= 0.75 * h;
+            }
+            return true;
+        }
+
+        /// <summary>Animal i, in reach of nest k, tries to eat an egg (now and then, not all at once; a mound's parent's
+        /// camouflage makes it harder to find).</summary>
+        void Raid(int i, int k, double reach, bool fly, double diet)
+        {
+            if (Dist3(npos[k * 3], npos[k * 3 + 1], npos[k * 3 + 2], pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]) >= reach) return;
+            bool wet = wsd[CellOf(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], NWW)] > 0.0;
+            if (!CanRaid(i, k, fly, wet, diet)) return;
+            int gi = i * NG, ng = k * NG;
+            bool filt = genes[gi + 32] > 0.3;
+            double p = RAID_P;
+            if (ntype[k] == N_MOUND) p *= 1.0 - 0.5 * math.min(1.0, ngenes[ng + 22]);
+            if (rng.Random() > p) return;
+            if (Guarded(k, i)) { energy[i] -= 0.05; return; }
+            neggs[k] -= 1;
+            energy[i] += EGG_MEAT * negg[k] * math.max(diet, filt ? 0.6 : 0.0); intake[i] += EGG_MEAT * negg[k] * math.max(diet, filt ? 0.6 : 0.0);
+            Act(i, ACT_MEAT, 14);
+            if (nEv < nEvMax) Ev(EV_EGGS, k, i);
+            if (neggs[k] <= 0 && OwnerHere(k, out int os)) nestOf[os] = -1;
+        }
+
+        void LoseNest(int k, long cause)
+        {
+            neggs[k] = 0;
+            if (OwnerHere(k, out int os)) nestOf[os] = -1;
+            if (nEv < nEvMax) Ev(EV_NEST_LOST, k, cause);
+        }
+
+        /// <summary>Once a tick, after the animals: each clutch incubates (a den twice as fast with its parent resting in
+        /// it; a mound by the warmth around it, stalling in the cold; spawn as long as there is water; a high nest as
+        /// long as its tree lives), herds trample mounds, and ripe clutches hatch.</summary>
+        void NestTick()
+        {
+            for (int k = 0; k < NNEST; k++)
+            {
+                if (neggs[k] <= 0) continue;
+                int t = (int)ntype[k];
+                double x = npos[k * 3], y = npos[k * 3 + 1], z = npos[k * 3 + 2];
+                bool here = OwnerHere(k, out int os);
+                double rate = 1.0 / Incubation(t);
+                int wc = CellOf(x, y, z, NWW);
+                if (t == N_DEN)
+                {
+                    if (here && still[os] >= BURROW_AFTER && Dist3(pos[os * 3], pos[os * 3 + 1], pos[os * 3 + 2], x, y, z) < 2.5) rate *= 2.0;
+                }
+                else if (t == N_SPAWN)
+                {
+                    if (wsd[wc] <= 0.0) { LoseNest(k, 2); continue; }
+                }
+                else if (t == N_HIGH)
+                {
+                    int b = (int)nplant[k];
+                    if (b < 0 || bfallow[b] != 0) { LoseNest(k, 3); continue; }
+                }
+                else
+                {
+                    if (ntemp[k] < -0.5 || (tick + k) % 50 == 0)
+                        ntemp[k] = Temperature(clim, x, y, z, tick, Daylight(x, y, z, sx, sy, sz), elev[wc]);
+                    double w = math.min(1.5, math.max(0.0, (ntemp[k] - 0.3) / 0.4));
+                    rate *= w;
+                    if (w <= 0.0) { nstall[k] += 1; if (nstall[k] > 800) { LoseNest(k, 1); continue; } }
+                    else nstall[k] = 0;
+                    if ((tick + k) % 10 == 0 && Trampled(k, here ? os : -1) && rng.Random() < 0.25)
+                    {
+                        neggs[k] -= 1;
+                        if (nEv < nEvMax) Ev(EV_EGGS, k, -1);
+                        if (neggs[k] <= 0) { if (here) nestOf[os] = -1; continue; }
+                    }
+                }
+                ntime[k] += rate;
+                if (ntime[k] >= 1.0) Hatch(k, here ? os : -1);
+            }
+        }
+
+        /// <summary>Three or more animals milling over a mound (a herd) crush its eggs.</summary>
+        bool Trampled(int k, int owner)
+        {
+            int cn_ = CellOf(npos[k * 3], npos[k * 3 + 1], npos[k * 3 + 2], NFC);
+            int n = 0;
+            for (int ox = -1; ox < 2; ox++)
+                for (int oy = -1; oy < 2; oy++)
+                {
+                    int c = nbr[cn_ * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                    long jl = c >= 0 ? grid_head[c] : -1;
+                    while (jl >= 0)
+                    {
+                        int j = (int)jl; jl = grid_next[j];
+                        if (j == owner || !alive[j] || flying[j]) continue;
+                        if (Dist3(pos[j * 3], pos[j * 3 + 1], pos[j * 3 + 2], npos[k * 3], npos[k * 3 + 1], npos[k * 3 + 2]) < 1.5 && ++n >= 3) return true;
+                    }
+                }
+            return false;
+        }
+
+        void Hatch(int k, int owner)
+        {
+            int t = (int)ntype[k], n = (int)neggs[k], born = 0;
+            for (int e = 0; e < n; e++)
+            {
+                int slot = NewAnimal(true, k, npos[k * 3], npos[k * 3 + 1], npos[k * 3 + 2], t == N_SPAWN ? 1.5 : 0.6, nowner[k], owner,
+                                     negg[k] * EggFood(t), HatchGrown(t));
+                if (slot < 0) break;
+                Ev(EV_BIRTH, slot, -1);
+                born++;
+            }
+            neggs[k] = 0;
+            if (owner >= 0) nestOf[owner] = -1;
+            if (nEv < nEvMax) Ev(EV_HATCH, k, born);
+        }
+
+        // ---------------------------------------------------------------- whole ticks
+        // Serial: exactly sim.step()
+        public void StepSerial()
+        {
+            nEv = 0; nEvMax = ev_buf.Length / 3 - 8; freeFrom = 0;
+            SunDir(tick, out sx, out sy, out sz);
+            for (int b = 0; b < NB; b++) Plant(b);
+            Grids();
+            double* inp = stackalloc double[NI]; double* hid = stackalloc double[NH]; double* outv = stackalloc double[NO];
+            for (int i = 0; i < MAXN; i++)
+            {
+                if (!alive[i]) continue;
+                PhaseA(i, inp, hid, outv);
+                PhaseB(i);
+            }
+            NestTick();
+            plankG[0] = math.min(1.0, PLANK_SUPPLY / math.max(1e-9, plankG[1])); plankG[1] = 0.0;
+            nEvOut[0] = nEv; nEvOut[1] = CountAlive();
+        }
+
+        // Parallel mode, serial part: everything after PhaseA
+        public void InteractAll()
+        {
+            nEv = 0; nEvMax = ev_buf.Length / 3 - 8; freeFrom = 0;
+            for (int i = 0; i < MAXN; i++)
+            {
+                if (!alive[i] || newborn[i]) continue;
+                PhaseB(i);
+            }
+            NestTick();
+            plankG[0] = math.min(1.0, PLANK_SUPPLY / math.max(1e-9, plankG[1])); plankG[1] = 0.0;
+            nEvOut[0] = nEv; nEvOut[1] = CountAlive();
+        }
+
+        int CountAlive()
+        {
+            int n = 0;
+            for (int i = 0; i < MAXN; i++) if (alive[i]) n++;
+            return n;
+        }
+
+        // ---------------------------------------------------------------- the replay snapshot ("planet1")
+        public static int SnapshotBytes(int n) => 8 + n * 13;
+
+        /// <summary>How grown an animal is (its meat, speed and bite): from where it started (a quarter for live young, less
+        /// for most hatchlings, whole for founders) to full by YOUNG ticks.</summary>
+        double Grown(int j) => grow0[j] + (1.0 - grow0[j]) * math.min(1.0, age[j] / (double)YOUNG);
+        /// <summary>How strong a young animal is (speed, bite): how grown it is, as much as youngWeak says.</summary>
+        double Young(int j) => 1.0 - youngWeak * (1.0 - Grown(j));
+
+        const long ACT_PLANT = 1, ACT_MEAT = 2, ACT_DRINK = 3, ACT_BITE = 4;
+        static int ActRank(long a) => a == ACT_BITE ? 4 : a == ACT_MEAT ? 3 : a == ACT_PLANT ? 2 : a == ACT_DRINK ? 1 : 0;
+
+        /// <summary>Note what an animal is doing for the replay (held for a few ticks so the snapshots catch it; a bite
+        /// outranks eating, eating outranks drinking).</summary>
+        /// <summary>One learning step on animal i's lived brain, on the inputs x[off..off+NI): the outputs turn (0), speed (1)
+        /// and call (4) get errors e0, e1, e4, as given (asTarget false) or as targets to move toward (asTarget true).
+        /// Learning plugs triggers into instincts, it doesn't rewrite them: only the weights from the cue inputs (IsCue:
+        /// colours seen, calls heard) into the hidden units change. The hidden units and what they do (hidden -> outputs: how
+        /// to run, turn, call) stay as inherited. Each hidden unit's learned part (sum of |lived - inherited| over its cue
+        /// weights) is capped at LEARN_CAP, so instinct keeps the bigger say, and SimRun.Forget fades it back.</summary>
+        public void Teach(int i, NativeArray<float> x, int off, double e0, double e1, double e4, bool asTarget, double lr, int cues)
+        {
+            if (lr <= 0.0) return;
+            int wb = i * NW;
+            double* h = stackalloc double[NH]; double* o = stackalloc double[NO]; double* d = stackalloc double[NO];
+            double* dhNoTurn = stackalloc double[NH];
+            for (int j = 0; j < NH; j++)
+            {
+                double s = 0.0;
+                for (int q = 0; q < NI; q++) s += brain[wb + q * NH + j] * x[off + q];
+                h[j] = math.tanh(s);
+            }
+            for (int c = 0; c < NO; c++)
+            {
+                double s = 0.0;
+                for (int j = 0; j < NH; j++) s += brain[wb + NI * NH + j * NO + c] * h[j];
+                o[c] = math.tanh(s); d[c] = 0.0;
+            }
+            if (asTarget) { e0 -= o[0]; e1 -= o[1]; e4 -= o[4]; }
+            // colour (and the heard-call flag) says nothing about left or right, so learning turns through it would only plant
+            // a steering bias tied to whatever colour is in view: turning is taught only through the caller's direction (21, 22)
+            if ((cues & CUE_CALL) == 0) e0 = 0.0;
+            d[0] = e0 * (1.0 - o[0] * o[0]); d[1] = e1 * (1.0 - o[1] * o[1]); d[4] = e4 * (1.0 - o[4] * o[4]);
+            for (int j = 0; j < NH; j++)
+            {
+                double back = 0.0;
+                for (int c = 0; c < NO; c++) if (d[c] != 0.0) back += brain[wb + NI * NH + j * NO + c] * d[c];
+                double dh = back * (1.0 - h[j] * h[j]);
+                dhNoTurn[j] = (back - brain[wb + NI * NH + j * NO + 0] * d[0]) * (1.0 - h[j] * h[j]);
+                if (dh == 0.0) continue;
+                double sum = 0.0;
+                for (int q = 0; q < NI; q++)
+                {
+                    if ((CueOf(q) & cues) == 0 || x[off + q] == 0f) continue;
+                    int w = wb + q * NH + j;
+                    double dq = dh;
+                    if (q != 21 && q != 22) dq = dhNoTurn[j];      // non-directional cues: speed and call only
+                    brain[w] = math.clamp(brain[w] + lr * dq * x[off + q], -W_CLIP, W_CLIP);
+                }
+                for (int q = 0; q < NI; q++) if (IsCue(q)) sum += math.abs(brain[wb + q * NH + j] - gbrain[wb + q * NH + j]);
+                if (sum > LEARN_CAP)
+                {   // instinct keeps the bigger say: scale this unit's learned part back to the cap
+                    double f = LEARN_CAP / sum;
+                    for (int q = 0; q < NI; q++)
+                        if (IsCue(q)) { int w = wb + q * NH + j; brain[w] = gbrain[w] + f * (brain[w] - gbrain[w]); }
+                }
+            }
+        }
+
+        /// <summary>The cue inputs learning may attach to instincts: a call heard (21-23) and the colours seen (33-37).</summary>
+        public static bool IsCue(int q) => CueOf(q) != 0;
+        // prepared learning: each kind of lesson reaches only the cues that make sense for it, as in animals (a rat links
+        // sickness to a taste, not to a light). Meals teach food colour (33-34); pain and alarms teach the look of animals
+        // (35-37) and alarms also the call itself (21-23); imitation can pass on any of them.
+        public const int CUE_CALL = 1, CUE_FOOD = 2, CUE_ANIMAL = 4, CUE_ALL = 7;
+        public static int CueOf(int q) => q >= 21 && q <= 23 ? CUE_CALL : q == 33 || q == 34 ? CUE_FOOD : q >= 35 && q <= 37 ? CUE_ANIMAL : 0;
+
+        /// <summary>Hunters learn the same way from a bite that paid (a search image: call 0, so it doesn't shout).
+        /// A lesson about an animal's colour, on what animal i senses now but with the nearest-animal colour slots
+        /// set to (r, g, b): "that colour means run" (speed up, call). Pain (bitten by it) and alarms (a caller was looking
+        /// at it) both teach this way.</summary>
+        public void ColourLesson(int i, double r, double g, double b, double strength, int cues, double call = 0.5)
+        {
+            int gi = i * NG;
+            for (int q = 0; q < NI; q++) scratchIn[q] = ethIn[i * NI + q];
+            scratchIn[35] = (float)(2.0 * r - 1.0); scratchIn[36] = (float)(2.0 * g - 1.0); scratchIn[37] = (float)(2.0 * b - 1.0);
+            Teach(i, scratchIn, 0, 0.0, strength, call * strength, false, FEAR_LR * genes[gi + G_LEARN], cues);
+        }
+
+        void Act(int i, long what, long ticks)
+        {
+            long cur = act[i] >> 8, left = act[i] & 255;
+            if (left > 0 && ActRank(cur) > ActRank(what)) return;
+            if (cur == what) ticks = math.max(ticks, left);
+            act[i] = what << 8 | math.min(255L, ticks);
+        }
+
+        /// <summary>One replay snapshot into snapBuf: int32 tick, int32 n, n*int32 id, n*int16 x, y, z (unit position
+        /// * 32767), n*uint8 heading (from local east toward north), n*uint8 flags, n*uint8 energy.</summary>
+        public void PackSnapshot()
+        {
+            byte* b = (byte*)NativeArrayUnsafeUtility.GetUnsafePtr(snapBuf);
+            int n = CountAlive();
+            *(int*)b = (int)tick; *(int*)(b + 4) = n;
+            int* id = (int*)(b + 8);
+            short* qx = (short*)(b + 8 + 4 * n), qy = qx + n, qz = qy + n;
+            byte* hd = (byte*)(qz + n), fl = hd + n, en = fl + n;
+            const double TAU = 2 * PI;
+            int q = 0;
+            for (int i = 0; i < MAXN; i++)
+            {
+                if (!alive[i]) continue;
+                double ux = pos[i * 3] / R, uy = pos[i * 3 + 1] / R, uz = pos[i * 3 + 2] / R;
+                double ex = -uy, ey = ux, ez = 0, el = math.sqrt(ex * ex + ey * ey);       // east = z x up
+                if (el > 1e-6) { ex /= el; ey /= el; } else { ex = 1; ey = 0; }
+                double nx = uy * ez - uz * ey, ny = uz * ex - ux * ez, nz = ux * ey - uy * ex;
+                double hx = hdir[i * 3], hy = hdir[i * 3 + 1], hz = hdir[i * 3 + 2];
+                double ang = math.atan2(hx * nx + hy * ny + hz * nz, hx * ex + hy * ey + hz * ez);
+                ang = ((ang % TAU) + TAU) % TAU;
+                id[q] = (int)ids[i];
+                qx[q] = Q16((float)ux); qy[q] = Q16((float)uy); qz[q] = Q16((float)uz);
+                hd[q] = (byte)(ang / TAU * 255);
+                fl[q] = (byte)((flying[i] ? 1 : 0) | (hop[i] > 0 ? 2 : 0) | (ink_flash[i] > 0 ? 4 : 0) | (burrowed[i] ? 8 : 0) | (soc[i * NSOC + SOC_CALL] > 0 ? 16 : 0)
+                                | (int)(((act[i] & 255) > 0 ? (act[i] >> 8) & 7 : 0) << 5));   // bits 5-7: what it's doing
+                en[q] = (byte)math.min(255.0, math.max(0.0, energy[i] / stats[i * NS + 3] * 255));
+                q++;
+            }
+        }
+
+        static short Q16(float v) => (short)math.max(-32767.0, math.min(32767.0, math.round(v * 32767.0)));
+    }
+}

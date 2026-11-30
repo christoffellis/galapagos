@@ -1,0 +1,807 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.InputSystem;
+using EvolutionReplay.Sim;
+
+namespace EvolutionReplay
+{
+    /// <summary>Live play: the player takes over one animal. Its five brain outputs (turn, speed, bite, fly, call) come
+    /// from the keyboard instead of its network (SimKernel.ctrl*); everything else is the sim's: it still has to find food
+    /// and water, pays for every step, can be hunted, and dies like anyone else.
+    /// The game is a bloodline (EvoLineage): when you die you live on as one of your young nearby, or (none near) as
+    /// another of your kind. Bodies change only by the sim's random mutation and by whom you breed with; the field
+    /// journal (EvoJournal) keeps the road toward a kind that could settle.
+    /// Keys: W walk (Shift: run) · A / D turn · F eat (from the plant in front, while it has fruit) · Space bite (beside a nest that isn't yours: smash an egg) · R fly / land · X alarm call · B breed (or, not fed enough,
+    /// switch breeding between on its own and by hand; near a willing partner B mates with it) · Q rally call (hold, standing
+    /// still: make a home here) · Tab back the next of your young nearby (hold: become it, once grown) · Enter or Esc let go.
+    /// While it's taken over the world is drawn from the sim's present (Sample), not from replay snapshots, so the keys
+    /// show on the very next tick.</summary>
+    public sealed class EvoPossession
+    {
+        public int id = -1;
+        int slot = -1;
+        bool wantFly;
+        public bool Active => id >= 0;
+        public readonly List<string> notices = new List<string>();      // banners for the director (it drains them)
+        public string notice { set { if (value != null) notices.Add(value); } }
+
+        public readonly EvoLineage line = new EvoLineage();
+        public readonly EvoJournal journal = new EvoJournal();
+        public int species = -1;                  // the host's species (heirs are found among it)
+        public string gameOver;                    // set when your kind is gone
+        public int backedId = -1;                  // the young one you've picked out with Tab (favoured as heir)
+        double lastX, lastY, lastZ;                // where the host was (for finding an heir after it dies)
+
+        const double Walk = 0.6, Run = 1.0, Turn = 0.8;
+
+        /// <summary>Find the animal in the sim (it has to be alive now, at the sim's newest tick) and take it over.</summary>
+        public bool TakeOver(SimRun run, ReplayData data, int animalId)
+        {
+            ref var k = ref run.k;
+            for (int i = 0; i < SimKernel.MAXN; i++)
+            {
+                if (!k.alive[i] || k.ids[i] != animalId) continue;
+                Release(run);
+                gameOver = null;
+                TakeSlot(run, data, i);
+                return true;
+            }
+            notice = $"#{animalId} isn't alive any more";
+            return false;
+        }
+
+        /// <summary>Become the animal in this slot (an heir, a grown young one, or the first you take over).</summary>
+        void TakeSlot(SimRun run, ReplayData data, int s)
+        {
+            ref var k = ref run.k;
+            bool manual = k.ctrlBreedManual;          // the breeding mode carries over to the heir
+            id = (int)k.ids[s]; slot = s; wantFly = k.flying[s];
+            k.ctrlOn = true; k.ctrlSlot = s; k.ctrlId = id; k.ctrlBreedManual = manual;
+            Neutral(ref k);
+            curTurn = curSpeed = 0;
+            species = data.SpeciesOf(id);
+            line.Adopt(id);
+            if (backedId == id) backedId = -1;
+            prevPreg = k.preg[s] > 0; prevNest = k.nestOf[s] >= 0;
+            Remember(k);
+        }
+
+        public void Release(SimRun run)
+        {
+            if (run != null) { run.k.ctrlOn = false; run.k.ctrlBreedNow = false; run.k.ctrlMateOn = false; run.k.ctrlEatOn = false; }
+            id = -1; slot = -1; wantFly = false; curTurn = curSpeed = 0; breedPending = false; eatTicks = 0; EatPlant = -1;
+            choosing = false;                         // a chooser left open would block taking over again
+        }
+
+        static void Neutral(ref SimKernel k)
+        {
+            k.ctrlTurn = 0; k.ctrlSpeed = 0; k.ctrlBite = -1; k.ctrlFly = -1; k.ctrlCall = -1; k.ctrlEatOn = false;
+        }
+
+        void Remember(in SimKernel k)
+        {
+            lastX = k.pos[slot * 3]; lastY = k.pos[slot * 3 + 1]; lastZ = k.pos[slot * 3 + 2];
+            refGenes ??= new double[SimKernel.NG];
+            for (int q = 0; q < SimKernel.NG; q++) refGenes[q] = k.genes[slot * SimKernel.NG + q];
+        }
+
+        bool AliveIn(SimRun run) => slot >= 0 && run.k.alive[slot] && run.k.ids[slot] == id;
+        bool CanFly(in SimKernel k) => k.stats[slot * SimKernel.NS + 6] > 0.05;
+
+        // eased outputs: turning and speed swing toward the keys over a fraction of a second, so the body leans into a
+        // turn and gathers speed instead of snapping (the brain's outputs never jump either: they come out of a tanh)
+        double curTurn, curSpeed;
+        const float TurnRate = 7f, SpeedRate = 5f;      // output units per second
+
+        /// <summary>Before the sim ticks this frame: the keys become the animal's outputs, and B / Q / Tab act.</summary>
+        public void ApplyInput(SimRun run, ReplayData data, float dt)
+        {
+            if (!Active) return;
+            ref var k = ref run.k;
+            var kb = Keyboard.current;
+            if (choosing) { Neutral(ref k); curTurn = curSpeed = 0; if (kb != null) ChooserKeys(run, data, kb); return; }
+            if (kb == null || !AliveIn(run)) { Neutral(ref k); curTurn = curSpeed = 0; return; }
+            if (kb.eKey.wasPressedThisFrame && !OpenChooser(run, data, true)) { notice = "None of your line is grown yet (500 ticks)"; }
+            bool fwd = kb.wKey.isPressed || kb.upArrowKey.isPressed;
+            bool run_ = kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed;
+            double turn = 0;
+            if (kb.aKey.isPressed || kb.leftArrowKey.isPressed) turn += Turn;
+            if (kb.dKey.isPressed || kb.rightArrowKey.isPressed) turn -= Turn;      // positive turns left (SimPlanet.TurnDir)
+            if (kb.rKey.wasPressedThisFrame)
+            {
+                if (CanFly(k)) wantFly = !wantFly;
+                else notice = "This body can't fly";
+            }
+            if (wantFly && !CanFly(k)) wantFly = false;
+            // flying: flight speed is 0..1 of full as the output runs -1..1, so no key hovers, W cruises, Shift races
+            double speed = wantFly ? (fwd ? (run_ ? 1.0 : 0.3) : -1.0) : fwd ? (run_ ? Run : Walk) : 0.0;
+            curTurn = Toward(curTurn, turn, TurnRate * dt);
+            curSpeed = Toward(curSpeed, speed, SpeedRate * dt);
+            k.ctrlTurn = curTurn;
+            k.ctrlSpeed = curSpeed;
+            k.ctrlBite = kb.spaceKey.isPressed ? 1.0 : -1.0;
+            k.ctrlFly = wantFly ? 1.0 : -1.0;
+            k.ctrlCall = kb.xKey.isPressed ? 1.0 : -1.0;
+            if (kb.xKey.wasPressedThisFrame && k.soc[slot * SimKernel.NSOC + 6] >= 3) journal.Done("alarm");
+
+            EatKey(run, kb);
+            if (kb.bKey.wasPressedThisFrame) Breed(run, data);
+            RallyKey(run, data, kb, dt);
+            TabKey(run, data, kb, dt);
+        }
+
+        // ------------------------------------------------------------ eating
+        // the player eats on purpose: F starts a bout of EatBout sim ticks at the plant in front (holding F keeps it
+        // going), the sim takes bites only then and only from that plant (SimKernel.ctrlEatOn), and the bout ends early
+        // when the plant is picked clean. Eating and EatPlant are there for animations to key off.
+        int eatTicks;
+        long eatUid;
+        const int EatBout = 40;
+        /// <summary>Is it eating right now (a bout running)?</summary>
+        public bool Eating => eatTicks > 0;
+        /// <summary>The plant slot it's eating from (-1: none).</summary>
+        public int EatPlant { get; private set; } = -1;
+
+        /// <summary>The plant F would eat from: 0 in reach with fruit, 1 has fruit but too far, 2 in reach but picked
+        /// clean, 3 this body can't eat plants. fruit: how full it is (0..1).</summary>
+        public bool EatTarget(SimRun run, out int plant, out float fruit, out int state)
+        {
+            plant = -1; fruit = 0f; state = -1;
+            if (!AliveIn(run)) return false;
+            ref var k = ref run.k;
+            int si = slot * SimKernel.NS, gi = slot * SimKernel.NG;
+            double px = k.pos[slot * 3], py = k.pos[slot * 3 + 1], pz = k.pos[slot * 3 + 2];
+            double hx = k.hdir[slot * 3], hy = k.hdir[slot * 3 + 1], hz = k.hdir[slot * 3 + 2];
+            double reach = k.stats[si + 4] + 1.0, look = reach + 6.0;
+            bool fly = k.flying[slot];
+            int best = -1, bestState = 9; double bestScore = double.MinValue;
+            for (int b = 0; b < SimKernel.NB; b++)
+            {
+                if (k.bfallow[b] != 0 || k.bkind[b] == 3) continue;                       // dead, or kelp
+                double dx = k.bpos[b * 3] - px, dy = k.bpos[b * 3 + 1] - py, dz = k.bpos[b * 3 + 2] - pz;
+                double d = System.Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                if (d > look) continue;
+                double fullB = k.berries[b] / SimRun.BERRY_MAX;
+                bool can = fly ? k.bfh[b] >= 1.3 : true;                                   // fliers feed only in tall crowns
+                int st = d < reach ? (fullB > 0.03 && can ? 0 : 2) : (fullB > 0.03 && can ? 1 : 9);
+                if (st == 9) continue;
+                double facing = d > 1e-6 ? (dx * hx + dy * hy + dz * hz) / d : 1.0;       // in front is better
+                double score = -st * 100.0 + fullB * 3.0 + facing * 1.5 - d * 0.4;
+                if (st < bestState || (st == bestState && score > bestScore)) { best = b; bestState = st; bestScore = score; }
+            }
+            if (best < 0) return false;
+            plant = best; fruit = (float)(k.berries[best] / SimRun.BERRY_MAX); state = bestState;
+            if (k.genes[gi + 7] >= 0.95) state = 3;                                       // a meat eater's body
+            return true;
+        }
+
+        void EatKey(SimRun run, Keyboard kb)
+        {
+            ref var k = ref run.k;
+            bool press = kb.fKey.wasPressedThisFrame, hold = kb.fKey.isPressed;
+            if (press || (hold && eatTicks <= 0 && EatPlant >= 0))
+            {
+                if (!EatTarget(run, out int p, out _, out int st))
+                { if (press) notice = "Nothing to eat here"; }
+                else if (st == 0)
+                {
+                    if (EatPlant != p && press) notice = "Eating";
+                    EatPlant = p; eatUid = k.buid[p]; eatTicks = EatBout;
+                }
+                else if (press) notice = st == 1 ? "Too far: get closer to the fruit" : st == 2 ? "No fruit left on this one" : "This body can't eat plants";
+            }
+            if (hold && eatTicks > 0) eatTicks = System.Math.Max(eatTicks, EatBout / 2);  // held: keep eating
+            bool on = eatTicks > 0 && EatPlant >= 0;
+            k.ctrlEatOn = on;
+            k.ctrlEatPlant = on ? EatPlant : -1;
+            k.ctrlEatUid = on ? eatUid : -1;
+        }
+
+        static double Toward(double v, double target, double step) =>
+            v < target ? System.Math.Min(target, v + step) : System.Math.Max(target, v - step);
+
+        // ------------------------------------------------------------ breeding
+        bool breedPending, prevPreg, prevNest; string pendingMate;
+
+        /// <summary>Could it start young right now, by the sim's own rule (SimKernel.PhaseB)?</summary>
+        public bool BreedReady(in SimKernel k)
+        {
+            int si = slot * SimKernel.NS;
+            double max = k.stats[si + 3], e = k.energy[slot], child = 12.0 * k.stats[si];
+            return k.preg[slot] == 0 && k.nestOf[slot] < 0 && k.age[slot] > 100 && e > 0.7 * max && e > 2.5 * child;
+        }
+
+        void Breed(SimRun run, ReplayData data)
+        {
+            ref var k = ref run.k;
+            if (k.preg[slot] > 0 || k.nestOf[slot] >= 0) { notice = "You're already expecting young"; return; }
+            if (!BreedReady(k))
+            {
+                k.ctrlBreedManual = !k.ctrlBreedManual;
+                notice = k.ctrlBreedManual ? "Breeding by hand: press B when you're well fed" : "Breeding on its own again";
+                return;
+            }
+            // a partner close by? (the nearest animal it senses)
+            int aa = k.aaA[slot];
+            pendingMate = null;
+            k.ctrlMateOn = false;
+            if (aa >= 0 && aa != slot && k.alive[aa])
+            {
+                double reach = 3.0 + k.genes[slot * SimKernel.NG] + k.genes[aa * SimKernel.NG];
+                if (k.adA[slot] < reach)
+                {
+                    string no = Refuses(k, aa);
+                    string who = Name(data, (int)k.ids[aa]);
+                    if (no != null) { notice = $"The {who} won't: {no}"; return; }
+                    k.ctrlMateOn = true; k.ctrlMateSlot = aa; k.ctrlMateId = k.ids[aa];
+                    pendingMate = who + (data.SpeciesOf((int)k.ids[aa]) != species ? " (another kind)" : "");
+                    line.Mated(run, aa, who);
+                }
+            }
+            k.ctrlBreedNow = true;
+            breedPending = true;
+        }
+
+        /// <summary>Why a partner won't breed with you, or null if it will.</summary>
+        string Refuses(in SimKernel k, int j)
+        {
+            int sj = j * SimKernel.NS;
+            if (k.age[j] < EvoLineage.Grown) return "it's too young";
+            if (k.energy[j] < 0.5 * k.stats[sj + 3]) return "it's too hungry";
+            if (k.preg[j] > 0 || k.nestOf[j] >= 0) return "it's already raising young";
+            if (k.parent[j] == k.ids[slot] || k.parent[slot] == k.ids[j] || (k.parent[slot] >= 0 && k.parent[slot] == k.parent[j]))
+                return "you're too closely related";
+            // how different the bodies are: mean gene difference (body and parts, not colour or layout) over each range
+            double d = 0; int n = 0;
+            for (int q = 0; q <= 38; q++)
+            {
+                if (k.isColour[q] == 1) continue;
+                double span = k.hi[q] - k.lo[q];
+                if (span <= 0) continue;
+                d += System.Math.Abs(k.genes[slot * SimKernel.NG + q] - k.genes[j * SimKernel.NG + q]) / span; n++;
+            }
+            if (n > 0 && d / n > MateDiff) return "your bodies are too different";
+            return null;
+        }
+        const double MateDiff = 0.25;
+
+        static string Name(ReplayData data, int animalId)
+        {
+            int s = data.SpeciesOf(animalId);
+            return s >= 0 && s < data.species.Count && !string.IsNullOrEmpty(data.species[s].name) ? data.species[s].name : "animal";
+        }
+
+        /// <summary>After each sim tick: a breeding the player asked for has happened (or not); the request is spent.</summary>
+        public void OnTicked(SimRun run)
+        {
+            ref var k = ref run.k;
+            if (breedPending && AliveIn(run))
+            {
+                if (k.preg[slot] > 0) notice = pendingMate != null ? $"You mated with a {pendingMate}: young on the way" : "You're expecting young";
+                else if (k.nestOf[slot] >= 0) notice = pendingMate != null ? $"You mated with a {pendingMate} and laid a clutch" : "You laid a clutch";
+                else notice = "Nowhere to nest here: try beside a plant, in water, or (with digging claws) soft ground";
+                prevPreg = k.preg[slot] > 0; prevNest = k.nestOf[slot] >= 0;
+            }
+            breedPending = false;
+            k.ctrlBreedNow = false; k.ctrlMateOn = false;
+            // an eating bout runs in sim ticks, and ends when the plant is picked clean (or gone)
+            if (eatTicks > 0)
+            {
+                eatTicks--;
+                int p = EatPlant;
+                if (p < 0 || k.bfallow[p] != 0 || k.buid[p] != eatUid) { eatTicks = 0; }
+                else if (k.berries[p] / SimRun.BERRY_MAX < 0.01) { eatTicks = 0; notice = "Picked clean"; }
+                if (eatTicks <= 0) { EatPlant = -1; k.ctrlEatOn = false; }
+            }
+        }
+
+        // ------------------------------------------------------------ rally call and home
+        float qHeld = -1f; bool qHome;
+        long rallyReady;
+        const long RallyCooldown = 200, RallyTicks = 300;
+        const double RallyCost = 0.6;
+
+        void RallyKey(SimRun run, ReplayData data, Keyboard kb, float dt)
+        {
+            ref var k = ref run.k;
+            if (kb.qKey.wasPressedThisFrame) { qHeld = 0f; qHome = false; }
+            if (qHeld < 0f) return;
+            if (kb.qKey.isPressed)
+            {
+                qHeld += dt;
+                if (!qHome && qHeld >= 1f)
+                {
+                    qHome = true;
+                    if (k.last_spd[slot] > 0.05) notice = "Stand still to make a home here";
+                    else if (!HomeGround(run, out string why)) notice = why;
+                    else Rally(run, data, true);
+                }
+            }
+            else
+            {
+                if (!qHome) Rally(run, data, false);
+                qHeld = -1f;
+            }
+        }
+
+        /// <summary>Can a home go where the animal stands? An aquatic kind (one that would spawn in the water: fins or a
+        /// filter mouth, or no legs, as SimKernel.NestType) can make it in the water. Anyone else needs dry ground: not
+        /// in or right beside water (rivers, lakes, the sea), and not on a slope steeper than 30°.</summary>
+        bool HomeGround(SimRun run, out string why)
+        {
+            ref var k = ref run.k;
+            double px = k.pos[slot * 3], py = k.pos[slot * 3 + 1], pz = k.pos[slot * 3 + 2];
+            int wc = SimPlanet.CellOf(px, py, pz, SimKernel.NWW);
+            int gi = slot * SimKernel.NG;
+            bool aquatic = k.genes[gi + 17] >= 0.2 || k.genes[gi + 32] >= 0.2 || k.genes[gi + 1] < 0.5;
+            why = null;
+            if (aquatic && k.wsd[wc] > 0f) return true;                     // a spawning ground: the water is home
+            if (k.wsd[wc] > -1.0f) { why = "Too wet for a home: find dry ground away from the water"; return false; }
+            double g0 = k.grad[wc * 3], g1 = k.grad[wc * 3 + 1], g2 = k.grad[wc * 3 + 2];
+            if (System.Math.Sqrt(g0 * g0 + g1 * g1 + g2 * g2) > 0.58) { why = "Too steep for a home: find flatter ground"; return false; }
+            return true;
+        }
+
+        /// <summary>The rally call: your look-alikes within earshot follow you for a while; with home, they settle here.</summary>
+        void Rally(SimRun run, ReplayData data, bool home)
+        {
+            ref var k = ref run.k;
+            if (run.tick < rallyReady) { notice = "Your voice needs a rest"; return; }
+            rallyReady = run.tick + RallyCooldown;
+            int si = slot * SimKernel.NS, gi = slot * SimKernel.NG;
+            k.energy[slot] -= RallyCost;
+            double hear = 25.0 + k.stats[si + 24];
+            double px = k.pos[slot * 3], py = k.pos[slot * 3 + 1], pz = k.pos[slot * 3 + 2];
+            int n = 0;
+            for (int j = 0; j < SimKernel.MAXN; j++)
+            {
+                if (j == slot || !k.alive[j]) continue;
+                int gj = j * SimKernel.NG;
+                double cd = System.Math.Abs(k.genes[gj + 12] - k.genes[gi + 12]) + System.Math.Abs(k.genes[gj + 13] - k.genes[gi + 13])
+                            + System.Math.Abs(k.genes[gj + 14] - k.genes[gi + 14]);
+                if (cd >= SimKernel.KIN_CD) continue;
+                if (SimPlanet.Dist3(k.pos[j * 3], k.pos[j * 3 + 1], k.pos[j * 3 + 2], px, py, pz) > hear) continue;
+                k.rally[j] = RallyTicks;
+                if (home) k.homeBound[j] = true;
+                n++;
+            }
+            journal.Rallied(n);
+            if (home)
+            {
+                k.homeOn = true; k.homeX = px; k.homeY = py; k.homeZ = pz;
+                run.ClearForHome(px, py, pz);                      // your kind clears the ground: the plants round it go
+                var b = EvoJournal.BiomeAt(data, run, px, py, pz, run.tick);
+                journal.SetHome(px, py, pz, b);
+                journal.current.colour = new Color((float)k.genes[gi + 12], (float)k.genes[gi + 13], (float)k.genes[gi + 14]);
+                notice = n > 0 ? $"A home in the {EvoJournal.BiomeNames[(int)b]} · {n} will stay near it" : $"A home in the {EvoJournal.BiomeNames[(int)b]} (no one heard you)";
+            }
+            else notice = n == 0 ? "No one of your kind heard you" : n == 1 ? "One answered your call" : $"{n} answered your call";
+        }
+
+        // ------------------------------------------------------------ your young: back one, become it
+        public int selected = -1;                  // the slot Tab has picked out (drawn with a ring and a card)
+        float tabHeld = -1f; bool tabSwapped;
+        readonly List<int> nearby = new List<int>();
+
+        void TabKey(SimRun run, ReplayData data, Keyboard kb, float dt)
+        {
+            ref var k = ref run.k;
+            if (selected >= 0 && (!k.alive[selected] || !line.InLine((int)k.ids[selected]))) selected = -1;
+            if (kb.tabKey.wasPressedThisFrame)
+            {
+                line.Nearby(run, slot, nearby);
+                if (nearby.Count == 0) { notice = "None of your line is near"; selected = -1; }
+                else
+                {
+                    int at = nearby.IndexOf(selected);
+                    selected = nearby[(at + 1) % nearby.Count];
+                    backedId = (int)k.ids[selected];
+                }
+                tabHeld = 0f; tabSwapped = false;
+            }
+            if (tabHeld < 0f) return;
+            if (!kb.tabKey.isPressed) { tabHeld = -1f; return; }
+            tabHeld += dt;
+            if (tabSwapped || tabHeld < 0.5f || selected < 0) return;
+            tabSwapped = true;
+            if (k.age[selected] < EvoLineage.Grown) { notice = $"Not grown yet ({EvoLineage.Grown - k.age[selected]} ticks to go)"; return; }
+            int g = line.GenOf((int)k.ids[selected]);
+            TakeSlot(run, data, selected);
+            selected = -1;
+            notice = $"You are now this one of your line (gen {g}); your old self lives on";
+        }
+
+        // ------------------------------------------------------------ each frame, after the sim stepped
+        /// <summary>The line, the journal, news of young; and if you died, who you become.</summary>
+        public void AfterTick(SimRun run, ReplayData data, float tick)
+        {
+            if (!Active) return;
+            ref var k = ref run.k;
+            bool alive = AliveIn(run);
+            line.Scan(run, alive ? slot : -1, species, data);
+            journal.Update(run, data, line, alive ? slot : -1, tick);
+            foreach (var s in line.news) notice = s;
+            line.news.Clear();
+            foreach (var s in journal.news) notice = s;
+            journal.news.Clear();
+            if (choosing) return;
+            if (alive)
+            {
+                Remember(k);
+                StickySpecies(data);
+                bool p = k.preg[slot] > 0, n = k.nestOf[slot] >= 0;
+                if (p && !prevPreg) notice = "You're expecting young";
+                if (n && !prevNest) notice = "You laid a clutch";
+                prevPreg = p; prevNest = n;
+                return;
+            }
+            // died: who carries on?
+            byte c = data.cause != null && id < data.cause.Length ? data.cause[id] : (byte)0;
+            string how = c == 1 ? "You starved" : c == 2 ? "You died of old age" : c == 3 ? "You were killed" : c == 4 ? "You died of thirst"
+                       : c == 5 ? "The heat or cold killed you" : c == 6 ? "You were poisoned" : "You died";
+            int oldGen = line.GenOf(id);
+            // any of your line alive: you choose who carries it on (the game waits)
+            deathMsg = how;
+            if (OpenChooser(run, data, false)) return;
+            int heir = line.PickHeir(run, lastX, lastY, lastZ, species, backedId, data, out bool ofLine);
+            if (heir < 0)
+            {
+                gameOver = $"{how}, and your kind is gone.\n{line.deepest + 1} generations · {line.born} born to your line · at most {line.peak} alive at once";
+                Release(run);
+                return;
+            }
+            TakeSlot(run, data, heir);
+            int g = line.GenOf(id);
+            string who = !ofLine ? null : g - oldGen == 1 ? "your young one" : g - oldGen == 2 ? "your grandchild" : g > oldGen ? "your descendant" : "one of your line";
+            notice = who != null ? $"{how}. You live on as {who} (gen {g})" : $"{how}. None of your line is near: you return as another of your kind";
+        }
+
+        /// <summary>The slot the player is in (or -1).</summary>
+        public int Slot => slot;
+
+        // ------------------------------------------------------------ the species name, held steady
+        // The background species analysis (RunPrepare) can move an animal to another species, or recycle a species'
+        // slot. The name you see only changes once the new grouping has held for a few seconds, and it's announced.
+        int pendingSpecies = -1; float pendingSince;
+        void StickySpecies(ReplayData data)
+        {
+            int now = data.SpeciesOf(id);
+            if (now == species || now < 0 || now >= data.species.Count || string.IsNullOrEmpty(data.species[now].name)) { pendingSpecies = -1; return; }
+            if (now != pendingSpecies) { pendingSpecies = now; pendingSince = Time.realtimeSinceStartup; return; }
+            if (Time.realtimeSinceStartup - pendingSince < 4f) return;
+            species = now; pendingSpecies = -1;
+            notice = data.IsNamed(now) ? $"Your line is now counted as its own kind: the {data.species[now].name}"
+                   : $"Your line is now counted as its own kind ({data.species[now].common}). Name it in your journal (J)";
+        }
+
+        // ------------------------------------------------------------ choosing who carries the line on
+        // On death (or E, any time: jump ahead) you choose among the freshest of your line, picked to differ from each
+        // other as much as possible, so the choice is between real variants the sim's random mutation made. The game waits
+        // while you choose; the camera visits each one, drawn in its own body (Bodies). Jumping ahead, your old self
+        // lives on as an ordinary animal.
+        public bool choosing; bool chooseAlive; string deathMsg;
+        public readonly List<int> choices = new List<int>(), choiceIds = new List<int>();
+        public readonly List<string> choiceText = new List<string>();
+        public int choice;
+        public bool ChooseAlive => chooseAlive;
+        public string DeathMessage => deathMsg;
+        double[] refGenes;                         // you, as they're compared
+        const int MaxChoices = 3;
+
+        /// <summary>The animal the camera should be on: you, or the one you're looking at while choosing.</summary>
+        public int FocusId => choosing && choice >= 0 && choice < choiceIds.Count ? choiceIds[choice] : id;
+
+        double Health(in SimKernel k, int i) =>
+            k.energy[i] / k.stats[i * SimKernel.NS + 3] * (0.3 + 0.7 * Mathf.Clamp01(k.age[i] / (float)EvoLineage.Grown));
+
+        double GeneDist(in SimKernel k, int a, int b)
+        {
+            double d = 0;
+            for (int q = 0; q < SimKernel.NG; q++)
+            {
+                double span = k.hi[q] - k.lo[q];
+                if (span > 0) d += System.Math.Abs(k.genes[a * SimKernel.NG + q] - k.genes[b * SimKernel.NG + q]) / span;
+            }
+            return d;
+        }
+
+        bool OpenChooser(SimRun run, ReplayData data, bool alive)
+        {
+            ref var k = ref run.k;
+            var pool = new List<int>(); int maxGen = -1;
+            for (int i = 0; i < SimKernel.MAXN; i++)
+            {
+                if (!k.alive[i] || (alive && i == slot)) continue;
+                int aid = (int)k.ids[i];
+                if (!line.InLine(aid)) continue;
+                if (alive && k.age[i] < EvoLineage.Grown) continue;          // jumping ahead: only grown ones
+                pool.Add(i); maxGen = Mathf.Max(maxGen, line.GenOf(aid));
+            }
+            if (pool.Count == 0) return false;
+            // the freshest: the newest generation, widened back until there are a few to choose from
+            int floor = maxGen;
+            int Count(int f) { int n = 0; foreach (int i in pool) if (line.GenOf((int)run.k.ids[i]) >= f) n++; return n; }
+            while (floor > 0 && Count(floor) < 6) floor--;
+            var fresh = new List<int>();
+            foreach (int i in pool) if (line.GenOf((int)k.ids[i]) >= floor) fresh.Add(i);
+            // the healthiest first, then each next one the most unlike those picked (weighted a little by health)
+            choices.Clear(); choiceIds.Clear(); choiceText.Clear();
+            int first = fresh[0];
+            foreach (int i in fresh) if (Health(k, i) > Health(k, first)) first = i;
+            choices.Add(first); fresh.Remove(first);
+            while (choices.Count < MaxChoices && fresh.Count > 0)
+            {
+                int best = -1; double bs = -1;
+                foreach (int i in fresh)
+                {
+                    double md = double.MaxValue;
+                    foreach (int c in choices) md = System.Math.Min(md, GeneDist(k, i, c));
+                    double sc = md * (0.5 + 0.5 * Health(k, i));
+                    if (sc > bs) { bs = sc; best = i; }
+                }
+                choices.Add(best); fresh.Remove(best);
+            }
+            foreach (int c in choices) { choiceIds.Add((int)k.ids[c]); choiceText.Add(Describe(run, data, c)); }
+            choosing = true; chooseAlive = alive; choice = 0;
+            return true;
+        }
+
+        /// <summary>One candidate: its generation, age, health, and how it differs from you (the biggest changes).</summary>
+        string Describe(SimRun run, ReplayData data, int c)
+        {
+            ref var k = ref run.k;
+            int cid = (int)k.ids[c];
+            long age = k.age[c];
+            float e = (float)(k.energy[c] / k.stats[c * SimKernel.NS + 3]);
+            double dist = SimPlanet.Dist3(k.pos[c * 3], k.pos[c * 3 + 1], k.pos[c * 3 + 2], lastX, lastY, lastZ);
+            string head = $"gen {line.GenOf(cid)} · {(age >= EvoLineage.Grown ? "grown" : $"young ({age} ticks)")} · energy {e * 100f:0}% · {dist:0} away";
+            var diffs = new List<(double w, string t)>();
+            if (refGenes != null)
+                for (int q = 0; q < SimKernel.NG; q++)
+                {
+                    double span = k.hi[q] - k.lo[q];
+                    if (span <= 0) continue;
+                    double a = refGenes[q], b = k.genes[c * SimKernel.NG + q], w = System.Math.Abs(b - a) / span;
+                    string n = EvoLineage.Nice(SimTables.GENES[q]);
+                    if (k.isPart[q] == 1)
+                    {
+                        if (a <= 0 && b > 0) diffs.Add((1 + w, "new " + n));
+                        else if (a > 0 && b <= 0) diffs.Add((1 + w, "lost its " + n));
+                        else if (w > 0.03) diffs.Add((w, (b > a ? "bigger " : "smaller ") + n));
+                    }
+                    else if (k.isColour[q] == 1) { if (w > 0.05) diffs.Add((w * 0.5, "a different colour")); }
+                    else if (w > 0.03) diffs.Add((w, Trait(SimTables.GENES[q], b > a)));
+                }
+            diffs.Sort((x, y) => y.w.CompareTo(x.w));
+            var seen = new HashSet<string>(); var parts = new List<string>();
+            foreach (var d in diffs) { if (parts.Count >= 4) break; if (seen.Add(d.t)) parts.Add(d.t); }
+            string diff = parts.Count > 0 ? string.Join(" · ", parts) : "much like you";
+            string note = line.notes.TryGetValue(cid, out var nt) ? "\n" + nt.text : "";
+            return head + "\n" + diff + note;
+        }
+
+        static string Trait(string gene, bool up)
+        {
+            switch (gene)
+            {
+                case "size": return up ? "bigger body" : "smaller body";
+                case "legs": return up ? "more legs" : "fewer legs";
+                case "leg_len": return up ? "longer legs" : "shorter legs";
+                case "eyes": return up ? "more eyes" : "fewer eyes";
+                case "eye_size": return up ? "bigger eyes" : "smaller eyes";
+                case "mouth": return up ? "wider mouth" : "smaller mouth";
+                case "diet": return up ? "more of a meat eater" : "more of a plant eater";
+                case "fat": return up ? "fatter" : "leaner";
+                case "coat": return up ? "thicker coat" : "thinner coat";
+                case "neck_len": return up ? "longer neck" : "shorter neck";
+                case "tail_len": return up ? "longer tail" : "shorter tail";
+                case "body_len": return up ? "longer body" : "shorter body";
+                case "nest": return up ? "leans to laying eggs" : "leans to live birth";
+                case "body_depth": return up ? "slimmer, taller body" : "broader, lower body";
+                default: return (up ? "more " : "less ") + gene.Replace('_', ' ');
+            }
+        }
+
+        void ChooserKeys(SimRun run, ReplayData data, Keyboard kb)
+        {
+            if (choices.Count == 0) { choosing = false; return; }
+            if (kb.aKey.wasPressedThisFrame || kb.leftArrowKey.wasPressedThisFrame) choice = (choice + choices.Count - 1) % choices.Count;
+            if (kb.dKey.wasPressedThisFrame || kb.rightArrowKey.wasPressedThisFrame) choice = (choice + 1) % choices.Count;
+            if (kb.digit1Key.wasPressedThisFrame) choice = 0;
+            if (kb.digit2Key.wasPressedThisFrame && choices.Count > 1) choice = 1;
+            if (kb.digit3Key.wasPressedThisFrame && choices.Count > 2) choice = 2;
+            if (kb.escapeKey.wasPressedThisFrame && chooseAlive) { choosing = false; notice = "You stay as you are"; return; }
+            if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame) Choose(run, data, choice);
+        }
+
+        /// <summary>Become the chosen one (from the chooser's cards or the keys).</summary>
+        public void Choose(SimRun run, ReplayData data, int which)
+        {
+            ref var k = ref run.k;
+            if (which < 0 || which >= choices.Count) return;
+            int c = choices[which];
+            if (!k.alive[c] || k.ids[c] != choiceIds[which])
+            {
+                // it died meanwhile: choose again
+                if (!OpenChooser(run, data, chooseAlive)) { choosing = false; notice = "None of your line is left to choose"; }
+                return;
+            }
+            bool wasAlive = chooseAlive;
+            choosing = false;
+            TakeSlot(run, data, c);
+            int g = line.GenOf(id);
+            notice = wasAlive ? $"You carry on as one of your line (gen {g}); your old self lives on"
+                              : $"{deathMsg}. You live on in gen {g}";
+        }
+
+        // ------------------------------------------------------------ personal bodies
+        int[] geneMap; float[] bodyBuf;
+
+        /// <summary>You (and, while choosing, each candidate) are drawn in your own bodies, not the species' average:
+        /// fills id -> personal slot (EvoCreatures.SetPersonal).</summary>
+        public void Bodies(SimRun run, ReplayData data, EvoCreatures cr, Dictionary<int, int> map)
+        {
+            map.Clear();
+            if (cr == null || !Active) return;
+            if (geneMap == null)
+            {
+                geneMap = new int[data.geneNames.Count]; bodyBuf = new float[data.geneNames.Count];
+                for (int i = 0; i < geneMap.Length; i++) geneMap[i] = SimTables.G.TryGetValue(data.geneNames[i], out int q) ? q : -1;
+            }
+            void Set(int p, int s)
+            {
+                var k = run.k;                      // (a local function can't use the ref local)
+                int gi = s * SimKernel.NG;
+                for (int i = 0; i < geneMap.Length; i++) bodyBuf[i] = geneMap[i] >= 0 ? (float)k.genes[gi + geneMap[i]] : 0f;
+                int aid = (int)k.ids[s];
+                int sp = data.SpeciesOf(aid);
+                cr.SetPersonal(p, aid, bodyBuf, aid == id ? species : sp);
+                map[aid] = p;
+            }
+            if (AliveIn(run)) Set(0, slot);
+            ref var k = ref run.k;
+            if (choosing)
+                for (int c = 0; c < choices.Count && c + 1 < EvoCreatures.PersonalSlots; c++)
+                    if (k.alive[choices[c]] && k.ids[choices[c]] == choiceIds[c]) Set(c + 1, choices[c]);
+        }
+
+        // ------------------------------------------------------------ the world drawn from the sim's present
+        // While an animal is taken over, every animal is drawn from the sim itself (not from replay snapshots, which run
+        // a snapshot or two behind): the playhead is the sim's own clock, the sim is stepped just ahead of it, and each
+        // animal is drawn between where it was the tick before and where it is now. So a key shows on the next tick,
+        // and everyone you see is where the sim has them when you bite.
+        double[] prevPos, prevHdir; long[] prevIds;
+
+        /// <summary>Remember where everyone is, just before the sim ticks (the "from" end of the frame's interpolation).</summary>
+        public void BeforeTick(SimRun run)
+        {
+            ref var k = ref run.k;
+            if (prevPos == null)
+            {
+                prevPos = new double[SimKernel.MAXN * 3]; prevHdir = new double[SimKernel.MAXN * 3]; prevIds = new long[SimKernel.MAXN];
+            }
+            k.pos.CopyTo(prevPos); k.hdir.CopyTo(prevHdir); k.ids.CopyTo(prevIds);
+            for (int i = 0; i < SimKernel.MAXN; i++) if (!k.alive[i]) prevIds[i] = -1;
+        }
+
+        /// <summary>The animals at the playhead, from the sim: between the last two ticks (tick is in (run.tick - 1, run.tick]).</summary>
+        public void Sample(float tick, List<AnimalState> output, SimRun run, ReplayData data)
+        {
+            output.Clear();
+            ref var k = ref run.k;
+            if (prevPos == null) BeforeTick(run);
+            float f = Mathf.Clamp01(tick - (run.tick - 1));
+            float R = data.planet.R;
+            for (int i = 0; i < SimKernel.MAXN; i++)
+            {
+                if (!k.alive[i]) continue;
+                long aid = k.ids[i];
+                int o = i * 3;
+                var p1 = new Vector3((float)k.pos[o], (float)k.pos[o + 1], (float)k.pos[o + 2]);
+                var h1 = new Vector3((float)k.hdir[o], (float)k.hdir[o + 1], (float)k.hdir[o + 2]);
+                bool had = prevIds[i] == aid;        // a newborn has no "before"
+                var p0 = had ? new Vector3((float)prevPos[o], (float)prevPos[o + 1], (float)prevPos[o + 2]) : p1;
+                var h0 = had ? new Vector3((float)prevHdir[o], (float)prevHdir[o + 1], (float)prevHdir[o + 2]) : h1;
+                var pU = EvoPlanet.ToUnity(Vector3.Lerp(p0, p1, f)).normalized * R;
+                var hU = EvoPlanet.ToUnity(Vector3.Lerp(h0, h1, f));
+                EvoPlanet.Frame(pU, out var east, out var north, out _);
+                float spd = (EvoPlanet.ToUnity(p1).normalized - EvoPlanet.ToUnity(p0).normalized).magnitude * R;   // per tick, as the replay measures it
+                long act = k.act[i];
+                var st = new AnimalState
+                {
+                    id = (int)aid, species = data.SpeciesOf((int)aid), p = pU, speed = spd, moving = spd > 0.02f,
+                    moveHeading = Mathf.Atan2(Vector3.Dot(hU, north), Vector3.Dot(hU, east)),
+                    flying = k.flying[i], leaping = k.hop[i] > 0, inked = k.ink_flash[i] > 0, burrowed = k.burrowed[i],
+                    calling = k.soc[i * SimKernel.NSOC] > 0,                       // SOC_CALL
+                    act = (byte)((act & 255) > 0 ? (act >> 8) & 7 : 0),
+                    energy = Mathf.Clamp01((float)(k.energy[i] / k.stats[i * SimKernel.NS + 3])),
+                };
+                if (i == slot && aid == id) chaseDir = hU;
+                output.Add(st);
+            }
+        }
+
+        /// <summary>The way the taken-over animal faces as drawn this frame, in Unity space (for the chase camera).</summary>
+        public Vector3 chaseDir;
+
+        /// <summary>The nearest animal it senses, the only one a bite can reach: its id, how far, and whether a bite lands
+        /// (0 in reach, 1 too far, 2 kin: never bitten).</summary>
+        public bool BiteTarget(SimRun run, out int targetId, out double dist, out int state)
+        {
+            targetId = -1; dist = 0; state = 1;
+            if (!AliveIn(run)) return false;
+            ref var k = ref run.k;
+            int aa = k.aaA[slot];
+            if (aa < 0 || !k.alive[aa]) return false;
+            int si = slot * SimKernel.NS, gi = slot * SimKernel.NG, ga = aa * SimKernel.NG;
+            dist = k.adA[slot];
+            double reach = k.stats[si + 4] + k.stats[si + 21] + 0.5 * k.genes[ga];
+            bool family = k.parent[aa] == k.ids[slot] || k.parent[slot] == k.ids[aa] || (k.parent[slot] >= 0 && k.parent[slot] == k.parent[aa])
+                          || System.Math.Abs(k.genes[ga + 12] - k.genes[gi + 12]) + System.Math.Abs(k.genes[ga + 13] - k.genes[gi + 13])
+                             + System.Math.Abs(k.genes[ga + 14] - k.genes[gi + 14]) < SimKernel.KIN_CD;
+            targetId = (int)k.ids[aa];
+            state = family ? 2 : dist < reach ? 0 : 1;
+            return true;
+        }
+
+        // ------------------------------------------------------------ the HUD
+        /// <summary>What it feels and what it can do, read straight from the sim (drawn by EvoGameHud).</summary>
+        public bool Read(SimRun run, ReplayData data, HudInfo h)
+        {
+            if (!AliveIn(run)) return false;
+            ref var k = ref run.k;
+            int si = slot * SimKernel.NS, gi = slot * SimKernel.NG;
+            int sp = species;                          // sticky: see StickySpecies
+            var spc = sp >= 0 && sp < data.species.Count ? data.species[sp] : null;
+            h.id = id;
+            h.name = spc != null && !string.IsNullOrEmpty(spc.name) ? spc.name : "You";
+            h.colour = spc != null ? spc.colour : EvoUI.Paper;
+            h.energy = Mathf.Clamp01((float)(k.energy[slot] / k.stats[si + 3]));
+            h.water = Mathf.Clamp01((float)k.hyd[slot]);
+
+            double diet = k.genes[gi + 7];
+            string eats = diet < 0.3 ? "plant eater" : diet > 0.7 ? "meat eater" : "eats plants and meat";
+            long age = k.age[slot];
+            string life = age < SimKernel.YOUNG ? "young" : $"{age:N0} ticks old";
+            string doing = k.flying[slot] ? "flying" : k.burrowed[slot] ? "dug in" : InWater(k) ? "in the water" : k.last_spd[slot] > 0.05 ? "on the move" : "standing";
+            if (k.preg[slot] > 0) doing += " · pregnant";
+            h.about = $"{eats} · {life} · {doing}";
+
+            // the nearest animal it can sense: the only one a bite can reach
+            if (!BiteTarget(run, out int tid, out double ad, out int bs)) { h.target = "No one nearby to bite"; h.biteState = -1; }
+            else
+            {
+                int tsp = data.SpeciesOf(tid);
+                string who = tsp >= 0 && tsp < data.species.Count && !string.IsNullOrEmpty(data.species[tsp].name) ? data.species[tsp].name : "an animal";
+                string can = bs == 2 ? "kin, can't bite" : bs == 0 ? "in reach · Space to bite" : "too far to bite";
+                h.target = $"{who} · {ad:0.0} away · {can}";
+                h.biteState = bs;
+            }
+            string fly = CanFly(k) ? (wantFly ? " · R land" : " · R fly") : "";
+            h.keys = "W walk · Shift run · A/D turn · F eat · Space bite (beside a nest: smash) · X alarm · B breed · Q rally (hold: home) · Tab your young · J journal" + fly;
+            // food: the plant F would eat from
+            if (!EatTarget(run, out _, out float ff, out int es)) { h.food = "No fruit nearby"; h.foodState = -1; }
+            else
+            {
+                h.food = Eating ? $"Eating · fruit {ff * 100f:0}%" : es == 0 ? $"Fruit {ff * 100f:0}% in reach · F to eat" : es == 1 ? $"Fruit {ff * 100f:0}% nearby · get closer"
+                       : es == 2 ? "This one's picked clean" : "Your body can't eat plants";
+                h.foodState = Eating ? 0 : es;
+            }
+
+            // the bloodline, breeding, and the road to settling
+            int g = line.GenOf(id);
+            h.line = $"Line: {line.alive} alive · gen {Mathf.Max(0, g)}";
+            h.breedManual = k.ctrlBreedManual;
+            h.breedReady = BreedReady(k);
+            h.expecting = k.preg[slot] > 0 || k.nestOf[slot] >= 0;
+            for (int p = 0; p < EvoJournal.PillarCount; p++) h.pillars[p] = journal.Fill((EvoJournal.Pillar)p);
+            return true;
+        }
+
+        bool InWater(in SimKernel k)
+        {
+            int wc = SimPlanet.CellOf(k.pos[slot * 3], k.pos[slot * 3 + 1], k.pos[slot * 3 + 2], SimKernel.NWW);
+            return k.wsd[wc] > 0f;
+        }
+    }
+}
