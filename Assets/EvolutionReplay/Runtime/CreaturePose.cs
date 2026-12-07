@@ -21,6 +21,10 @@ namespace EvolutionReplay
     public sealed class CreaturePose
     {
         public float pitch;                 // trunk angle, radians, + nose up
+        /// <summary>The furthest a front-heavy body rears up (radians): a two-legged animal leans like a kangaroo or a
+        /// running bird, its tail as counterweight. (Allowed near upright, 1.35, a body built to walk on four stood like a
+        /// meerkat with its arms out level; a slightly front-heavy lean reads far better.)</summary>
+        public static float MaxRear = 0.7f;
         public float neckComp = 0.85f;      // how much of the pitch the neck takes back (1: the head stays level)
         public float tailComp = 0.6f;       // how much of it the back and tail take back
         public float xNeck, xHead, xTail, xTailEnd, refY;
@@ -181,7 +185,7 @@ namespace EvolutionReplay
                 for (int q = 0; q < tails.Length; q++)
                 {
                     P.tailComp = tails[q];
-                    float t = Balance(1.35f);
+                    float t = Balance(MaxRear);
                     if (Clear(t)) { best = t; break; }
                     if (q == tails.Length - 1) best = Contact(t);   // can't balance without touching down: rest there
                 }

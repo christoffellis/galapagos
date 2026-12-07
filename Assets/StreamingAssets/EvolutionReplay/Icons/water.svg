@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Water: a lined drop (round joins), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <path d="M32 13 C29 18 18.5 28 18.5 37.5 C18.5 45.5 24.5 50.5 32 50.5 C39.5 50.5 45.5 45.5 45.5 37.5 C45.5 28 35 18 32 13 Z" fill="none" stroke="#0b8a8f" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

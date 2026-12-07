@@ -19,6 +19,11 @@ namespace EvolutionReplay
         // camera swings round behind chaseDir (its heading) unless the view was dragged in the last moment
         public bool possessed;
         public Vector3 chaseDir;
+        /// <summary>Taken over: a click on the ground (not a drag) this frame, for the animal to go to (the director
+        /// passes it on and clears it). Run: Shift was held, or it was a double click.</summary>
+        public Vector3? clicked;
+        public bool clickRun;
+        float lastClickAt = -10f;
         float lastDrag = -10f;
         Vector3 smoothTarget;
         float smoothDist;
@@ -80,6 +85,13 @@ namespace EvolutionReplay
                 if (s > 0.01f) distance *= 0.88f; else if (s < -0.01f) distance *= 1.14f;
                 distance = Mathf.Clamp(distance, 2.5f, maxDist);
                 if (mouse.leftButton.wasReleasedThisFrame && !dragged && !possessed) Pick(animals, creatures, mouse.position.ReadValue());
+                else if (mouse.leftButton.wasReleasedThisFrame && !dragged && possessed && Planet
+                         && world.RayToSurface(cam.ScreenPointToRay(mouse.position.ReadValue()), out var hit))
+                {
+                    float now = Time.realtimeSinceStartup;
+                    clickRun = (kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed)) || now - lastClickAt < 0.35f;
+                    clicked = hit; lastClickAt = now;
+                }
             }
             if (kb != null && !possessed)      // taken over: the keys steer the animal (Esc lets go in the director, still following)
             {

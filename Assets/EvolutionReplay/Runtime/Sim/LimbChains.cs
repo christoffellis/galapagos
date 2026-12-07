@@ -136,6 +136,74 @@ namespace EvolutionReplay.Sim
             return g.grip * math.min(g.rt / R_REF, g.S / (R_REF * R_REF) / math.max(0.5, g.L));
         }
 
+        /// <summary>All chains summed up in the old terms (SimKernel.Derived writes these into the mirror genes and stats).</summary>
+        public struct Folded
+        {
+            public double cMass, cUp, feet, legL, legS, legT, atk, pierceW, bluntW;
+            public double hornsE, clawsE, senseE, trunkE, tailE, tailL, tentE, digE, manip, hold, frontReach;
+            public double legLen, tract, jumpE;
+        }
+
+        /// <summary>The chains of the genome at g (a whole row of NG genes) on a body of this size, summed up: the same maths as
+        /// the top of SimKernel.Derived, for genomes edited outside the sim (the creator's preview). Derived keeps its own
+        /// inline copy on purpose: the step jobs run in Burst's fast float mode, where calling this instead changes how the
+        /// sums are compiled and runs stop being byte-identical. Change both together.</summary>
+        public static Folded Fold(double* g, double size)
+        {
+            var f = new Folded();
+            for (int k = 0; k < MAXC; k++)
+            {
+                var c = Measure(g + Off(k), size);
+                if (!c.Present) continue;
+                double m = c.mult;
+                f.cMass += Mass(c); f.cUp += Upkeep(c);
+                f.feet += c.legW * m; f.legL += c.legW * m * c.L; f.legS += c.legW * m * c.S; f.legT += c.legW * m * c.tract;
+                double w = Weapon(c) * (1.0 - 0.7 * c.legW);       // legs kick, but weakly
+                if (w > 0.0)
+                {
+                    double tp = c.pierce + 0.8 * c.blunt;
+                    f.atk += m * w; f.pierceW += m * w * c.pierce / tp; f.bluntW += m * w * 0.8 * c.blunt / tp;
+                }
+                f.hornsE += c.headW * m * w / 0.6; f.clawsE += c.armW * m * w / 1.2;
+                double gr = Grip(c) * (1.0 - c.legW) * (1.0 - c.tailW);
+                f.manip += m * gr; f.hold += m * gr * c.fork;
+                f.senseE += m * c.sense * c.L * (c.headW + 0.5 * c.armW) / 0.72;
+                if (m < 1.5 && c.headW > 0.5) f.trunkE += c.headW * c.grip * c.L / 0.6;
+                else f.tentE += (1.0 - c.legW) * (1.0 - c.tailW) * m * math.saturate((c.n - 2.0) / 2.0) * c.L * c.grip / 0.864;
+                f.tailE += c.tailW * c.L / 1.1; f.tailL = math.max(f.tailL, c.tailW * c.L);
+                f.digE += 1.333 * m * c.blunt * c.tract * (c.legW * math.saturate((c.u - 0.6) / 0.15) + c.armW);
+                if (c.u > 0.6) f.frontReach = math.max(f.frontReach, c.L * (1.0 - c.legW));
+            }
+            f.legLen = f.feet > 0.0 ? f.legL / f.feet : 0.2; f.tract = f.feet > 0.0 ? f.legT / f.feet : 0.0;
+            for (int k = 0; k < MAXC && f.feet > 0.0; k++)        // rear legs clearly longer than the rest: a jumper
+            {
+                var c = Measure(g + Off(k), size);
+                if (c.Present && c.legW > 0.0)
+                    f.jumpE += c.legW * c.mult * 0.5 * math.saturate((0.4 - c.u) / 0.2) * math.saturate((c.L / f.legLen - 1.0) / 0.2);
+            }
+            return f;
+        }
+
+        /// <summary>The mirror genes (gene index, value before clamping) a fold writes.</summary>
+        public static void Mirrors(in Folded f, double* g, double* lo, double* hi)
+        {
+            Put(g, lo, hi, 1, f.feet); Put(g, lo, hi, 2, f.legLen); Put(g, lo, hi, 10, f.hornsE); Put(g, lo, hi, 18, f.senseE);
+            Put(g, lo, hi, 19, f.trunkE); Put(g, lo, hi, 20, f.clawsE); Put(g, lo, hi, 23, f.tailE); Put(g, lo, hi, 25, f.digE);
+            Put(g, lo, hi, 27, f.tentE); Put(g, lo, hi, 31, f.jumpE); Put(g, lo, hi, 42, (f.tailL - 1.1) / 0.6);
+        }
+        static void Put(double* g, double* lo, double* hi, int q, double v) => g[q] = math.clamp(v, lo[q], hi[q]);
+
+        /// <summary>Managed: recompute the mirror genes of a whole genome row (SimTables order) from its chains, as the kernel
+        /// would at birth. For genomes edited outside the sim (the creator's preview).</summary>
+        public static void MirrorsManaged(double[] row)
+        {
+            fixed (double* g = row) fixed (double* lo = SimTables.LO) fixed (double* hi = SimTables.HI)
+            {
+                var f = Fold(g, row[0]);
+                Mirrors(f, g, lo, hi);
+            }
+        }
+
         // ---------------------------------------------------------------- from the old limb genes
         /// <summary>Builds chains from the old limb genes (legs, leg_len, claws, horns, tail, antennae, trunk, tentacles,
         /// dig_claws, jump_legs) at row gi of g, for founders and for old runs. Slot order is fixed (legs first) so founders'
@@ -219,13 +287,13 @@ namespace EvolutionReplay.Sim
             for (int q = BASE; q < END; q++) genes[gi + q] = tmp[q];
         }
 
-        /// <summary>A genome row from a run before the chains (fewer genes): widened to NG, chains built from its old limb
-        /// genes.</summary>
-        public static float[] Widen(float[] old)
+        /// <summary>A genome row from an older run (fewer genes): widened to NG, genes it lacks at their start values.
+        /// From before the chains: chains built from its old limb genes (a row that has them keeps its own).</summary>
+        public static float[] Widen(float[] old, bool preChains = false)
         {
             var d = new double[SimTables.NG];
             for (int q = 0; q < SimTables.NG; q++) d[q] = q < old.Length ? old[q] : SimTables.START[q];
-            fixed (double* p = d) FromLegacy(p);
+            if (preChains || old.Length < END) fixed (double* p = d) FromLegacy(p);
             var r = new float[SimTables.NG];
             for (int q = 0; q < SimTables.NG; q++) r[q] = (float)d[q];
             return r;

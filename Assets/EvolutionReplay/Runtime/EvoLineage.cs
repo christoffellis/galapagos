@@ -169,6 +169,8 @@ namespace EvolutionReplay
                 case "brood": return "brood pouch";
                 case "roots": return "root tendrils";
                 case "leaf": return "leaves";
+                case "carrion": return "carrion gut";
+                case "hoard": return "hoarding";
                 default: return gene;
             }
         }

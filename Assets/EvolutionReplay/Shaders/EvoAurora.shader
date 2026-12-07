@@ -21,10 +21,10 @@ Shader "Evolution/Aurora"
             #pragma vertex vert
             #pragma fragment frag
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "EvoClimate.hlsl"          // _EvoSunDir (xyz toward the sun)
             CBUFFER_START(UnityPerMaterial)
                 float _Strength;
             CBUFFER_END
-            float4 _EvoSunDir;          // global (EvoPlanet): xyz toward the sun
             struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; half4 color : COLOR; float4 uv : TEXCOORD0; half4 top : TEXCOORD1; };
             struct Varyings { float4 positionCS : SV_POSITION; half4 foot : COLOR; float4 uv : TEXCOORD0; half4 top : TEXCOORD1; float night : TEXCOORD2; };
 

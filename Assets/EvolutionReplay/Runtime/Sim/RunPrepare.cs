@@ -44,6 +44,7 @@ namespace EvolutionReplay.Sim
         {
             public List<SpeciesInfo> species; public byte[] speciesOf; public float[] genomes; public int genomeSamples, genomeEvery = GenomeEvery, end;
             public int[] born, died; public byte[] cause; public int animals;
+            public int speciesBase;                 // speciesOf[i] is animal speciesBase + i (live: only the ids it looked at)
         }
 
         static readonly string[] PART_GENES = { "leaf", "wings", "horns", "shell", "spikes", "fins", "antennae", "trunk", "claws", "glow", "camo",
@@ -77,14 +78,22 @@ namespace EvolutionReplay.Sim
         }
 
         // ---------------------------------------------------------------- lineage
-        sealed class Lineage { public int n; public int[] ids, prow, born, died; public byte[] cause; public bool[] alive; public float[] genes; public int end; }
+        sealed class Lineage
+        {
+            public int n; public int[] ids, prow, pid, born, died; public byte[] cause; public bool[] alive; public float[] genes; public int end;
+            public int idBase; public int[] rowOf;                  // row of animal idBase + i (-1: not in this lineage)
+            public int Row(int id) { int i = id - idBase; return i >= 0 && i < rowOf.Length ? rowOf[i] : -1; }
+        }
 
-        static byte[] ReadShared(string path, long limit, int rec)
+        /// <summary>Whole records of a file from byte <paramref name="from"/> up to <paramref name="limit"/> (-1: its end).</summary>
+        static byte[] ReadShared(string path, long limit, int rec, long from = 0)
         {
             if (!File.Exists(path)) return new byte[0];
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            long n = limit >= 0 ? Math.Min(limit, fs.Length) : fs.Length;
+            long n = (limit >= 0 ? Math.Min(limit, fs.Length) : fs.Length) - from;
+            if (n <= 0) return new byte[0];
             n -= n % rec;
+            fs.Position = from;
             var b = new byte[n]; int o = 0;
             while (o < n) { int r = fs.Read(b, o, (int)(n - o)); if (r <= 0) break; o += r; }
             return b;
@@ -110,7 +119,7 @@ namespace EvolutionReplay.Sim
             }
             var order = new int[n]; for (int i = 0; i < n; i++) order[i] = i;
             var keys = (int[])ids.Clone(); Array.Sort(keys, order);                       // rows in id (= birth) order
-            var L = new Lineage { n = n, ids = new int[n], prow = new int[n], born = new int[n], died = new int[n], cause = new byte[n], alive = new bool[n], genes = new float[n * NG] };
+            var L = new Lineage { n = n, ids = new int[n], prow = new int[n], pid = new int[n], born = new int[n], died = new int[n], cause = new byte[n], alive = new bool[n], genes = new float[n * NG] };
             int end = 0;
             for (int r = 0; r < n; r++)
             {
@@ -119,13 +128,15 @@ namespace EvolutionReplay.Sim
                 Buffer.BlockCopy(genes, s * NG * 4, L.genes, r * NG * 4, NG * 4);
                 end = Math.Max(end, Math.Max(died[s], born[s]));
             }
-            int maxId = n > 0 ? L.ids[n - 1] : 0;
-            var rowOf = new int[maxId + 1]; for (int i = 0; i <= maxId; i++) rowOf[i] = -1;
-            for (int r = 0; r < n; r++) rowOf[L.ids[r]] = r;
+            L.idBase = n > 0 ? L.ids[0] : 0;
+            L.rowOf = new int[n > 0 ? L.ids[n - 1] - L.idBase + 1 : 0];
+            for (int i = 0; i < L.rowOf.Length; i++) L.rowOf[i] = -1;
+            for (int r = 0; r < n; r++) L.rowOf[L.ids[r] - L.idBase] = r;
             for (int r = 0; r < n; r++)
             {
                 int p = par[order[r]];
-                L.prow[r] = p >= 0 && p <= maxId ? rowOf[p] : -1;
+                L.pid[r] = p;
+                L.prow[r] = p >= 0 ? L.Row(p) : -1;
                 L.alive[r] = L.died[r] < 0;
                 if (L.alive[r]) L.died[r] = end;
             }
@@ -175,64 +186,8 @@ namespace EvolutionReplay.Sim
             int ns = founder.Count, n = L.n;
             var count = new int[ns]; var aliveCount = new int[ns];
             for (int r = 0; r < n; r++) { count[species[r]]++; if (L.alive[r]) aliveCount[species[r]]++; }
-            var keep = new bool[ns];
-            for (int s = 0; s < ns; s++) keep[s] = count[s] >= minMembers || aliveCount[s] >= Math.Max(8, minMembers / 6);
-            // the biggest root species is "the starting animal"; any other kind of starting animal (the founding hunters)
-            // is a species of its own when it caught on
-            int mainRoot = -1;
-            for (int s = 0; s < ns; s++) if (spParent[s] < 0 && (mainRoot < 0 || count[s] > count[mainRoot])) mainRoot = s;
-            // fold species that never caught on into their parent; every root (a starting animal) is the shared ancestor
-            var target = new int[ns];
-            for (int s = 0; s < ns; s++)
-            {
-                int t = s;
-                while (t >= 0 && !keep[t] && spParent[t] >= 0) t = spParent[t];
-                if (spParent[t] < 0 && (t == mainRoot || !keep[t])) t = -1;
-                target[s] = t;
-            }
-            var cand = new List<int>(); for (int s = 0; s < ns; s++) if (target[s] == s) cand.Add(s);
-            cand.Sort((a, b) => count[b].CompareTo(count[a]));
-            var idx = new Dictionary<int, int> { { -1, 0 } };     // raw species -> node (slot); -1 = the ancestor
-            int nodeCount;
-            if (slots == null)
-            {
-                var kept = cand.GetRange(0, Math.Min(maxSpecies, cand.Count));
-                kept.Sort((a, b) => founder[a].CompareTo(founder[b]));
-                for (int q = 0; q < kept.Count; q++) idx[kept[q]] = q + 1;
-                nodeCount = kept.Count + 1;
-            }
-            else
-            {
-                // live: whoever was shown keeps its slot; newcomers take free slots, biggest first
-                for (int s = 0; s < ns; s++)
-                    if (slots.slotOfFounder.TryGetValue(L.ids[founder[s]], out int sl)) idx[s] = sl;
-                // a slot whose species has died out entirely can go to a newcomer (its history folds into its parent)
-                var slotAlive = new int[slots.capacity];
-                foreach (var kv in idx) if (kv.Key >= 0 && kv.Value < slotAlive.Length) slotAlive[kv.Value] += aliveCount[kv.Key];
-                var taken = new bool[slots.capacity];
-                foreach (int s in cand)
-                {
-                    if (idx.ContainsKey(s) || aliveCount[s] == 0) continue;
-                    int slot = -1;
-                    if (slots.next < slots.capacity) slot = slots.next++;
-                    else
-                        for (int q = 1; q < slots.capacity; q++)
-                            if (slotAlive[q] == 0 && !taken[q]) { slot = q; break; }
-                    if (slot < 0) break;
-                    var gone = new List<int>(); foreach (var kv in idx) if (kv.Value == slot && kv.Key >= 0) gone.Add(kv.Key);
-                    foreach (int g in gone) { idx.Remove(g); slots.slotOfFounder.Remove(L.ids[founder[g]]); }
-                    idx[s] = slot; slots.slotOfFounder[L.ids[founder[s]]] = slot; taken[slot] = true; slotAlive[slot] = aliveCount[s];
-                }
-                nodeCount = slots.capacity;
-            }
-            // re-point everything to the nearest shown species up its family line
-            var final = new int[ns];
-            for (int s = 0; s < ns; s++)
-            {
-                int t = slots == null ? target[s] : s;
-                while (t >= 0 && !idx.ContainsKey(t)) t = slots == null ? (spParent[t] >= 0 ? target[spParent[t]] : -1) : spParent[t];
-                final[s] = t;
-            }
+            var founderIds = new int[ns]; for (int s = 0; s < ns; s++) founderIds[s] = L.ids[founder[s]];
+            var idx = AssignNodes(count, aliveCount, spParent, founderIds, minMembers, maxSpecies, slots, out var final, out int nodeCount);
             nodeOfRow = new int[n];
             var rowsOf = new List<int>[nodeCount]; for (int q = 0; q < nodeCount; q++) rowsOf[q] = new List<int>();
             for (int r = 0; r < n; r++) { int nd = idx[final[species[r]]]; nodeOfRow[r] = nd; rowsOf[nd].Add(r); }
@@ -260,14 +215,7 @@ namespace EvolutionReplay.Sim
                     int fp = p >= 0 ? final[p] : -1;                 // the nearest shown species up the family line
                     par = idx.TryGetValue(fp, out int pv) ? pv : 0;
                 }
-                var med = new double[NG]; var col = new float[rows.Count];
-                for (int g = 0; g < NG; g++)
-                {
-                    for (int i = 0; i < rows.Count; i++) col[i] = L.genes[rows[i] * NG + g];
-                    Array.Sort(col);
-                    int m = col.Length;
-                    med[g] = m % 2 == 1 ? col[m / 2] : 0.5 * (col[m / 2 - 1] + (double)col[m / 2]);
-                }
+                var med = Median(L, rows);
                 var diff = new double[bins + 2];
                 foreach (int r in rows) { diff[Bin(L.born[r])] += 1; diff[Bin(L.died[r]) + 1] -= 1; }
                 var pop = new float[bins + 1]; double runSum = 0; int peak = 0;
@@ -276,6 +224,28 @@ namespace EvolutionReplay.Sim
                 if (s < 0) ancestorGenes = med;
                 outL.Add(new Sp { node = q, parentNode = par, founderId = L.ids[frow], founded = s >= 0 ? L.born[frow] : 0, peak = peak, pop = pop, genes = med, founderGenes = fg });
             }
+            Describe(outL, ancestorGenes);
+            return outL;
+        }
+
+        /// <summary>Each gene's median over some rows of a lineage.</summary>
+        static double[] Median(Lineage L, List<int> rows)
+        {
+            var med = new double[NG]; var col = new float[rows.Count];
+            if (rows.Count == 0) return med;
+            for (int g = 0; g < NG; g++)
+            {
+                for (int i = 0; i < rows.Count; i++) col[i] = L.genes[rows[i] * NG + g];
+                Array.Sort(col);
+                int m = col.Length;
+                med[g] = m % 2 == 1 ? col[m / 2] : 0.5 * (col[m / 2 - 1] + (double)col[m / 2]);
+            }
+            return med;
+        }
+
+        /// <summary>What sets each shown species apart from its parent (placeholders take the ancestor's genome).</summary>
+        static void Describe(List<Sp> outL, double[] ancestorGenes)
+        {
             var byNode = new Dictionary<int, Sp>(); foreach (var o in outL) if (!o.placeholder) byNode[o.node] = o;
             foreach (var o in outL)
             {
@@ -286,7 +256,72 @@ namespace EvolutionReplay.Sim
                 if (ch.Count == 0 && par != null) ch = DescribeChange(par.founderGenes, o.founderGenes);
                 o.change = ch.Count > 0 ? ch : new List<string> { "drifted apart" };
             }
-            return outL;
+        }
+
+        /// <summary>Which raw species are shown, and where (node or live slot): small ones fold into their parent. Returns
+        /// raw species -> node (-1 = the ancestor, node 0); final[s] is the shown species raw species s counts as.</summary>
+        static Dictionary<int, int> AssignNodes(int[] count, int[] aliveCount, List<int> spParent, int[] founderIds, int minMembers, int maxSpecies,
+                                                LiveSlots slots, out int[] final, out int nodeCount)
+        {
+            int ns = count.Length;
+            var keep = new bool[ns];
+            for (int s = 0; s < ns; s++) keep[s] = count[s] >= minMembers || aliveCount[s] >= Math.Max(8, minMembers / 6);
+            // the biggest root species is "the starting animal"; any other kind of starting animal (the founding hunters)
+            // is a species of its own when it caught on
+            int mainRoot = -1;
+            for (int s = 0; s < ns; s++) if (spParent[s] < 0 && (mainRoot < 0 || count[s] > count[mainRoot])) mainRoot = s;
+            // fold species that never caught on into their parent; every root (a starting animal) is the shared ancestor
+            var target = new int[ns];
+            for (int s = 0; s < ns; s++)
+            {
+                int t = s;
+                while (t >= 0 && !keep[t] && spParent[t] >= 0) t = spParent[t];
+                if (spParent[t] < 0 && (t == mainRoot || !keep[t])) t = -1;
+                target[s] = t;
+            }
+            var cand = new List<int>(); for (int s = 0; s < ns; s++) if (target[s] == s) cand.Add(s);
+            cand.Sort((a, b) => count[b].CompareTo(count[a]));
+            var idx = new Dictionary<int, int> { { -1, 0 } };     // raw species -> node (slot); -1 = the ancestor
+            if (slots == null)
+            {
+                var kept = cand.GetRange(0, Math.Min(maxSpecies, cand.Count));
+                kept.Sort((a, b) => founderIds[a].CompareTo(founderIds[b]));
+                for (int q = 0; q < kept.Count; q++) idx[kept[q]] = q + 1;
+                nodeCount = kept.Count + 1;
+            }
+            else
+            {
+                // live: whoever was shown keeps its slot; newcomers take free slots, biggest first
+                for (int s = 0; s < ns; s++)
+                    if (slots.slotOfFounder.TryGetValue(founderIds[s], out int sl)) idx[s] = sl;
+                // a slot whose species has died out entirely can go to a newcomer (its history folds into its parent)
+                var slotAlive = new int[slots.capacity];
+                foreach (var kv in idx) if (kv.Key >= 0 && kv.Value < slotAlive.Length) slotAlive[kv.Value] += aliveCount[kv.Key];
+                var taken = new bool[slots.capacity];
+                foreach (int s in cand)
+                {
+                    if (idx.ContainsKey(s) || aliveCount[s] == 0) continue;
+                    int slot = -1;
+                    if (slots.next < slots.capacity) slot = slots.next++;
+                    else
+                        for (int q = 1; q < slots.capacity; q++)
+                            if (slotAlive[q] == 0 && !taken[q]) { slot = q; break; }
+                    if (slot < 0) break;
+                    var gone = new List<int>(); foreach (var kv in idx) if (kv.Value == slot && kv.Key >= 0) gone.Add(kv.Key);
+                    foreach (int g in gone) { idx.Remove(g); slots.slotOfFounder.Remove(founderIds[g]); }
+                    idx[s] = slot; slots.slotOfFounder[founderIds[s]] = slot; taken[slot] = true; slotAlive[slot] = aliveCount[s];
+                }
+                nodeCount = slots.capacity;
+            }
+            // re-point everything to the nearest shown species up its family line
+            final = new int[ns];
+            for (int s = 0; s < ns; s++)
+            {
+                int t = slots == null ? target[s] : s;
+                while (t >= 0 && !idx.ContainsKey(t)) t = slots == null ? (spParent[t] >= 0 ? target[spParent[t]] : -1) : spParent[t];
+                final[s] = t;
+            }
+            return idx;
         }
 
         static readonly Dictionary<string, string> Nice = new Dictionary<string, string> {
@@ -327,14 +362,72 @@ namespace EvolutionReplay.Sim
 
         static string Roman(int n) => n switch { 2 => "II", 3 => "III", 4 => "IV", 5 => "V", 6 => "VI", 7 => "VII", 8 => "VIII", 9 => "IX", _ => n.ToString() };
 
-        public static string AlienName(int seed)
+        public static string AlienName(int seed) => AlienName(seed, null);
+
+        // sound flavours: syllables (start, end) that suit a kind of animal; the name leans on them, never wholly
+        static readonly (string[] a, string[] b)[] FLAVOUR =
+        {
+            (new[] { "kr", "grak", "vor", "thrax", "drak", "skar", "gor", "zug", "rak", "kesh" }, new[] { "ax", "ok", "orr", "ek", "uk", "ag" }),   // 0 hunter
+            (new[] { "mel", "lu", "fen", "sil", "ola", "mi", "pel", "wen", "lo", "bel" },        new[] { "ia", "ae", "ul", "eel", "ine", "ow" }),  // 1 grazer
+            (new[] { "sel", "nyx", "ul", "mar", "qua", "lir", "ssa", "oo", "nau", "wal" },       new[] { "ith", "ura", "oon", "ess", "ys", "ule" }), // 2 water
+            (new[] { "syl", "ae", "ira", "zeph", "vee", "ili", "aer", "fi", "wisp", "lae" },     new[] { "ia", "is", "ys", "ae", "iel", "ee" }),   // 3 air
+            (new[] { "brak", "tor", "gron", "dur", "kal", "rok", "bol", "grum", "dun", "hak" },  new[] { "um", "ox", "orr", "ag", "olk", "ond" }), // 4 armour
+            (new[] { "zil", "xi", "vex", "ssi", "nyx", "qix", "zyr", "hiss", "vy", "sz" },       new[] { "ix", "yx", "esh", "iss", "yr", "ex" }),  // 5 venom / glow
+            (new[] { "dig", "mur", "tun", "gru", "mol", "bur", "dro", "rum", "nok", "pud" },     new[] { "ump", "un", "ow", "ugg", "ot", "oth" }), // 6 burrow / dirt
+        };
+
+        /// <summary>An alien species name from a seed. With genes (the founder's), the sounds lean toward what it is: harsh
+        /// for hunters, soft for grazers, liquid for swimmers, airy for fliers, heavy for the armoured, hissing for the
+        /// venomous, earthy for diggers; big animals get longer names, tiny ones shorter. Same seed + genes, same name.</summary>
+        public static string AlienName(int seed, double[] g)
         {
             var r = new SimRng(seed + 7);
-            int n = r.Integers(1, 3);
+            int n = r.Integers(1, 3);                                  // syllables before the ending
+            int fl = -1; double lean = 0;
+            if (g != null && g.Length > 0)
+            {
+                double Gx(string k) => G.TryGetValue(k, out int i) && i < g.Length ? g[i] : 0;
+                double diet = Gx("diet");
+                var score = new double[FLAVOUR.Length];
+                score[0] = (diet - 0.5) * 2.0 + Gx("claws") * 0.3;
+                score[1] = (0.5 - diet) * 2.0 + Gx("leaf") * 0.3;
+                score[2] = Math.Max(Gx("fins"), Math.Max(Gx("filter"), Gx("tentacles") * 0.8));
+                score[3] = Math.Max(Gx("wings"), Gx("gas_sac"));
+                score[4] = Math.Max(Gx("shell"), Math.Max(Gx("spikes"), Gx("horns")));
+                score[5] = Math.Max(Gx("venom"), Math.Max(Gx("poison_skin"), Gx("glow") * 0.8));
+                score[6] = Math.Max(Gx("dig_claws"), Gx("roots") * 0.8);
+                for (int f = 0; f < score.Length; f++) if (score[f] > lean) { lean = score[f]; fl = f; }
+                if (lean < 0.35) fl = -1;                              // nothing stands out: a plain alien name
+                double size = Gx("size");
+                if (size > 1.6) n = Math.Min(3, n + 1); else if (size < 0.7) n = 1;
+            }
+            // each syllable comes from the flavour pool most of the time (more, the stronger the trait), else the general one
+            double p = fl < 0 ? 0 : Math.Min(0.75, 0.4 + 0.3 * lean);
             var s = new StringBuilder();
-            for (int i = 0; i < n; i++) s.Append(SYL_A[r.Integers(SYL_A.Length)]);
-            s.Append(SYL_B[r.Integers(SYL_B.Length)]);
+            string last = null;
+            string Pick(string[] own, string[] plain)
+            {   // never the same syllable twice running
+                string x;
+                do x = r.Random() < p ? own[r.Integers(own.Length)] : plain[r.Integers(plain.Length)]; while (x == last);
+                return last = x;
+            }
+            for (int i = 0; i < n || s.Length < 3; i++) Join(s, Pick(fl < 0 ? SYL_A : FLAVOUR[fl].a, SYL_A));   // (at least 3 letters before the ending)
+            Join(s, Pick(fl < 0 ? SYL_B : FLAVOUR[fl].b, SYL_B));
             return char.ToUpperInvariant(s[0]) + s.ToString(1, s.Length - 1);
+        }
+
+        /// <summary>Append a syllable, smoothing the seam: no letter three times running, and past the first
+        /// letters no three vowels or three consonants in a row (the extra one is dropped).</summary>
+        static void Join(StringBuilder s, string syl)
+        {
+            static bool V(char c) => "aeiouy".IndexOf(c) >= 0;
+            foreach (char c in syl)
+            {
+                int L = s.Length;
+                if (L > 0 && s[L - 1] == c && L >= 2 && s[L - 2] == c) continue;           // no triple letters
+                if (L >= 2 && V(s[L - 1]) == V(c) && V(s[L - 2]) == V(c) && L > 2) continue; // no runs of three
+                s.Append(c);
+            }
         }
 
         public static string CommonName(double[] g)
@@ -371,6 +464,31 @@ namespace EvolutionReplay.Sim
             return string.Join(" ", parts);
         }
 
+        /// <summary>The shown species as the replay sees them: named by what they look like, coloured by their genes.</summary>
+        static List<SpeciesInfo> Infos(List<Sp> sp)
+        {
+            var used = new HashSet<string>();
+            var list = new List<SpeciesInfo>();
+            foreach (var o in sp)
+            {
+                // a species has an alien name (from its founder's id, its sounds nudged by the founder's genes, so it holds
+                // still as the species drifts) and a description (CommonName, what it looks like now); the player may
+                // rename their own kind (EvoPossession)
+                o.common = o.placeholder ? "" : CommonName(o.genes);
+                string nm = o.placeholder ? "" : AlienName(o.founderId, o.founderGenes ?? o.genes), bare = nm;
+                for (int q = 2; nm.Length > 0 && used.Contains(nm); q++) nm = bare + " " + Roman(q);
+                used.Add(nm); o.alien = nm;
+                byte C(int gi) => (byte)(255 * Math.Min(1, Math.Max(0, o.genes[gi])));
+                var info = new SpeciesInfo { index = o.node, name = o.alien, autoName = o.alien, common = o.common, peak = o.peak, founded = o.founded, pop = o.pop,
+                                             seed = o.placeholder ? o.node * 977 : o.founderId, parent = o.placeholder ? -1 : o.parentNode ?? -1,
+                                             colour = o.placeholder ? new Color(0.5f, 0.5f, 0.5f) : (Color)new Color32(C(12), C(13), C(14), 255),
+                                             founderGenes = Array.ConvertAll(o.genes, v => (float)Math.Round(v, 4)) };
+                info.change.AddRange(o.change);
+                list.Add(info);
+            }
+            return list;
+        }
+
         // ---------------------------------------------------------------- the analysis
         /// <summary>Species, genome curves and life records for a run. lineageBytes / aliveRecords: a consistent cut of a
         /// run still in progress (from SimRun.Flush); by default the files on disk are read whole.</summary>
@@ -384,23 +502,7 @@ namespace EvolutionReplay.Sim
             if (slots != null) slots.capacity = Math.Max(slots.capacity, maxSpecies + 1);
             var sp = FindSpecies(L, minMembers, maxSpecies, slots, out var nodeOfRow, run, ngr);
             log?.Invoke($"{L.n:N0} animals -> {sp.FindAll(o => !o.placeholder).Count} species shown (min {minMembers} members each)");
-            var used = new HashSet<string>();
-            var res = new Result { species = new List<SpeciesInfo>(), end = L.end, animals = L.n };
-            foreach (var o in sp)
-            {
-                // species go by what they look like (CommonName); only the player names a species (their own: EvoPossession)
-                o.common = o.placeholder ? "" : CommonName(o.genes);
-                string nm = o.common, bare = nm;
-                for (int q = 2; nm.Length > 0 && used.Contains(nm); q++) nm = bare + " " + Roman(q);
-                used.Add(nm); o.alien = nm;
-                byte C(int gi) => (byte)(255 * Math.Min(1, Math.Max(0, o.genes[gi])));
-                var info = new SpeciesInfo { index = o.node, name = o.alien, common = o.common, peak = o.peak, founded = o.founded, pop = o.pop,
-                                             seed = o.placeholder ? o.node * 977 : o.founderId, parent = o.placeholder ? -1 : o.parentNode ?? -1,
-                                             colour = o.placeholder ? new Color(0.5f, 0.5f, 0.5f) : (Color)new Color32(C(12), C(13), C(14), 255),
-                                             founderGenes = Array.ConvertAll(o.genes, v => (float)Math.Round(v, 4)) };
-                info.change.AddRange(o.change);
-                res.species.Add(info);
-            }
+            var res = new Result { species = Infos(sp), end = L.end, animals = L.n };
             // species of every animal, by id (255 = unknown)
             int maxId = L.n > 0 ? L.ids[L.n - 1] : 0;
             res.speciesOf = new byte[maxId + 1]; for (int i = 0; i < res.speciesOf.Length; i++) res.speciesOf[i] = 255;

@@ -2,13 +2,14 @@
 // a fine grid over the cube map wherever a river reaches), so where they meet, bend back or run side by side there is
 // one surface: nothing overlaps. Each corner says how the water is there; this shader decides the look from it:
 //   normal (not a normal): x how far downstream, continuous through junctions (streaks scroll along it, the way the
-//        water level falls), y across from the nearest river's centre line
+//        water level falls), y across from the centre lines of the rivers near (blended, so it runs on through junctions)
 //   uv0: x distance from the nearest open water of any river (< 0 in it), y that river's open radius, z where the water
 //        ends past the open water (the flat bed's edge), w opacity (fading in at a source, out at a dead end or a lake)
 //   uv1: x slope (drop per unit), y foam below a fall, z slope over the stretch around (rapids), w distance from a spring
-// Deep down the middle, shallows over the flat bed to the banks, streaks carried along the flow, white water in rapids
-// and down falls, a lace of foam along the banks, a spring boiling up with rings spreading from it. Same light as the
-// lake water (Evolution/Water); foam drawn crisp, as the sea's surf is.
+// Deep teal down the middle, turquoise over the clear shallows, ending at a waterline a little way up the flat bed (the
+// rest of the bed shows as wet sand), streaks carried along the flow, white water in rapids and down falls, foam along
+// the waterline in the sea's surf style, a spring boiling up with rings spreading from it. Lit, foamed and frozen as
+// the lake water is (EvoWaterStyle.hlsl).
 Shader "Evolution/River"
 {
     Properties
@@ -17,6 +18,9 @@ Shader "Evolution/River"
         _Deep ("Deep colour (palette 39)", Color) = (0.043, 0.369, 0.396, 1)
         _Foam ("Foam colour (palette 8)", Color) = (0.86, 0.93, 0.92, 1)
         _Opacity ("Opacity", Range(0, 1)) = 0.8
+        _ShallowOpacity ("Shallows opacity", Range(0, 1)) = 0.42
+        _Shore ("Shallows reach past the open water", Range(0, 4)) = 1.1
+        _Lace ("Bank foam (surf lines)", Range(0, 1)) = 1
         _Flow ("Flow speed", Range(0, 4)) = 1.2
         _SlowSpeed ("Slow water speed", Range(0, 5)) = 0.7
         _MedSpeed ("Rapids speed", Range(0, 10)) = 2.4
@@ -50,12 +54,13 @@ Shader "Evolution/River"
             #include "EvoCurve.hlsl"
             #include "EvoClimate.hlsl"
             #include "EvoStyle.hlsl"
+            #include "EvoWaterStyle.hlsl"
 
             CBUFFER_START(UnityPerMaterial)
                 half4 _Shallow;
                 half4 _Deep;
                 half4 _Foam;
-                half _Opacity;
+                half _Opacity, _ShallowOpacity, _Shore, _Lace;
                 half _Flow, _SlowSpeed, _MedSpeed, _DropSpeed, _RapidSlope, _DropSlope;
             CBUFFER_END
             float _EvoRiverDebug;                // 1: tint by kind (r spring, g rapids, b falls); 2: coverage (pink open water, yellow shallows)
@@ -77,31 +82,6 @@ Shader "Evolution/River"
                 float fogFactor : TEXCOORD4;
             };
 
-            float Hash21(float2 p)
-            {
-                p = frac(p * float2(123.34, 456.21));
-                p += dot(p, p + 45.32);
-                return frac(p.x * p.y);
-            }
-
-            // 1 where v < edge, 0 beyond, with a one-pixel soft edge (crisp cartoon shapes at any distance)
-            float Crisp(float v, float edge) { float w = max(fwidth(v), 1e-4); return saturate((edge - v) / w + 0.5); }
-
-            float Noise(float2 p)
-            {
-                float2 i = floor(p), f = frac(p);
-                f = f * f * (3 - 2 * f);
-                float a = Hash21(i), b = Hash21(i + float2(1, 0)), c = Hash21(i + float2(0, 1)), d = Hash21(i + float2(1, 1));
-                return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
-            }
-
-            // a 2D coordinate anywhere on the planet (the dominant plane of the position)
-            float2 Plane(float3 p)
-            {
-                float3 a = abs(p);
-                return a.x > a.y && a.x > a.z ? p.yz : a.y > a.z ? p.xz : p.xy;
-            }
-
             // how much of each kind of water: x slow, y rapids, z falls
             float3 Kinds(float slope, float slopeWide)
             {
@@ -114,7 +94,7 @@ Shader "Evolution/River"
             {
                 Varyings o;
                 float3 p = TransformObjectToWorld(v.positionOS.xyz);
-                float3 up = _EvoPlanetR > 0 ? normalize(p) : float3(0, 1, 0);
+                float3 up = EvoUp(p);
                 float t = _Time.y;
                 float3 k = Kinds(v.uv1.x, v.uv1.z);
                 // small ripples running downstream (none at the edges, so the banks stay put); choppy standing waves in rapids
@@ -142,90 +122,106 @@ Shader "Evolution/River"
                 float slope = i.uv1.x, foamV = i.uv1.y, spD = i.uv1.w;
                 float t = _Time.y;
                 float3 k = Kinds(slope, i.uv1.z);
-                float3 up = _EvoPlanetR > 0 ? normalize(i.positionWS) : float3(0, 1, 0);
+                float3 pw = i.positionWS;
+                float3 up = EvoUp(pw);
                 float inWater = 1 - smoothstep(-0.15 * rr, 0, dU);    // the open channel (not the shallows)
+                float wD = fwidth(dU);                              // dU across a pixel
+
+                // the waterline: a little way out over the flat bed (further for a wider river), wandering so it doesn't
+                // follow the mesh, and always short of where the bed rises into the bank. (The water used to run on over
+                // the whole bed, half see-through over pale sand: a wide milky band down both sides of every river.)
+                float shoreN = EvoNoise3(pw * 0.35) * 0.7 + EvoNoise3(pw * 1.1 + 17.3) * 0.3;
+                float wl = min(_Shore + 0.3 * rr + (shoreN - 0.5) * 0.9, shelfW - 0.4);
+                float dW = dU - wl;                                 // < 0 in the water
+                float inside = Crisp(dW, 0, wD);
 
                 float s = i.sx.x, xm = i.sx.y;                      // downstream, across (units)
-                float2 q = Plane(i.positionWS);
 
                 // slow: lazy streaks drifting downstream (pools and gentle runs)
                 float2 fs = float2(xm * 1.1, (s - t * _SlowSpeed * _Flow) * 0.22);
-                float n1 = Noise(fs), n2 = Noise(fs * float2(2.3, 2.1) + 7.1);
-                float slowN = n1 * 0.65 + n2 * 0.35;
+                float slowN = EvoNoise2(fs) * 0.65 + EvoNoise2(fs * float2(2.3, 2.1) + 7.1) * 0.35;
                 // rapids: tighter, quicker streaks with whitecaps breaking mid-channel
                 float2 fm = float2(xm * 1.9, (s - t * _MedSpeed * _Flow) * 0.5);
-                float medN = Noise(fm) * 0.6 + Noise(fm * float2(2.2, 2.6) + 3.3) * 0.4;
-                float medFoam = Crisp(-medN, -0.68) * Crisp(dU, -0.3 * rr) * 0.9;
+                float medN = EvoNoise2(fm) * 0.6 + EvoNoise2(fm * float2(2.2, 2.6) + 3.3) * 0.4;
+                float medFoam = Crisp(-medN, -0.68) * Crisp(dU, -0.3 * rr, wD) * 0.9;
                 // falls: long threads of water pouring down, white with clear water between
                 float2 fd = float2(xm * 3.4, (s - t * _DropSpeed * _Flow) * 0.1);
-                float dropN = Noise(fd) * 0.6 + Noise(fd * float2(1.7, 1.3) + 11.7) * 0.4;
+                float dropN = EvoNoise2(fd) * 0.6 + EvoNoise2(fd * float2(1.7, 1.3) + 11.7) * 0.4;
                 float dropFoam = Crisp(-dropN, -0.56) * 0.95;
                 // the pool below a fall: bubbly patches drifting off slowly
                 float2 fp = float2(xm * 1.5, (s - t * _SlowSpeed * _Flow * 0.6) * 0.6);
-                float poolFoam = Crisp(-(Noise(fp) * 0.7 + Noise(fp * 2.7 + 5.1) * 0.3), -(0.78 - 0.22 * foamV)) * Crisp(-foamV, -0.08) * (1 - k.z);
+                float poolFoam = Crisp(-(EvoNoise2(fp) * 0.7 + EvoNoise2(fp * 2.7 + 5.1) * 0.3), -(0.78 - 0.22 * foamV)) * Crisp(-foamV, -0.08) * (1 - k.z);
                 float streak = slowN * k.x + medN * k.y + dropN * k.z;
 
                 // low poly: a flat normal per triangle, nudged by the streaks so the light glints along the flow
-                float3 n = normalize(cross(ddy(i.positionWS), ddx(i.positionWS)));
+                float3 n = normalize(cross(ddy(pw), ddx(pw)));
                 if (dot(n, up) < 0) n = -n;
-                n = normalize(lerp(n, up, 0.25) + (streak - 0.5) * 0.25 * normalize(cross(up, ddx(i.positionWS) + 1e-5)));
-                float3 viewDir = normalize(_WorldSpaceCameraPos - i.positionWS);
-                Light light = GetMainLight(TransformWorldToShadowCoord(i.positionWS));
-                half shadow = lerp(0.45, 1.0, light.shadowAttenuation);
+                n = normalize(lerp(n, up, 0.25) + (streak - 0.5) * 0.25 * normalize(cross(up, ddx(pw) + 1e-5)));
+                float3 viewDir = normalize(_WorldSpaceCameraPos - pw);
+                Light light = GetMainLight(TransformWorldToShadowCoord(pw));
+                half shadow = EvoWaterShadow(light, pw);
                 half fres = pow(1 - saturate(dot(n, viewDir)), 4);
 
-                // deep down the open water, shallower over the flat bed; shaded as the lakes are
-                float depth = 1 - smoothstep(-0.7 * rr, 0.05 * rr, dU);
-                half3 water = lerp(_Shallow.rgb, _Deep.rgb, (0.55 + 0.45 * saturate(1 - fres * 2)) * lerp(0.7, 1.0, depth));
+                // coloured by depth as the lake is (turquoise by its shore, darker out over the deep): teal down the
+                // channel, turquoise over the shallows; the shallows reflect less of the sky, so the bed shows through
+                float deep = smoothstep(-0.1 * rr, -0.9 * rr, dU);
+                half3 base = lerp(_Shallow.rgb, _Deep.rgb, 0.5 + 0.5 * saturate(1 - fres * 2));
+                half3 water = lerp(lerp(_Shallow.rgb, base, 0.25), lerp(base, _Deep.rgb, 0.5), deep);
+                half3 color = EvoWaterShade(water, pw, n, light, shadow, fres, lerp(0.3, 1.0, inWater))
+                            + EvoWaterGlint(n, viewDir, light, shadow) * (0.5 + streak);
 
-                // white water: whitecaps in rapids, the falls, the pool below, and a lace of foam along the banks (where the
-                // open water meets the shelf: one surface for all the rivers, so never across a junction)
-                // (a steady pattern: flowing, its two phases crossed into a hatch along the thin band)
-                float laceN = Noise(q * 0.45 + 5.3) * 0.7 + Noise(q * 1.1 + 9.1) * 0.3;
-                float bankFoam = Crisp(-dU, 0.16 * rr) * Crisp(dU, 0.35) * Crisp(-laceN, -0.5) * (0.7 + 0.3 * k.y);
+                // bank foam in the sea's surf style (Evolution/Water): a solid band hugging the waterline that laps in and
+                // out along the bank, and thin lines out from it, parallel to the bank, broken into dashes and thinning
+                // toward the channel, edging in to the bank as the sea's roll in to the beach. The dashes are laid out
+                // along the flow (downstream distance, continuous through junctions) and drift downstream with it.
+                // (They used to sit at the open channel's edge, out in the middle of the visible water, in dashes cut from
+                // a per-cube-face plane: seams across the planet, and sub-pixel dashes flickering in the distance.)
+                float dIn = -dW;                                   // into the water from the waterline
+                float wB = wD;
+                float side = xm >= 0 ? 0 : 17.3;                   // each bank its own dashes
+                float swash = sin(t * 0.85 + s * 0.3 + side) * 0.5 + 0.5;
+                float band = Crisp(dIn, 0.1 + 0.14 * swash, wB) * Crisp(-dIn, 0.05, wB);
+                float ph = dIn * 0.8 + t * 0.25;                   // lines move bankward
+                float lineV = abs(frac(ph) - 0.5) / 0.5;           // distance from the line (a line every 1.25 units)
+                float halfW = lerp(0.2, 0.07, saturate((dIn - 0.4) / 2.0));
+                float dashN = EvoNoise2(float2((s - t * _SlowSpeed * _Flow * 0.5) * 0.3, side + floor(ph) * 3.7)) * 0.7
+                            + EvoNoise3(pw * 0.6) * 0.3;
+                float lines = CrispLine(lineV, halfW, wB * 1.6) * Crisp(-dashN, -0.42) * Crisp(-dIn, -0.35, wB) * Crisp(dIn, wl + 0.4 * rr, wB);
+                float lace = max(band, lines) * _Lace * (0.75 + 0.25 * k.y);
                 // a spring: the water boils up at its head (churning white), rings spread out over its pool and fade
                 float bubbles = 0;
                 if (spD < 5)
                 {
-                    float boilN = Noise(q * 2.6 + float2(t * 0.9, -t * 1.3)) * 0.6 + Noise(q * 5.3 - t * 1.7) * 0.4;
+                    float boilN = EvoNoise3(pw * 2.6 + up * t * 1.1) * 0.6 + EvoNoise3(pw * 5.3 - up * t * 1.7 + 3.7) * 0.4;
                     float boil = Crisp(-boilN, -0.5) * Crisp(spD, 0.9);
                     float wave = frac(spD * 0.9 - t * 0.55);                     // rings, ~1.1 apart, moving outward
-                    float ring = Crisp(abs(wave - 0.5), 0.05) * Crisp(spD, 3.5) * Crisp(-spD, -0.8);
+                    float ring = CrispLine(abs(wave - 0.5), 0.05, fwidth(spD) * 0.9) * Crisp(spD, 3.5) * Crisp(-spD, -0.8);
                     bubbles = saturate(boil + ring * 0.45) * (1 - smoothstep(-0.2, 0.5, dU));   // on its pool's open water only
                 }
-                float foam = saturate(medFoam * k.y + dropFoam * k.z * inWater + poolFoam * inWater + bankFoam + bubbles);
+                float foam = saturate(medFoam * k.y + dropFoam * k.z * inWater + poolFoam * inWater + lace + bubbles);
+                color = lerp(color, EvoFoamColor(_Foam.rgb, up, light, shadow), foam);
 
-                half3 color = water * (light.color * saturate(dot(n, light.direction)) * 0.6 * shadow + _EvoSkyAmbient.rgb)
-                            + _EvoSkyAmbient.rgb * fres * 1.2
-                            + EvoGlowLight(i.positionWS, n) * (0.35 + fres);
-                half3 hv = normalize(light.direction + viewDir);
-                color += light.color * pow(saturate(dot(n, hv)), 140) * 0.9 * shadow * (0.5 + streak);
-                half3 foamCol = _Foam.rgb * (light.color * (0.55 + 0.45 * saturate(dot(up, light.direction))) * shadow + _EvoSkyAmbient.rgb * 1.2);
-                color = lerp(color, foamCol, foam);
-
-                // solid water over the whole flat bed, fading out only in its last 1.5 units before the bank rises
-                float edge = 1 - smoothstep(max(0, shelfW - 1.5), shelfW, dU);
-                half alpha = saturate(_Opacity + 0.1 * depth + fres * 0.25) * lerp(0.6, 1, 1 - smoothstep(-0.5 * rr, 0, dU));
+                // near solid down the channel (as the lake is), clear over the shallows, ending at the waterline
+                half alpha = lerp(saturate(_ShallowOpacity + fres * 0.2), saturate(_Opacity + 0.1 * deep + fres * 0.25), smoothstep(0.8, -0.3 * rr, dU));
                 alpha = lerp(alpha, 0.9, k.z * inWater);             // a fall is a solid sheet of water
-                alpha = max(alpha, foam * 0.95) * edge * fade;
+                alpha = max(alpha, foam * 0.95) * inside * fade;
 
                 if (_EvoPlanetR > 0)
                 {
                     // frozen where it is cold enough (still water freezes first; fast water stays open a little longer)
-                    float ice = smoothstep(0.13, 0.06, EvoTemperature(i.positionWS)) * (1 - saturate(slope * 2) * 0.6);
-                    half3 iceCol = light.color * saturate(dot(up, light.direction)) * shadow + _EvoSkyAmbient.rgb * 1.4;
-                    color = lerp(color, iceCol, ice);
-                    alpha = lerp(alpha, edge * fade, ice);
+                    float ice = smoothstep(0.13, 0.06, EvoTemperature(pw)) * (1 - saturate(slope * 2) * 0.6);
+                    color = lerp(color, EvoIceColor(pw, up, viewDir, light, shadow), ice);
+                    alpha = lerp(alpha, inside * fade, ice);
                 }
                 if (_EvoRiverDebug > 1.5)
                 {
-                    if (edge * fade < 0.02) discard;
+                    if (inside * fade < 0.02) discard;
                     return half4(dU < 0 ? half3(1, 0, 1) : half3(1, 1, 0), 1);
                 }
                 if (_EvoRiverDebug > 0.5)
                 {
                     color = lerp(color, half3(1 - smoothstep(1.5, 6.0, spD), k.y, k.z), 0.85);
-                    alpha = max(alpha, 0.9 * edge);
+                    alpha = max(alpha, 0.9 * inside);
                 }
                 return half4(MixFog(EvoStylize(color), i.fogFactor), alpha);
             }

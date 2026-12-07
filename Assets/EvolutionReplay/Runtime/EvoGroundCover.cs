@@ -16,9 +16,11 @@ namespace EvolutionReplay
     /// stripped plants, bones and darkened earth at fresh kills and a ring of mushrooms there later, mounds where
     /// diggers burrow, seedlings sprouting along the routes animals carry seeds on.
     ///
-    /// Placed on a fine cube-map lattice (fixed on the planet, so nothing pops or shuffles as the camera moves); thins
-    /// out and shrinks toward the edge instead of stopping at a line.</summary>
-    public sealed class EvoGroundCover
+    /// Placed on a fine cube-map lattice (fixed on the planet, so nothing pops or shuffles as the camera moves), built in
+    /// tiles that are kept while the camera stays near (a few rebuilt each frame, those in view first). What is drawn
+    /// reaches out from the camera, not from the point it looks at, so the ground just in front of the lens is never
+    /// bare; it thins out and shrinks with distance instead of stopping at a line, and tiles out of view are skipped.</summary>
+    public sealed partial class EvoGroundCover
     {
         enum P
         {
@@ -30,6 +32,7 @@ namespace EvolutionReplay
             Shells, Driftwood, DuneGrass,                                                                  // beaches
             SnowRock, IceShards, FrostTuft,                                                                // snow
             Bedding, Eggshell, Down,                                                                       // a nesting ground
+            Kelp, SeaGrass, SeaFan, Anemone,                                                               // under the water
             Count
         }
         /// <summary>Things that lie on the ground (stones, wood, litter, bones, shells, crystals, bedding): turned to the
@@ -56,7 +59,8 @@ namespace EvolutionReplay
             return false;
         }
 
-        static bool Sways(P p) => p <= P.Reeds || p == P.Sprout || p == P.TallGrass || p == P.Dandelion || p == P.Tussock || p == P.DuneGrass;
+        static bool Sways(P p) => p <= P.Reeds || p == P.Sprout || p == P.TallGrass || p == P.Dandelion || p == P.Tussock || p == P.DuneGrass
+                                  || p == P.Kelp || p == P.SeaGrass || p == P.Anemone;
         static bool Shadows(P p) => p == P.Stone || p == P.Log || p == P.Crystals || p == P.Mound || p == P.Bones || p == P.Ore || p == P.Shrub || p == P.Branch
                                     || p == P.Driftwood || p == P.SnowRock || p == P.IceShards;
 
@@ -120,7 +124,7 @@ namespace EvolutionReplay
                 }
                 protos[(int)P.MushroomRing] = mb.ToMesh("Evo Cover Mushroom Ring");
             }
-            builtFace = -1;                                                   // rebuild with them
+            tiles.Clear(); gatheredR = -1f;                                   // rebuild with them
         }
 
         // climate tints for grass (palette entries; the parts keep their painted light and shade)
@@ -128,12 +132,17 @@ namespace EvolutionReplay
                               StubbleCol = EvoPalette.Get(25), ShrubCol = EvoPalette.Get(30),
                               TussockCol = EvoPalette.Get(37), DuneCol = EvoPalette.Get(38);
 
-        /// <summary>Two variants of a kind alternate by where they stand.</summary>
+        /// <summary>Into the tile being built. Two variants of a kind alternate by where they stand.</summary>
         void Add(P kind, Matrix4x4 m)
         {
             int k = (int)kind;
+            if (taken.Count > 0 && Pickable(kind) && taken.Contains(SpotKey(m.GetColumn(3)))) return;   // picked up by the player
             bool alt = protos2[k] != null && (Mathf.FloorToInt(m.m03 * 7.3f + m.m13 * 3.1f + m.m23 * 5.7f) & 1) == 1;
-            (alt ? lists2 : lists)[k].Add(m);
+            int slot = k * 2 + (alt ? 1 : 0);
+            var t = building;
+            (t.mats[slot] ??= new List<Matrix4x4>(32)).Add(m);
+            (t.ranks[slot] ??= new List<float>(32)).Add(buildRank);
+            t.count++;
         }
         bool Has(P kind) => protos[(int)kind] != null;
 
@@ -141,24 +150,48 @@ namespace EvolutionReplay
         readonly EvoWorld world;
         public readonly EvoGroundMemory memory;
         readonly Mesh[] protos = new Mesh[(int)P.Count], protos2 = new Mesh[(int)P.Count];
-        readonly List<Matrix4x4>[] lists = new List<Matrix4x4>[(int)P.Count], lists2 = new List<Matrix4x4>[(int)P.Count];
         readonly RenderParams[] rps = new RenderParams[(int)P.Count];
         static readonly Matrix4x4[] buf = new Matrix4x4[1023];
 
-        public float minRadius = 24f, maxRadius = 42f;   // the patch grows as the camera pulls back
-        public float showBelow = 110f;                    // camera distance under which it is drawn
-        public float density = 1f;                        // 0..1: share of the lattice cells used
+        public float minReach = 45f;                      // drawn out to this far from the camera at least,
+        public float reachPast = 28f;                     // and this far past the point the camera looks at
+        public float maxReach = 130f;
+        public float showBelow = 110f;                    // camera distance (to its target) under which it is drawn; fades out above 3/4 of it
+        public float density = 1f;                        // 0..1: share of the lattice cells used (read when a tile is built)
+        public float buildBudgetMs = 1.5f;                // tile building per frame (more when the view is bare)
+        /// <summary>Build every tile in view at once (stills: nothing half-built in the picture).</summary>
+        public bool synchronous;
         const int N = 560;                                // lattice cells per cube-face edge (about 0.9 units)
-        int builtFace = -1, builtI, builtJ;
-        float builtRadius, builtTick = float.NegativeInfinity;
-        readonly List<Vector3> trees = new List<Vector3>(), grazed = new List<Vector3>();
+        const int TileCells = 16, Tiles = N / TileCells;  // a tile: 16 x 16 cells (about 14 m)
+        const float StaleTicks = 400f;                    // the floor changes with the sim (trails, kills, grazing)
+
+        sealed class Tile
+        {
+            public int key, face, ti, tj, count, used = -1;
+            public readonly List<Matrix4x4>[] mats = new List<Matrix4x4>[(int)P.Count * 2];   // [kind * 2 + variant]
+            public readonly List<float>[] ranks = new List<float>[(int)P.Count * 2];          // 0..1: thinned away above the keep share
+            public Vector3 centre; public float radius;
+            public bool built; public float builtTick = float.NegativeInfinity;
+            // this frame
+            public float dNear, dFar; public bool vis;
+        }
+        readonly Dictionary<int, Tile> tiles = new Dictionary<int, Tile>();
+        readonly List<int> wanted = new List<int>();
+        readonly HashSet<int> wantedSet = new HashSet<int>();
+        readonly List<Tile> drawList = new List<Tile>(), buildList = new List<Tile>();
+        Vector3 wantedFoot; float wantedReach = -1f;
+        Tile building; float buildRank;
+        int frameNo;
+        readonly System.Diagnostics.Stopwatch watch = new System.Diagnostics.Stopwatch();
+        // what the sim is doing round the camera (Gather), and the part of it near the tile being built
+        readonly List<Vector3> trees = new List<Vector3>(), grazed = new List<Vector3>(), tileTrees = new List<Vector3>(), tileGrazed = new List<Vector3>();
         readonly List<(Vector3 p, float age)> kills = new List<(Vector3, float)>();
+        Vector3 gatheredAt; float gatheredR = -1f, gatheredTick = float.NegativeInfinity;
 
         public EvoGroundCover(ReplayData data, EvoWorld world, Material mat)
         {
             this.data = data; this.world = world;
             memory = new EvoGroundMemory(data);
-            for (int k = 0; k < lists.Length; k++) { lists[k] = new List<Matrix4x4>(1024); lists2[k] = new List<Matrix4x4>(256); }
             var rng = new System.Random(4242);
             var blade = Prim.Cone(4).Smooth();
             var stalk = Prim.Cylinder(3);
@@ -306,6 +339,77 @@ namespace EvolutionReplay
                            EvoPalette.Get(42), rng, 0.05f);
                 protos[(int)P.Algae] = mb.ToMesh("Evo Cover Algae");
             }
+            // ---- under the water: fixed scenery, not part of the sim (the sim's kelp is a plant like any other)
+            {   // kelp: a wavering stipe 1 unit tall with long blades and gas floats up it (scaled up to the water's depth)
+                var mb = MB();
+                Color st = EvoPalette.Get(25), bl = EvoPalette.Get(26), bl2 = EvoPalette.Get(36), fl = EvoPalette.Get(27);
+                for (int s = 0; s < 2; s++)
+                {
+                    float ox = (s - 0.5f) * 0.12f, ph = R() * 6f;
+                    const int Segs = 7;
+                    for (int q = 0; q < Segs; q++)
+                    {
+                        float y = q / (float)Segs, y1 = (q + 1) / (float)Segs;
+                        float bend = Mathf.Sin(ph + y * 4f) * 0.06f, bend1 = Mathf.Sin(ph + y1 * 4f) * 0.06f;
+                        Vector3 a = new Vector3(ox + bend, y * (1f - s * 0.25f), bend * 0.5f), c = new Vector3(ox + bend1, y1 * (1f - s * 0.25f), bend1 * 0.5f);
+                        var d = c - a;
+                        mb.Add(stalk, Matrix4x4.TRS((a + c) * 0.5f, Quaternion.FromToRotation(Vector3.up, d), new Vector3(0.018f, d.magnitude * 0.5f, 0.018f)), st, rng, 0.04f);
+                        if (q == 0) continue;
+                        float side = (q & 1) == 0 ? 1f : -1f, yaw = side * 70f + R() * 40f;
+                        var leaf = Quaternion.Euler(0, yaw, 0) * Quaternion.Euler(0, 0, -side * 35f);
+                        mb.Add(cap, Matrix4x4.TRS(c, Quaternion.identity, Vector3.one * 0.03f), fl, rng, 0.04f);   // the float
+                        mb.Add(ball, Matrix4x4.TRS(c + leaf * new Vector3(0, 0.07f, 0), leaf, new Vector3(0.05f, 0.09f, 0.012f)), (q & 1) == 0 ? bl : bl2, rng, 0.06f);
+                    }
+                }
+                protos[(int)P.Kelp] = mb.ToMesh("Evo Cover Kelp");
+            }
+            {   // seagrass: a tuft of long ribbon blades in the shallows
+                var mb = MB();
+                for (int q = 0; q < 12; q++)
+                {
+                    float a = q / 12f * Mathf.PI * 2 + R(), r = 0.03f + 0.14f * R(), hgt = 0.25f + 0.3f * R();
+                    var tilt = Quaternion.Euler(Mathf.Sin(a) * 12f, a * Mathf.Rad2Deg, -Mathf.Cos(a) * 12f);
+                    mb.Add(ball, Matrix4x4.TRS(new Vector3(Mathf.Cos(a) * r, hgt * 0.5f, Mathf.Sin(a) * r), tilt, new Vector3(0.022f, hgt * 0.5f, 0.006f)),
+                           EvoPalette.Get(q % 3 == 0 ? 32 : 31) * (0.85f + 0.25f * R()), rng, 0.04f);
+                }
+                protos[(int)P.SeaGrass] = mb.ToMesh("Evo Cover Seagrass");
+            }
+            {   // sea fan: a flat lace of branches in one plane, glowing at the tips
+                var mb = MB();
+                Color fc = EvoPalette.Get(51), tip = EvoPalette.Get(53);
+                void Branch(Vector3 at, float ang, float len, int depth)
+                {
+                    var dir = new Vector3(Mathf.Sin(ang), Mathf.Cos(ang), 0f);
+                    var end = at + dir * len;
+                    mb.Add(stalk, Matrix4x4.TRS((at + end) * 0.5f, Quaternion.FromToRotation(Vector3.up, dir), new Vector3(0.012f + depth * 0.006f, len * 0.5f, 0.012f + depth * 0.006f)), fc, rng, 0.04f);
+                    if (depth == 0) { mb.glow = 0.5f; mb.Add(ball, Matrix4x4.TRS(end, Quaternion.identity, Vector3.one * 0.025f), tip, rng, 0f); mb.glow = 0f; return; }
+                    Branch(end, ang - 0.35f - R() * 0.25f, len * 0.72f, depth - 1);
+                    Branch(end, ang + 0.35f + R() * 0.25f, len * 0.72f, depth - 1);
+                }
+                Branch(Vector3.zero, 0f, 0.16f, 3);
+                protos[(int)P.SeaFan] = mb.ToMesh("Evo Cover Sea Fan");
+            }
+            {   // anemones: a squat column crowned with waving tentacles that glow at their tips
+                var mb = MB();
+                for (int c = 0; c < 3; c++)
+                {
+                    var at = c == 0 ? Vector3.zero : new Vector3(R() - 0.5f, 0, R() - 0.5f) * 0.35f;
+                    float s = c == 0 ? 1f : 0.55f + 0.3f * R();
+                    Color col = EvoPalette.Get(c == 1 ? 60 : 57), tipc = EvoPalette.Get(c == 1 ? 62 : 42);
+                    mb.Add(stalk, Matrix4x4.TRS(at + Vector3.up * 0.05f * s, Quaternion.identity, new Vector3(0.05f, 0.05f, 0.05f) * s), col * 0.8f, rng, 0.04f);
+                    for (int q = 0; q < 10; q++)
+                    {
+                        float a = q / 10f * Mathf.PI * 2f;
+                        var d = new Vector3(Mathf.Cos(a) * 0.8f, 1f, Mathf.Sin(a) * 0.8f).normalized;
+                        var b0 = at + new Vector3(Mathf.Cos(a) * 0.035f, 0.1f, Mathf.Sin(a) * 0.035f) * s;
+                        mb.Add(blade, Matrix4x4.TRS(b0, Quaternion.FromToRotation(Vector3.up, d), new Vector3(0.014f, 0.09f, 0.014f) * s), col, rng, 0.04f);
+                        mb.glow = 0.6f;
+                        mb.Add(gem, Matrix4x4.TRS(b0 + d * 0.09f * s, Quaternion.identity, Vector3.one * 0.012f * s), tipc, rng, 0f);
+                        mb.glow = 0f;
+                    }
+                }
+                protos[(int)P.Anemone] = mb.ToMesh("Evo Cover Anemone");
+            }
             {   // twigs: a few thin sticks lying crossed, one forked
                 var mb = MB();
                 for (int q = 0; q < 4; q++)
@@ -447,43 +551,168 @@ namespace EvolutionReplay
         }
         static float U(uint h, int k) { unchecked { uint x = h * (uint)(2654435761u + (uint)k * 40503u); x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; return (x & 0xffffff) / 16777216f; } }
 
-        /// <summary>Rebuild the floor on the next Draw (something it reads changed: the player's home).</summary>
-        public void Invalidate() => builtFace = -1;
+        /// <summary>Rebuild the floor (something it reads changed: the player's home). Tiles keep showing until each is
+        /// built again, nearest in view first.</summary>
+        public void Invalidate()
+        {
+            foreach (var t in tiles.Values) t.builtTick = float.NegativeInfinity;
+            gatheredR = -1f;
+        }
 
-        public void Draw(Vector3 target, float camDistance, float tick, bool draw = true)
+        public void Draw(Vector3 target, Vector3 camPos, float tick, bool draw = true)
         {
             if (!data.IsPlanet) return;
             memory.Update(tick);                                              // keep remembering even when not drawn
-            if (camDistance > showBelow) return;
-            float radius = Mathf.Clamp(camDistance * 0.8f, minRadius, maxRadius);
-            int f = EvoPlanet.FaceCoords(EvoPlanet.ToSim(target), N, out float fi, out float fj);
-            int ci = Mathf.FloorToInt(fi), cj = Mathf.FloorToInt(fj);
-            if (f != builtFace || Mathf.Abs(ci - builtI) > 3 || Mathf.Abs(cj - builtJ) > 3 || Mathf.Abs(radius - builtRadius) > builtRadius * 0.2f
-                || Mathf.Abs(tick - builtTick) > 400f)                       // the floor changes with the sim (trails, kills, grazing)
-                Rebuild(f, ci, cj, radius, target, tick);
-            if (!draw) return;
-            for (int p = 0; p < (int)P.Count; p++)
+            float camDistance = Vector3.Distance(camPos, target);
+            float fadeAll = 1f - Edge(showBelow * 0.75f, showBelow, camDistance);   // zooming out: thins away, no pop
+            if (fadeAll <= 0f) return;
+            frameNo++;
+            float reach = Mathf.Clamp(camDistance + reachPast, minReach, maxReach);
+            float fadeFrom = reach - Mathf.Max(16f, 0.4f * reach);
+            float Rr = world.BaseR, tileSize = Rr * Mathf.PI / 2f / N * TileCells;
+
+            // the tiles round the camera's foot (sampled on the ground, so the ones over a cube edge come too)
+            var foot = camPos.normalized * Rr;
+            if (wantedReach < 0f || (foot - wantedFoot).sqrMagnitude > 4f || Mathf.Abs(reach + tileSize * 0.75f - wantedReach) > 3f)
+                FindWanted(foot, reach + tileSize * 0.75f, tileSize);
+
+            // which are in reach and in view, and which need building
+            drawList.Clear(); buildList.Clear();
+            bool bareView = false;
+            foreach (int key in wanted)
             {
-                Submit(p, protos[p], lists[p]);
-                Submit(p, protos2[p], lists2[p]);
+                if (!tiles.TryGetValue(key, out var t)) tiles[key] = t = NewTile(key, tileSize);
+                float d = Vector3.Distance(t.centre, camPos);
+                t.dNear = Mathf.Max(0f, d - t.radius); t.dFar = d + t.radius;
+                if (t.dNear > reach) continue;
+                t.used = frameNo;
+                t.vis = EvoCull.Visible(t.centre, t.radius);
+                bool stale = !t.built || Mathf.Abs(tick - t.builtTick) > StaleTicks;
+                if (stale && (t.vis || t.dNear < fadeFrom))                       // out of view: only the near ones, ready for a turn
+                {
+                    buildList.Add(t);
+                    if (!t.built && t.vis && t.dNear < fadeFrom) bareView = true;
+                }
+                if (t.vis && t.built && t.count > 0) drawList.Add(t);
+            }
+            if (buildList.Count > 0)
+            {
+                // missing before stale, in view before out of it, near before far
+                buildList.Sort((a, b) =>
+                {
+                    int pa = (a.built ? 2 : 0) + (a.vis ? 0 : 1), pb = (b.built ? 2 : 0) + (b.vis ? 0 : 1);
+                    return pa != pb ? pa.CompareTo(pb) : a.dNear.CompareTo(b.dNear);
+                });
+                if (gatheredR < 0f || (foot - gatheredAt).sqrMagnitude > 16f || Mathf.Abs(tick - gatheredTick) > 40f || reach + tileSize > gatheredR)
+                    Gather(foot, reach + tileSize * 1.5f, tick);
+                double budget = synchronous ? double.MaxValue : bareView ? buildBudgetMs * 4f : buildBudgetMs;
+                watch.Restart();
+                foreach (var t in buildList)
+                {
+                    bool wasBuilt = t.built;
+                    Build(t, tick);
+                    if (!wasBuilt && t.vis && t.count > 0) drawList.Add(t);
+                    if (watch.Elapsed.TotalMilliseconds > budget) break;
+                }
+            }
+            if (frameNo % 120 == 0) Evict();
+            if (!draw) return;
+            DrawDropped();
+
+            // thinner and smaller toward the reach, so it fades out instead of ending
+            for (int slot = 0; slot < (int)P.Count * 2; slot++)
+            {
+                int p = slot >> 1;
+                var mesh = (slot & 1) == 0 ? protos[p] : protos2[p];
+                if (mesh == null) continue;
+                int n = 0;
+                foreach (var t in drawList)
+                {
+                    var ml = t.mats[slot];
+                    if (ml == null || ml.Count == 0) continue;
+                    if (t.dFar <= fadeFrom && fadeAll >= 0.999f)
+                    {
+                        for (int o = 0; o < ml.Count;)
+                        {
+                            int c = Mathf.Min(buf.Length - n, ml.Count - o);
+                            ml.CopyTo(o, buf, n, c); n += c; o += c;
+                            if (n == buf.Length) { Flush(p, mesh, n); n = 0; }
+                        }
+                        continue;
+                    }
+                    var rl = t.ranks[slot];
+                    for (int q = 0; q < ml.Count; q++)
+                    {
+                        var m = ml[q];
+                        float dx = m.m03 - camPos.x, dy = m.m13 - camPos.y, dz = m.m23 - camPos.z;
+                        float e = Edge(fadeFrom, reach, Mathf.Sqrt(dx * dx + dy * dy + dz * dz));
+                        if (rl[q] > fadeAll * (1f - e)) continue;
+                        if (e > 0f)
+                        {
+                            float k = Mathf.Lerp(1f, 0.55f, e);
+                            m.m00 *= k; m.m10 *= k; m.m20 *= k; m.m01 *= k; m.m11 *= k; m.m21 *= k; m.m02 *= k; m.m12 *= k; m.m22 *= k;
+                        }
+                        buf[n++] = m;
+                        if (n == buf.Length) { Flush(p, mesh, n); n = 0; }
+                    }
+                }
+                if (n > 0) Flush(p, mesh, n);
             }
         }
 
-        void Submit(int p, Mesh mesh, List<Matrix4x4> l)
+        void Flush(int p, Mesh mesh, int n) => Graphics.RenderMeshInstanced(rps[p], mesh, 0, buf, n);
+
+        static int TileKey(int f, int ti, int tj) => (f * Tiles + ti) * Tiles + tj;
+
+        static int TileOf(Vector3 pU)
         {
-            if (mesh == null) return;
-            for (int o = 0; o < l.Count; o += buf.Length)
-            {
-                int n = Mathf.Min(buf.Length, l.Count - o);
-                l.CopyTo(o, buf, 0, n);
-                Graphics.RenderMeshInstanced(rps[p], mesh, 0, buf, n);
-            }
+            int f = EvoPlanet.FaceCoords(EvoPlanet.ToSim(pU), N, out float fi, out float fj);
+            int ti = Mathf.Clamp(Mathf.FloorToInt(fi / TileCells), 0, Tiles - 1), tj = Mathf.Clamp(Mathf.FloorToInt(fj / TileCells), 0, Tiles - 1);
+            return TileKey(f, ti, tj);
+        }
+
+        /// <summary>Every tile with ground within r of the foot: sampled across the tangent plane at half a tile.</summary>
+        void FindWanted(Vector3 foot, float r, float tileSize)
+        {
+            wantedFoot = foot; wantedReach = r;
+            wanted.Clear(); wantedSet.Clear();
+            var up = foot.normalized;
+            var east = Vector3.Cross(Mathf.Abs(up.y) < 0.9f ? Vector3.up : Vector3.right, up).normalized;
+            var north = Vector3.Cross(up, east);
+            float step = tileSize * 0.5f, R = foot.magnitude;
+            int n = Mathf.CeilToInt(r / step);
+            for (int a = -n; a <= n; a++)
+                for (int b = -n; b <= n; b++)
+                {
+                    float x = a * step, z = b * step;
+                    if (x * x + z * z > r * r) continue;
+                    int key = TileOf((foot + east * x + north * z).normalized * R);
+                    if (wantedSet.Add(key)) wanted.Add(key);
+                }
+        }
+
+        Tile NewTile(int key, float tileSize)
+        {
+            int tj = key % Tiles, ti = key / Tiles % Tiles, f = key / (Tiles * Tiles);
+            var dir = EvoPlanet.ToUnity(EvoPlanet.FaceDir(f, (ti + 0.5f) * TileCells, (tj + 0.5f) * TileCells, N)).normalized;
+            float g = world.SpotAt(dir * world.BaseR).terrain;
+            // until it's built: a sphere round the whole square, with room for hills
+            return new Tile { key = key, face = f, ti = ti, tj = tj, centre = dir * (world.BaseR + g), radius = tileSize * 0.75f + 6f };
+        }
+
+        void Evict()
+        {
+            if (tiles.Count < 400) return;
+            var drop = new List<int>();
+            foreach (var kv in tiles) if (frameNo - kv.Value.used > 600) drop.Add(kv.Key);
+            foreach (int k in drop) tiles.Remove(k);
         }
 
         /// <summary>What the sim is doing round here: living trees (litter collects under them), stripped plants (grazed
         /// rings), and recent kills (bones now, mushrooms later).</summary>
         void Gather(Vector3 target, float radius, float tick)
         {
+            gatheredAt = target; gatheredR = radius; gatheredTick = tick;
             trees.Clear(); grazed.Clear(); kills.Clear(); cleared.Clear(); bare.Clear();
             float r2 = (radius + 6f) * (radius + 6f);
             // nests on the ground trample a ring round them (dens 1.6 m, mounds 1.4 m), while they're there and a while after
@@ -523,44 +752,71 @@ namespace EvolutionReplay
             Add(kind, Matrix4x4.TRS(dir * (world.BaseR + spot.terrain - sink), Orient(kind, dir * world.BaseR, EvoPlanet.FrameRotation(dir * world.BaseR) * Quaternion.Euler(0, yaw, 0)), Vector3.one * size));
         }
 
-        void Rebuild(int f, int ci, int cj, float radius, Vector3 target, float tick)
+
+        /// <summary>The sea and lake floor (fixed scenery; nothing here evolves): coral, sea fans and anemones on warm salt
+        /// shallows, seagrass meadows in the shallows, and kelp standing up toward the surface from deeper beds, thickest in
+        /// cool water. Lakes get the grass and the weed, never the reef.</summary>
+        void Underwater(uint h, Vector3 p, Vector3 at, Quaternion q, float size, in EvoWorld.Spot spot, float T)
         {
-            builtFace = f; builtI = ci; builtJ = cj; builtRadius = radius; builtTick = tick;
-            foreach (var l in lists) l.Clear();
-            foreach (var l in lists2) l.Clear();
-            Gather(target, radius, tick);
+            float depth = spot.surf - spot.terrain;
+            if (depth < 0.15f || T < 0.12f) return;                                   // a wet margin, or frozen over
+            bool lake = spot.surf > EvoWorld.WaterLevel + 0.15f;
+            float r = U(h, 3), w = U(h, 12);
+            // beds come in patches: a slow noise over the planet
+            float patch = Mathf.PerlinNoise(p.x * 0.045f + p.y * 0.031f + 17f, p.z * 0.045f - p.y * 0.027f + 5f);
+            float warm = Edge(0.3f, 0.6f, T), cool = 1f - Edge(0.45f, 0.8f, T);
+            if (!lake && depth < 2.4f && warm > 0f)
+            {
+                float reef = warm * Edge(0.35f, 0.6f, patch);
+                if (r < 0.16f * reef) { Add(P.Coral, Matrix4x4.TRS(at, q, Vector3.one * size * (depth > 1f ? 1.4f : 1f))); return; }
+                if (r < 0.26f * reef) { Add(w < 0.5f ? P.SeaFan : P.Anemone, Matrix4x4.TRS(at, q, Vector3.one * size * (w < 0.5f ? 1.6f : 1.2f))); return; }
+            }
+            if (depth < 1.4f && r > 0.7f && U(h, 22) < 0.55f * Edge(0.3f, 0.55f, 1f - patch)) { Add(P.SeaGrass, Matrix4x4.TRS(at, q, Vector3.one * size * 1.3f)); return; }
+            if (depth > 0.5f && depth < 8f && U(h, 23) < 0.22f * (0.35f + 0.65f * cool) * Edge(0.3f, 0.5f, patch))
+            {
+                float tall = Mathf.Min(depth - 0.08f, depth * (0.65f + 0.3f * U(h, 24)));
+                Add(P.Kelp, Matrix4x4.TRS(at, q, new Vector3(size * 1.4f, tall, size * 1.4f)));
+            }
+        }
+
+        /// <summary>Lay out one tile: every lattice cell in it, all of them (the draw thins them with distance by rank).</summary>
+        void Build(Tile tile, float tick)
+        {
+            building = tile;
+            tile.built = true; tile.builtTick = tick; tile.count = 0;
+            for (int s = 0; s < tile.mats.Length; s++) { tile.mats[s]?.Clear(); tile.ranks[s]?.Clear(); }
+            float Rr = world.BaseR, cell = Rr * Mathf.PI / 2f / N, half = cell * TileCells * 0.75f;
+            // the trees and grazed plants close enough to reach into this tile
+            tileTrees.Clear(); tileGrazed.Clear();
+            foreach (var tp in trees) if ((tp - tile.centre).sqrMagnitude < (half + 6f) * (half + 6f)) tileTrees.Add(tp);
+            foreach (var gp in grazed) if ((gp - tile.centre).sqrMagnitude < (half + 4f) * (half + 4f)) tileGrazed.Add(gp);
             // kill sites: bones on darkened earth while fresh; a ring of mushrooms comes up there later
+            buildRank = 0f;
             foreach (var (kp, age) in kills)
             {
+                if (TileOf(kp) != tile.key) continue;
                 float yaw = Mathf.Repeat(kp.x * 37f + kp.z * 11f, 360f);
                 if (age < 2500f) Put(P.Bones, kp, 1f, yaw, 0.01f);
                 else if (age > 3500f) Put(P.MushroomRing, kp, 0.9f + 0.4f * Mathf.Repeat(kp.y, 1f), yaw, 0.01f);
             }
-            float Rr = world.BaseR, cell = Rr * Mathf.PI / 2f / N;
-            int r = Mathf.CeilToInt(radius / cell);
-            for (int di = -r; di <= r; di++)
-                for (int dj = -r; dj <= r; dj++)
+            int f = tile.face, i0 = tile.ti * TileCells, j0 = tile.tj * TileCells;
+            for (int i = i0; i < i0 + TileCells; i++)
+                for (int j = j0; j < j0 + TileCells; j++)
                 {
-                    float dn = Mathf.Sqrt(di * di + dj * dj) / r;           // 0 at the centre .. 1 at the edge
-                    if (dn > 1f) continue;
-                    int i = ci + di, j = cj + dj;
-                    if (i < 0 || j < 0 || i >= N || j >= N) continue;
                     uint h = Hash(f, i, j);
-                    // progressive culling: thinner and smaller toward the edge, so it fades out instead of ending
-                    float keep = density * (1f - Edge(0.6f, 1f, dn));
-                    if (U(h, 0) > keep) continue;
+                    buildRank = U(h, 0) / Mathf.Max(1e-3f, density);   // its place in the thinning: kept while rank < share drawn
+                    if (buildRank > 1f) continue;
                     var dir = EvoPlanet.ToUnity(EvoPlanet.FaceDir(f, i + U(h, 1), j + U(h, 2), N)).normalized;
                     var p = dir * Rr;
                     if (cleared.Count > 0 && Cleared(p)) continue;                          // trampled: a nest or a home is here
                     var spot = world.SpotAt(p);
-                    float size = (0.75f + 0.6f * U(h, 4)) * Mathf.Lerp(1f, 0.55f, Edge(0.6f, 1f, dn));
+                    float size = 0.75f + 0.6f * U(h, 4);
                     var q = EvoPlanet.FrameRotation(p) * Quaternion.Euler(0, U(h, 8) * 360f, 0);
                     var at = dir * (Rr + spot.terrain - 0.02f);
                     float T = EvoPlanet.MeanTemperature(p, spot.terrain);
                     if (spot.wet)
                     {
-                        // coral in warm shallows
-                        if (T > 0.3f && spot.surf - spot.terrain < 0.9f && U(h, 3) < 0.07f) Add(P.Coral, Matrix4x4.TRS(at, q, Vector3.one * size));
+                        Underwater(h, p, at, q, size, spot, T);
                         continue;
                     }
                     if (world.UnderRiver(p)) continue;                                      // a river ribbon runs over it
@@ -576,9 +832,9 @@ namespace EvolutionReplay
                     world.GroundFields(p, out float dirt, out float sand, out float wd);
                     float high = Edge(9f, 13f, spot.terrain);                               // toward the bare heights
                     float under = 0f;                                                       // 1 at a trunk .. 0 past the crown
-                    foreach (var t in trees) under = Mathf.Max(under, 1f - (t - p).magnitude / 5f);
+                    foreach (var t in tileTrees) under = Mathf.Max(under, 1f - (t - p).magnitude / 5f);
                     float graze = 0f;                                                       // round a stripped plant
-                    foreach (var g in grazed) graze = Mathf.Max(graze, 1f - (g - p).magnitude / 2.8f);
+                    foreach (var g in tileGrazed) graze = Mathf.Max(graze, 1f - (g - p).magnitude / 2.8f);
                     float trail = Edge(5f, 18f, memory.Traffic(p, tick));
                     float digs = memory.Digging(p, tick);
                     float nesty = Edge(0.8f, 4f, memory.Nesting(p, tick));                 // a nesting ground: trampled, bedded, strewn with shell
@@ -616,6 +872,14 @@ namespace EvolutionReplay
                     if (kind == P.Log) size = Mathf.Max(size, 0.8f) * (0.9f + 0.6f * U(h, 13));
                     Add(kind, Matrix4x4.TRS(at, Orient(kind, p, q), Vector3.one * size));
                 }
+            // a sphere round what it holds, for culling (things stand up to a couple of metres; logs lie long)
+            if (tile.count == 0) return;
+            Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
+            foreach (var ml in tile.mats)
+                if (ml != null)
+                    foreach (var m in ml) { var c = new Vector3(m.m03, m.m13, m.m23); lo = Vector3.Min(lo, c); hi = Vector3.Max(hi, c); }
+            tile.centre = (lo + hi) * 0.5f;
+            tile.radius = (hi - lo).magnitude * 0.5f + 2.5f;
         }
     }
 }

@@ -31,7 +31,7 @@ namespace EvolutionReplay.Sim
 
         readonly double[] cueX = new double[NI];
         /// <summary>The speed output heading for violet fruit minus red fruit, for this animal's inputs now, by brain w.</summary>
-        double CueSpeed(Unity.Collections.NativeArray<double> w, int i)
+        double CueSpeed(Unity.Collections.NativeArray<float> w, int i)
         {
             for (int q = 0; q < NI; q++) cueX[q] = k.ethIn[i * NI + q];
             if (k.ethX[i * SimKernel.ETH_X + 4] < 0) return 0.0;          // only when it is heading for a plant
@@ -40,14 +40,14 @@ namespace EvolutionReplay.Sim
             cueX[33] = Math.Cos(r); cueX[34] = Math.Sin(r); return on - Speed(w, i);
         }
         readonly double[] outL = new double[NO], outB = new double[NO], hidS = new double[NH];
-        void Outs(Unity.Collections.NativeArray<double> w, int i, double[] o)
+        void Outs(Unity.Collections.NativeArray<float> w, int i, double[] o)
         {
             int wb = i * NWB;
             for (int h = 0; h < NH; h++) { double a = 0; for (int q = 0; q < NI; q++) a += w[wb + q * NH + h] * cueX[q]; hidS[h] = Math.Tanh(a); }
             for (int c = 0; c < NO; c++) { double s = 0; for (int h = 0; h < NH; h++) s += w[wb + NI * NH + h * NO + c] * hidS[h]; o[c] = Math.Tanh(s); }
         }
         readonly double[] hunterCol = { 0.85, 0.22, 0.18 };   // the living meat eaters' mean colour (updated each ethogram tick)
-        double FleeSpeed(Unity.Collections.NativeArray<double> w, int i)
+        double FleeSpeed(Unity.Collections.NativeArray<float> w, int i)
         {
             for (int q = 0; q < NI; q++) cueX[q] = k.ethIn[i * NI + q];
             cueX[35] = 2 * hunterCol[0] - 1; cueX[36] = 2 * hunterCol[1] - 1; cueX[37] = 2 * hunterCol[2] - 1; double h = Speed(w, i, false);
@@ -55,8 +55,8 @@ namespace EvolutionReplay.Sim
             cueX[35] = 2 * k.genes[gi + 12] - 1; cueX[36] = 2 * k.genes[gi + 13] - 1; cueX[37] = 2 * k.genes[gi + 14] - 1;
             return h - Speed(w, i, false);
         }
-        double Speed(Unity.Collections.NativeArray<double> w, int i) => Speed(w, i, false);
-        double Speed(Unity.Collections.NativeArray<double> w, int i, bool unused)
+        double Speed(Unity.Collections.NativeArray<float> w, int i) => Speed(w, i, false);
+        double Speed(Unity.Collections.NativeArray<float> w, int i, bool unused)
         {
             int wb = i * NWB; double s = 0;
             for (int h = 0; h < NH; h++)

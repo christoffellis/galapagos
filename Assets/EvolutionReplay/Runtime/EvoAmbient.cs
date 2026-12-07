@@ -13,6 +13,7 @@ namespace EvolutionReplay
         readonly ReplayData data;
         readonly EvoWorld world;
         readonly Mesh mote, firefly, pod;
+        readonly EvoFlocks flocks;                // gliders in the air, drifters in the sea
         RenderParams rp;
         readonly List<Matrix4x4> motes = new List<Matrix4x4>(), flies = new List<Matrix4x4>(), pods = new List<Matrix4x4>();
         static readonly Matrix4x4[] buf = new Matrix4x4[1023];
@@ -34,6 +35,7 @@ namespace EvolutionReplay
             mb.Add(ball, Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(0.09f, 0.06f, 0.07f)), EvoPalette.Get(3), rng, 0.05f);
             mb.Add(ball, Matrix4x4.TRS(new Vector3(0, 0.07f, 0), Quaternion.identity, new Vector3(0.08f, 0.06f, 0.08f)), EvoPalette.Get(9), rng, 0.05f, 0.01f);
             pod = mb.ToMesh("Evo Seed Pod");
+            flocks = new EvoFlocks(data, world, mat);
             rp = new RenderParams(mat) { shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false, worldBounds = new Bounds(Vector3.zero, Vector3.one * 1e5f) };
         }
 
@@ -42,6 +44,7 @@ namespace EvolutionReplay
         public void Draw(Vector3 target, float camDistance, float tick, bool draw = true)
         {
             motes.Clear(); flies.Clear(); pods.Clear();
+            flocks.Draw(target, camDistance, tick, draw);
             if (!data.IsPlanet || camDistance > showBelow || !draw) return;
             var up = target.normalized;
             var frame = EvoPlanet.FrameRotation(target);

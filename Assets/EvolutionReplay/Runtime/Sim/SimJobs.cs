@@ -33,6 +33,21 @@ namespace EvolutionReplay.Sim
         public void Execute() => s.Grids();
     }
 
+    /// <summary>Parallel mode: Grids' per-animal and per-carcass work side by side (SimKernel.GridsPrep).</summary>
+    [BurstCompile(FloatPrecision.Standard, FloatMode.Fast, CompileSynchronously = true, DisableSafetyChecks = true)]
+    public struct GridsPrepJob : IJobParallelFor
+    {
+        public SimKernel s;
+        public void Execute(int q) => s.GridsPrep(q);
+    }
+
+    [BurstCompile(FloatPrecision.Standard, FloatMode.Fast, CompileSynchronously = true, DisableSafetyChecks = true)]
+    public struct GridsLinkJob : IJob
+    {
+        public SimKernel s;
+        public void Execute() => s.GridsLink();
+    }
+
     [BurstCompile(FloatPrecision.Standard, FloatMode.Fast, CompileSynchronously = true, DisableSafetyChecks = true)]
     public unsafe struct SenseJob : IJobParallelFor
     {
@@ -51,7 +66,29 @@ namespace EvolutionReplay.Sim
     public struct InteractJob : IJob
     {
         public SimKernel s;
-        public void Execute() => s.InteractAll();
+        public void Execute() { if (s.parB) s.InteractTilesSerial(); else s.InteractAll(); }
+    }
+
+    // parallel interactions (SimKernel.Tiles.cs): sort into tiles, each colour's tiles side by side, then merge
+    [BurstCompile(FloatPrecision.Standard, FloatMode.Fast, CompileSynchronously = true, DisableSafetyChecks = true)]
+    public struct TilePartitionJob : IJob
+    {
+        public SimKernel s;
+        public void Execute() => s.TilePartition();
+    }
+
+    [BurstCompile(FloatPrecision.Standard, FloatMode.Fast, CompileSynchronously = true, DisableSafetyChecks = true)]
+    public struct InteractTileJob : IJobParallelFor
+    {
+        public SimKernel s; public int first;
+        public void Execute(int j) => s.RunTile(first + j);
+    }
+
+    [BurstCompile(FloatPrecision.Standard, FloatMode.Fast, CompileSynchronously = true, DisableSafetyChecks = true)]
+    public struct TileMergeJob : IJob
+    {
+        public SimKernel s;
+        public void Execute() => s.TileMerge();
     }
 
     /// <summary>The replay snapshot, packed in Burst (see SimKernel.PackSnapshot). Strict maths so the bytes
@@ -65,19 +102,62 @@ namespace EvolutionReplay.Sim
 
     public static class SimJobs
     {
+        const int GRID_N = SimKernel.MAXN > SimKernel.NCAR ? SimKernel.MAXN : SimKernel.NCAR;
         /// <summary>One tick. Parallel: look/think/move across all job workers, the rest serial (about 4x faster).
         /// Serial: exactly the Python loop.</summary>
-        public static void Step(ref SimKernel s, long tick, bool parallel)
+        public static void Step(ref SimKernel s, long tick, bool parallel) => End(ref s, Begin(ref s, tick, parallel), parallel);
+
+        /// <summary>A tick in two halves: Begin schedules plants, grids and sensing (the bulk) and returns at once, so the
+        /// job workers can run them while the main thread draws a frame; End finishes them and runs the interactions.
+        /// Nothing may touch the kernel's arrays in between. (Serial and profiled ticks are done whole in Begin.)</summary>
+        public static JobHandle Begin(ref SimKernel s, long tick, bool parallel)
         {
             s.tick = tick;
             s.par = parallel;
-            if (!parallel) { new SerialStepJob { s = s }.Run(); return; }
+            if (!parallel) { new SerialStepJob { s = s }.Run(); return default; }
             SimPlanet.SunDir(tick, out s.sx, out s.sy, out s.sz);
+            if (SimProf.on)
+            {   // the same chain, completed stage by stage so each can be timed
+                long t0 = SimProf.Now;
+                new PlantsJob { s = s }.Schedule(SimKernel.NB, 64).Complete(); SimProf.Lap(SimProf.PLANTS, ref t0);
+                new GridsPrepJob { s = s }.Schedule(GRID_N, 64).Complete();
+                new GridsLinkJob { s = s }.Schedule().Complete(); SimProf.Lap(SimProf.GRIDS, ref t0);
+                new SenseJob { s = s }.Schedule(SimKernel.MAXN, 16).Complete(); SimProf.Lap(SimProf.SENSE, ref t0);
+                if (s.parB) Interact(ref s, default).Complete();
+                else new InteractJob { s = s }.Schedule().Complete();
+                SimProf.Lap(SimProf.INTERACT, ref t0);
+                return default;
+            }
             var h = new PlantsJob { s = s }.Schedule(SimKernel.NB, 64);
-            h = new GridsJob { s = s }.Schedule(h);
+            h = new GridsPrepJob { s = s }.Schedule(GRID_N, 64, h);
+            h = new GridsLinkJob { s = s }.Schedule(h);
             h = new SenseJob { s = s }.Schedule(SimKernel.MAXN, 16, h);
-            h = new InteractJob { s = s }.Schedule(h);
+            JobHandle.ScheduleBatchedJobs();
+            return h;
+        }
+
+        public static void End(ref SimKernel s, JobHandle h, bool parallel)
+        {
+            if (!parallel || SimProf.on) return;
+            if (s.parB) h = Interact(ref s, h);
+            else h = new InteractJob { s = s }.Schedule(h);
             h.Complete();
+        }
+
+        /// <summary>Parallel interactions: the partition has to finish first (the tile counts size the jobs), then each
+        /// colour's tiles side by side, one colour after another, then the merge.</summary>
+        static unsafe JobHandle Interact(ref SimKernel s, JobHandle dep)
+        {
+            new TilePartitionJob { s = s }.Schedule(dep).Complete();
+            var col = stackalloc int[9];                 // read before any tile job is scheduled (they write the same array)
+            for (int c = 0; c < 9; c++) col[c] = s.ColStart(c);
+            JobHandle h = default;
+            for (int c = 0; c < 8; c++)
+            {
+                int a = col[c], n = col[c + 1] - a;
+                if (n > 0) h = new InteractTileJob { s = s, first = a }.Schedule(n, 1, h);
+            }
+            return new TileMergeJob { s = s }.Schedule(h);
         }
     }
 }

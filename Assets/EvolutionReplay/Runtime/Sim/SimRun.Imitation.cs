@@ -12,6 +12,9 @@
 // meals (SimKernel.learnOn) or were born with good instincts.
 // Uses its own dice (not the sim's), so turning imitation off leaves everything else rolling the same.
 using System;
+using Unity.Burst;
+using Unity.Collections;
+using Unity.Jobs;
 using static EvolutionReplay.Sim.SimTables;
 
 namespace EvolutionReplay.Sim
@@ -21,6 +24,7 @@ namespace EvolutionReplay.Sim
         const int IMIT_EVERY = 10;
         const double WINDOW_MAX = 2000.0, SOCIAL_LR = 0.5, IMIT_NEAR = 15.0;
         Random imitRng;
+        readonly int[] learners = new int[MAXN];
         // forgetting: every FORGET_EVERY ticks each animal's learned triggers (cue weights: lived - inherited) shrink by
         // FORGET, a half-life of ~3,000 ticks. A habit that isn't kept up by experience or copying fades back to instinct.
         const int FORGET_EVERY = 10;
@@ -32,62 +36,134 @@ namespace EvolutionReplay.Sim
         static readonly double HABIT = Math.Pow(0.5, FORGET_EVERY / 700.0);
         void Forget()
         {
-            for (int i = 0; i < MAXN; i++)
+            // in Burst, one animal per worker: each changes only its own weights (strict maths: the same numbers as ever)
+            var s = k;
+            new ForgetJob { s = s, forget = FORGET, forgetCalm = FORGET * HABIT, safe = HABIT_SAFE }.Schedule(MAXN, 64).Complete();
+        }
+
+        [BurstCompile(FloatPrecision.High, FloatMode.Strict, CompileSynchronously = true, DisableSafetyChecks = true)]
+        struct ForgetJob : IJobParallelFor
+        {
+            public SimKernel s; public double forget, forgetCalm; public long safe;
+            public void Execute(int i)
             {
-                if (!k.alive[i]) continue;
+                if (!s.alive[i]) return;
                 int wb = i * NWB;
-                bool calm = k.tick - k.painT[i] > HABIT_SAFE && (k.ethIn[i * NI + 35] != 0f || k.ethIn[i * NI + 36] != 0f || k.ethIn[i * NI + 37] != 0f);
+                bool calm = s.tick - s.painT[i] > safe && (s.ethIn[i * NI + 35] != 0f || s.ethIn[i * NI + 36] != 0f || s.ethIn[i * NI + 37] != 0f);
                 for (int q = 0; q < NI; q++)
                 {
                     if (!SimKernel.IsCue(q)) continue;
-                    double f = calm && SimKernel.CueOf(q) == SimKernel.CUE_ANIMAL ? FORGET * HABIT : FORGET;
+                    double f = calm && SimKernel.CueOf(q) == SimKernel.CUE_ANIMAL ? forgetCalm : forget;
                     for (int h = 0; h < SimKernel.NH; h++)
                     {
                         int w = wb + q * SimKernel.NH + h;
-                        double g = k.gbrain[w];
-                        k.brain[w] = g + f * (k.brain[w] - g);
+                        double g = s.gbrain[w];
+                        s.brain[w] = (float)(g + f * (s.brain[w] - g));
                     }
                 }
             }
         }
+
         public long imitations, imitParent;          // since the run began: copies made, of them from the parent
+        // Imitate's working arrays: each learner's cell (-1: not learning now), and the model it found: the best forager
+        // and its parent among the adult look-alikes near it (-1: none); the forager scores
+        NativeArray<int> imitCell, imitBest, imitPar; NativeArray<double> scoreN;
 
         void Imitate()
         {
             imitRng ??= new Random(cfg.seed * 7919 + 17);
-            const int R = 2;                         // cells of CELL = 10 either side: covers IMIT_NEAR
+            if (!imitCell.IsCreated)
+            {
+                imitCell = new NativeArray<int>(MAXN, Allocator.Persistent); imitBest = new NativeArray<int>(MAXN, Allocator.Persistent);
+                imitPar = new NativeArray<int>(MAXN, Allocator.Persistent); scoreN = new NativeArray<double>(MAXN, Allocator.Persistent);
+            }
+            long tp = SimProf.Now;
+            // who is learning now (alive, social, within its window), and the cell it is in (worked out here, as ever)
             for (int i = 0; i < MAXN; i++)
             {
-                if (!k.alive[i]) continue;
+                int c = -1;
+                if (k.alive[i])
+                {
+                    int gi = i * NG;
+                    if (!(k.genes[gi + SimKernel.G_SOCIAL] <= 0.0 || k.age[i] >= WINDOW_MAX * k.genes[gi + SimKernel.G_WINDOW]))
+                        c = SimPlanet.CellOf(k.pos[i * 3], k.pos[i * 3 + 1], k.pos[i * 3 + 2], NFC);
+                }
+                imitCell[i] = c;
+            }
+            // each learner's models, found side by side in Burst (the search only reads: nothing it looks at is taught)
+            SimProf.Lap(SimProf.I_CELLS, ref tp);
+            scoreN.CopyFrom(score);
+            var s = k;
+            new ImitateFindJob { s = s, score = scoreN, cell = imitCell, best = imitBest, par = imitPar }.Schedule(MAXN, 32).Complete();
+            SimProf.Lap(SimProf.I_FIND, ref tp);
+            // then, in slot order as ever (the same dice), each picks its parent or the best...
+            for (int i = 0; i < MAXN; i++)
+            {
+                int m = -1;
+                if (imitCell[i] >= 0)
+                {
+                    int gi = i * NG;
+                    int best = imitBest[i], par = imitPar[i];
+                    m = par >= 0 && imitRng.NextDouble() >= k.genes[gi + SimKernel.G_MODEL] ? par : best;
+                    if (m >= 0) { imitations++; if (m == par) imitParent++; }
+                }
+                imitBest[i] = m;                                   // now: the model it copies (-1: none)
+            }
+            // ...and takes its step toward it, side by side (each changes only its own lived brain). Still managed code, not
+            // Burst: Burst's tanh can differ from Mono's in the last bit, and that would change every run from here on.
+            int nl = 0;
+            for (int i = 0; i < MAXN; i++) if (imitBest[i] >= 0) learners[nl++] = i;
+            var model = imitBest;
+            System.Threading.Tasks.Parallel.For(0, nl, j =>
+            {
+                int i = learners[j], m = model[i], mo = m * NO;
+                s.Teach(i, s.ethIn, m * NI, s.ethOut[mo + 0], s.ethOut[mo + 1], s.ethOut[mo + 4], true, SOCIAL_LR * s.genes[i * NG + SimKernel.G_SOCIAL], SimKernel.CUE_ALL);
+            });
+            SimProf.Lap(SimProf.I_TEACH, ref tp);
+        }
+
+        void DisposeImitation()
+        {
+            if (imitCell.IsCreated) { imitCell.Dispose(); imitBest.Dispose(); imitPar.Dispose(); scoreN.Dispose(); }
+        }
+
+        /// <summary>A learner's models: among the adult look-alikes (colour within KIN_CD, TEACH_AGE or older) within
+        /// IMIT_NEAR, the best forager (the first of the highest score) and its parent.</summary>
+        [BurstCompile(FloatPrecision.High, FloatMode.Strict, CompileSynchronously = true, DisableSafetyChecks = true)]
+        struct ImitateFindJob : IJobParallelFor
+        {
+            public SimKernel s;
+            [ReadOnly] public NativeArray<double> score; [ReadOnly] public NativeArray<int> cell;
+            public NativeArray<int> best, par;
+            public void Execute(int i)
+            {
+                int cn = cell[i];
+                best[i] = -1; par[i] = -1;
+                if (cn < 0) return;
+                const int R = 2;                         // cells of CELL = 10 either side: covers IMIT_NEAR
                 int gi = i * NG;
-                double soc = k.genes[gi + SimKernel.G_SOCIAL];
-                if (soc <= 0.0 || k.age[i] >= WINDOW_MAX * k.genes[gi + SimKernel.G_WINDOW]) continue;
-                double px = k.pos[i * 3], py = k.pos[i * 3 + 1], pz = k.pos[i * 3 + 2];
-                double g12 = k.genes[gi + 12], g13 = k.genes[gi + 13], g14 = k.genes[gi + 14];
-                int best = -1, par = -1; double bestS = double.NegativeInfinity;
-                int cn = SimPlanet.CellOf(px, py, pz, NFC);
+                double px = s.pos[i * 3], py = s.pos[i * 3 + 1], pz = s.pos[i * 3 + 2];
+                double g12 = s.genes[gi + 12], g13 = s.genes[gi + 13], g14 = s.genes[gi + 14];
+                int b = -1, p = -1; double bestS = double.NegativeInfinity;
                 for (int ox = -R; ox <= R; ox++)
                     for (int oy = -R; oy <= R; oy++)
                     {
-                        int c = k.nbr[cn * SimKernel.NBR_W + (ox + KMAX) * SimKernel.KS + oy + KMAX];
-                        long jl = c >= 0 ? k.grid_head[c] : -1;
+                        int c = s.nbr[cn * SimKernel.NBR_W + (ox + KMAX) * SimKernel.KS + oy + KMAX];
+                        long jl = c >= 0 ? s.grid_head[c] : -1;
                         while (jl >= 0)
                         {
-                            int j = (int)jl; jl = k.grid_next[j];
-                            if (j == i || !k.alive[j] || k.age[j] < TEACH_AGE) continue;
+                            int j = (int)jl; jl = s.grid_next[j];
+                            if (j == i || !s.alive[j] || s.age[j] < TEACH_AGE) continue;
                             int gj = j * NG;
-                            if (Math.Abs(k.genes[gj + 12] - g12) + Math.Abs(k.genes[gj + 13] - g13) + Math.Abs(k.genes[gj + 14] - g14) >= SimKernel.KIN_CD) continue;
-                            if (SimPlanet.Dist3(k.pos[j * 3], k.pos[j * 3 + 1], k.pos[j * 3 + 2], px, py, pz) >= IMIT_NEAR) continue;
-                            if (k.ids[j] == k.parent[i]) par = j;
-                            if (score[j] > bestS) { best = j; bestS = score[j]; }
+                            if (math_abs(s.genes[gj + 12] - g12) + math_abs(s.genes[gj + 13] - g13) + math_abs(s.genes[gj + 14] - g14) >= SimKernel.KIN_CD) continue;
+                            if (SimPlanet.Dist3(s.pos[j * 3], s.pos[j * 3 + 1], s.pos[j * 3 + 2], px, py, pz) >= IMIT_NEAR) continue;
+                            if (s.ids[j] == s.parent[i]) p = j;
+                            if (score[j] > bestS) { b = j; bestS = score[j]; }
                         }
                     }
-                int m = par >= 0 && imitRng.NextDouble() >= k.genes[gi + SimKernel.G_MODEL] ? par : best;
-                if (m < 0) continue;
-                int mo = m * NO;
-                k.Teach(i, k.ethIn, m * NI, k.ethOut[mo + 0], k.ethOut[mo + 1], k.ethOut[mo + 4], true, SOCIAL_LR * soc, SimKernel.CUE_ALL);
-                imitations++; if (m == par) imitParent++;
+                best[i] = b; par[i] = p;
             }
+            static double math_abs(double v) => Math.Abs(v);
         }
     }
 }

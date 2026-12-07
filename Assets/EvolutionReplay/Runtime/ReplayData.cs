@@ -31,6 +31,10 @@ namespace EvolutionReplay
         public Vector3 knee, foot;
         public int pair;
         public PartInfo parent;
+        // limb chains (fresh builds only, for the den creator): which chain slot this part belongs to (-1 none), and
+        // where a chain segment ends (body space)
+        [NonSerialized] public int chain = -1;
+        [NonSerialized] public Vector3 tip;
         [NonSerialized] public Matrix4x4 shinLocal;   // scratch: the shin's motion, worked out with its thigh's
         [NonSerialized] public bool shinSet;
         public int nv, nt;
@@ -41,6 +45,7 @@ namespace EvolutionReplay
     {
         public int index;
         public string name, common, meshFile, meshFileLo;
+        [System.NonSerialized] public string autoName;     // the generated alien name (name, unless the player renamed it)
         public Color colour;
         public float[] pop;
         public int peak, founded;
@@ -61,6 +66,7 @@ namespace EvolutionReplay
         public float speed;           // world units per tick
         public float moveHeading;     // direction of travel (radians, sim convention), valid if moving
         public bool moving, flying;
+        public bool steered;          // live: the player is turning it (it turns on the spot, facing moveHeading)
         public bool leaping;          // mid-leap (jumping legs) during this snapshot interval
         public bool inked;            // squirted ink just now
         public bool burrowed;         // dug in (digging claws)
@@ -127,6 +133,7 @@ namespace EvolutionReplay
         // notable moments (kills, pack hunts, ambushes, ink escapes, herds confusing a hunter, alarm calls, litters)
         public StoryEvent[] story = new StoryEvent[0];
         public int bushTrackEvery, bushTrackCount;
+        public int bushTrackBase;              // live play: samples before this are dropped (bushTrack starts at this sample)
         /// <summary>Bytes per plant per sample in bushTrack: 2 (fullness, vigour) or 3 (+ size: how grown, which a
         /// suppressed sapling holds; SimRun.GrowSaplings).</summary>
         public int bushTrackCh = 2;
@@ -654,9 +661,10 @@ namespace EvolutionReplay
             if (bushTrack == null || bushTrackCount == 0) return;
             int nb = bushes.Count;
             float fs = tick / bushTrackEvery - 1;       // sample k is tick (k + 1) * every
-            int k0 = Mathf.Clamp(Mathf.FloorToInt(fs), 0, bushTrackCount - 1), k1 = Mathf.Min(bushTrackCount - 1, k0 + 1);
+            int k0 = Mathf.Clamp(Mathf.FloorToInt(fs), bushTrackBase, bushTrackCount - 1), k1 = Mathf.Min(bushTrackCount - 1, k0 + 1);
             float t = Mathf.Clamp01(fs - k0);
             int st = bushTrackCh * nb;
+            k0 -= bushTrackBase; k1 -= bushTrackBase;             // (live play: the track starts at bushTrackBase)
             byte a0 = bushTrack[k0 * st + b], a1 = bushTrack[k1 * st + b];
             byte v0 = bushTrack[k0 * st + nb + b], v1 = bushTrack[k1 * st + nb + b];
             dead = (t < 0.5f ? a0 : a1) == 255;
@@ -676,7 +684,7 @@ namespace EvolutionReplay
             for (int back = 0; back < 3 && kk - back - 1 >= 0; back++)
                 if (bushTrack[(kk - back - 1) * st + b] == 255)
                 {
-                    float since = tick - (kk - back) * bushTrackEvery;    // sample kk-back is its first alive one
+                    float since = tick - (kk + bushTrackBase - back) * bushTrackEvery;    // sample kk-back is its first alive one
                     grown = Mathf.Clamp01(0.15f + since / 900f);
                     break;
                 }
@@ -691,8 +699,9 @@ namespace EvolutionReplay
             size = 1f; sampleTick = -1f; held = false;
             if (bushTrack == null || bushTrackCount == 0 || bushTrackCh < 3 || b < 0 || b >= bushes.Count) return false;
             int nb = bushes.Count, st = bushTrackCh * nb;
-            int k = Mathf.Clamp(Mathf.FloorToInt(tick / bushTrackEvery) - 1, 0, bushTrackCount - 1);   // sample k is tick (k + 1) * every
+            int k = Mathf.Clamp(Mathf.FloorToInt(tick / bushTrackEvery) - 1, bushTrackBase, bushTrackCount - 1);   // sample k is tick (k + 1) * every
             float kt = (k + 1) * bushTrackEvery;
+            k -= bushTrackBase;
             if (bushTrack[k * st + b] == 255) { size = 0.15f; return true; }
             size = bushTrack[k * st + 2 * nb + b] / 250f;
             sampleTick = Mathf.Min(kt, tick);

@@ -36,6 +36,15 @@ GraphicsSettings:
   - {fileID: 10783, guid: 0000000000000000f000000000000000, type: 0}
   - {fileID: 4800000, guid: 79e6c14e20adae340b1f23404f833e97, type: 3}
   - {fileID: 4800000, guid: 0406db5a14f94604a8c57ccfbc9f3b46, type: 3}
+  - {fileID: 4800000, guid: 4a3868050a024624babd552ae75db40c, type: 3}
+  - {fileID: 4800000, guid: 6e8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e, type: 3}
+  - {fileID: 4800000, guid: 6e708d8dc69e58943887e9c505f7e436, type: 3}
+  - {fileID: 4800000, guid: 411d72915deea2f4e97adbef7630d47a, type: 3}
+  - {fileID: 4800000, guid: acd7fcf0828a25a4e8a61043f9404bce, type: 3}
+  - {fileID: 4800000, guid: 3b7d1f5a9c2e4b6d8f0a1c3e5b7d9f21, type: 3}
+  - {fileID: 4800000, guid: 5e1f0c7a9b3d4e2f8a6c1b0d9e7f3a21, type: 3}
+  - {fileID: 4800000, guid: b4d2c25b6a197be4a89626ec495e8643, type: 3}
+  - {fileID: 4800000, guid: 87b6e66d8021cc3419d0e241123eefd8, type: 3}
   m_PreloadedShaders: []
   m_PreloadShadersBatchTimeLimit: -1
   m_GraphicsStateCollection: {fileID: 0}
@@ -56,7 +65,7 @@ GraphicsSettings:
   m_TierSettings: []
   m_LightmapStripping: 0
   m_FogStripping: 0
-  m_InstancingStripping: 0
+  m_InstancingStripping: 2
   m_BrgStripping: 2
   m_DefaultLightBaker: 0
   m_LightmapKeepPlain: 1

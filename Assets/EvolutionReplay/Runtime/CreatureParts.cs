@@ -82,6 +82,15 @@ namespace EvolutionReplay
             var B = c.B; var pal = c.pal; var main = c.main;
             float S = c.S, br = c.br, by = c.by, sprawl = c.sprawl;
             var rest = V(x0, by - br * 0.35f, side * br * 0.65f);
+            if (c.bp != null)
+            {   // the player's line (CreatureBlueprint): a leg set free sits on its socket on the skin; else it rides the spine
+                if (c.legChains != null && idx < c.legChains.Count && c.bp.RootFree(c.legChains[idx].k))
+                {
+                    var lgr = c.legChains[idx].g;
+                    rest = Surface(c, new Socket((float)lgr.u, Pi * (1f - (float)lgr.th)), side);
+                }
+                else { rest.x = MapX(c, x0); rest.y += DyAt(c, x0); }
+            }
             var hip = c.pose != null ? c.pose.Point(rest) : rest;   // the hip where the posture put it
             float x = hip.x;
             float L = c.lh * (0.35f + 0.65f * amt);        // a pair still growing in is short and thin
@@ -108,6 +117,7 @@ namespace EvolutionReplay
             // the near bodies can bend their legs with IK (EvoCreatures): Shin(knee, foot) starts the lower part
             float th = (0.085f + 0.02f * c.size) * math.pow(S, 0.5f) * (0.5f + 0.5f * amt);
             if (c.chainLegTh != null && idx < c.chainLegTh.Length) th *= c.chainLegTh[idx];
+            th *= ToonLimb;
             var nail = pal.dark * 0.6f + pal.horn * 0.4f;
             switch (c.d.legs)
             {
@@ -134,7 +144,7 @@ namespace EvolutionReplay
                     var knee = V(x + 0.18f * L, hip.y - L * 0.36f, z);
                     var ankle = V(x - 0.15f * L, 0.3f * L + lift + 0.05f * S, z);
                     var foot = V(x - 0.03f * L, 0.06f * S + lift, z);
-                    var scale = pal.shell * 0.5f + pal.horn * 0.5f;
+                    var scale = main * 0.78f + pal.shell * 0.22f;     // the shank the body's colour, a shade darker (grey shanks read as a separate part)
                     B.Cone(hip, knee, th * 1.7f, th * 0.9f, main, 0.08f * S);
                     Shin(B, thigh, idx, knee, foot);
                     B.Cone(knee, ankle, th * 0.62f, th * 0.42f, scale, 0.03f * S, 0.45f, 0, PatNone);
@@ -178,7 +188,8 @@ namespace EvolutionReplay
                     B.Ell(knee, th * 1.0f, joint, 0.01f * S, 0.45f, 0, PatNone);
                     B.Cone(knee, mid, th * 0.85f, th * 0.6f, main, 0.01f * S);
                     B.Ell(mid, th * 0.68f, joint, 0.01f * S, 0.45f, 0, PatNone);
-                    B.Cone(mid, foot, th * 0.55f, th * 0.1f, pal.dark * 0.7f + main * 0.3f, 0.01f * S, 0.5f, 0, PatNone);
+                    B.Cone(mid, foot, th * 0.55f, th * 0.32f, pal.dark * 0.7f + main * 0.3f, 0.01f * S, 0.5f, 0, PatNone);
+                    B.Ell(foot, th * 0.4f, pal.dark * 0.7f + main * 0.3f, 0.01f * S, 0.5f, 0, PatNone);       // a round toe, not a needle point
                     var b0 = knee + (mid - knee) * 0.5f;
                     B.Cone(b0, b0 + V(-th * 0.4f, th * 1.4f, side * th * 0.5f), th * 0.2f, th * 0.02f, pal.dark, 0, 0.5f, 0, PatNone);
                     break;
@@ -208,6 +219,9 @@ namespace EvolutionReplay
             {   // the chain's tip at the foot (ground grip is expected of a leg: only traction past 0.5 shows)
                 var lg = c.legChains[idx].g;
                 var tg = B.s.groups[thigh];
+                tg.chain = c.legChains[idx].k; tg.tip = tg.foot;
+                var last = B.s.groups[B.s.groups.Count - 1];
+                if (last.parent == tg) { last.chain = tg.chain; last.tip = tg.foot; }
                 var footP = (float3)tg.foot;
                 var kneeP = (float3)tg.knee;
                 var fd = math.normalizesafe(footP - kneeP, V(0, -1, 0));
@@ -216,6 +230,26 @@ namespace EvolutionReplay
             }
             B.End();
             if (dangle) B.s.groups[thigh].dangle = true;
+            if (c.bp != null && c.legChains != null && idx < c.legChains.Count) BendLeg(c, thigh, c.legChains[idx].k, side);
+        }
+
+        /// <summary>The player's line: turn the leg at the hip (the whole leg) and then the shin at the knee, by the shape's
+        /// bends (CreatureBlueprint: segment 0 the thigh, 1 the shin).</summary>
+        static void BendLeg(Ctx c, int thigh, int chain, float side)
+        {
+            var s = c.B.s;
+            var tg = s.groups[thigh];
+            int shin = -1;
+            for (int g = thigh + 1; g < s.groups.Count; g++) if (s.groups[g].parent == tg && s.groups[g].kind == "shin") { shin = g; break; }
+            var q0 = Q(c.bp.Bend(chain, 0, side)); var q1 = Q(c.bp.Bend(chain, 1, side));
+            float3 hip = tg.pivot, knee = tg.knee, foot = tg.foot;
+            TurnRows(s, thigh, hip, q0, hip);
+            if (shin >= 0) TurnRows(s, shin, hip, q0, hip);
+            float3 knee1 = hip + math.mul(q0, knee - hip), foot1 = hip + math.mul(q0, foot - hip);
+            if (shin >= 0) TurnRows(s, shin, knee1, q1, knee1);
+            foot1 = knee1 + math.mul(q1, foot1 - knee1);
+            tg.knee = (UnityEngine.Vector3)knee1; tg.foot = (UnityEngine.Vector3)foot1; tg.tip = (UnityEngine.Vector3)foot1;
+            if (shin >= 0) { s.groups[shin].pivot = (UnityEngine.Vector3)knee1; if (s.groups[shin].chain >= 0) s.groups[shin].tip = (UnityEngine.Vector3)foot1; }
         }
 
         /// <summary>Close the thigh (hip to knee) and start the shin group, pivoting at the knee. foot: where the leg
@@ -226,167 +260,6 @@ namespace EvolutionReplay
             t.ik = true; t.knee = knee; t.foot = foot; t.pair = pair;
             B.Begin("shin", knee, t.side, t.phase, math.length(foot - knee));
             B.s.groups[B.s.groups.Count - 1].parent = t;
-        }
-
-        // ------------------------------------------------------------ horns
-        static void Horns(Ctx c, float horns)
-        {
-            if (horns <= 0.05f) return;
-            var B = c.B; var pal = c.pal; float S = c.S, hr = c.hr;
-            float hl = (0.25f + 0.3f * horns) * math.pow(S, 0.8f) * Ramp(horns);
-            float hw = (0.045f + 0.02f * horns) * S * (0.5f + 0.5f * Ramp(horns));
-            var head = c.head;
-            switch (c.d.horns)
-            {
-                case HornDesign.Ram:
-                    // heavy ridged horns coiling back, down and forward round the ears
-                    foreach (int side in Sides)
-                    {
-                        var bse = head + V(-hr * 0.05f, hr * 0.72f, side * hr * 0.5f);
-                        float R0 = hl * 0.42f;
-                        var cen = bse - V(0, R0, 0);
-                        var pts = new List<float3>();
-                        for (int i = 0; i <= 10; i++)
-                        {
-                            float t = i / 10f, th = Pi * 0.5f + 1.6f * Pi * t, r = R0 * (1f - 0.42f * t);
-                            pts.Add(cen + V(math.cos(th) * r, math.sin(th) * r, side * (hl * 0.08f + hl * 0.4f * t)));
-                        }
-                        Ridged(B, pts, hw * 1.9f, hw * 0.4f, pal.horn * 0.85f + pal.shell * 0.15f, 0.015f * S, 0.5f, PatNone);
-                    }
-                    break;
-                case HornDesign.Antler:
-                    // branching antlers: a beam up and back with tines forward, forked at the top
-                    var antler = pal.horn * 0.65f + pal.shell * 0.35f;
-                    foreach (int side in Sides)
-                    {
-                        var bse = head + V(-hr * 0.15f, hr * 0.75f, side * hr * 0.4f);
-                        var beam = new List<float3>();
-                        for (int i = 0; i <= 5; i++)
-                        {
-                            float u = i / 5f;
-                            beam.Add(bse + V(-hl * 0.45f * u + hl * 0.3f * u * u, hl * 1.15f * u, side * hl * 0.55f * u));
-                        }
-                        B.Ell(bse, V(hw * 1.5f, hw * 0.7f, hw * 1.5f), antler * 0.8f, 0.01f * S, 0.3f, 0, PatNone);   // burr
-                        B.Chain(beam, hw * 1.15f, hw * 0.45f, antler, 0, 0.02f * S, 0.4f, PatNone);
-                        foreach (var (at, dir, len) in new[] { (1, V(0.8f, 0.55f, 0.1f), 0.45f), (3, V(0.7f, 0.7f, 0.15f), 0.4f), (5, V(-0.35f, 0.6f, 0.6f), 0.3f), (5, V(0.55f, 0.75f, 0f), 0.32f) })
-                        {
-                            var p = beam[at];
-                            var d = math.normalize(dir * V(1, 1, side));
-                            B.Chain(new[] { p, p + d * hl * len * 0.55f + V(0, hl * 0.04f, 0), p + d * hl * len + V(0, hl * 0.1f, 0) },
-                                    hw * 0.75f, hw * 0.22f, antler, 0, 0.015f * S, 0.4f, PatNone);
-                        }
-                    }
-                    break;
-                case HornDesign.Nose:
-                {
-                    // a great curved horn on the snout, a smaller one behind it, and brow nubs
-                    var bse = c.snout + V(c.sl * 0.35f, c.snh * 0.75f, 0);
-                    var pts = new List<float3>();
-                    foreach (float u in Linspace(0, 1, 6)) pts.Add(bse + V(hl * (0.25f * u - 0.3f * u * u), hl * 1.05f * u, 0));
-                    B.Chain(pts, hw * 2.3f, hw * 0.15f, pal.horn, 0.02f * S, 0.03f * S, 0.6f, PatNone);
-                    var b2 = head + V(hr * 0.55f, hr * 0.72f, 0);
-                    var p2 = new List<float3>();
-                    foreach (float u in Linspace(0, 1, 4)) p2.Add(b2 + V(-hl * 0.15f * u * u, hl * 0.45f * u, 0));
-                    B.Chain(p2, hw * 1.4f, hw * 0.15f, pal.horn, 0.02f * S, 0.02f * S, 0.6f, PatNone);
-                    foreach (int side in Sides)
-                    {
-                        var nb = head + V(-hr * 0.05f, hr * 0.78f, side * hr * 0.5f);
-                        B.Cone(nb, nb + V(-hl * 0.05f, hl * 0.16f, side * hl * 0.08f), hw * 0.9f, hw * 0.3f, pal.horn, 0.01f * S, 0.5f, 0, PatNone);
-                    }
-                    break;
-                }
-                case HornDesign.Lyre:
-                    // tall ringed horns in an S, flaring out at the tips, tipped with the accent colour
-                    foreach (int side in Sides)
-                    {
-                        var bse = head + V(-hr * 0.1f, hr * 0.78f, side * hr * 0.35f);
-                        var pts = new List<float3>();
-                        foreach (float u in Linspace(0, 1, 9))
-                            pts.Add(bse + V(-hl * 0.25f * u + hl * 0.12f * math.sin(Pi * u), hl * 1.35f * u,
-                                            side * hl * (0.38f * math.sin(Pi * u * 0.85f) + 0.25f * u * u * u)));
-                        Ridged(B, pts, hw * 1.15f, hw * 0.35f, pal.horn, 0, 0.55f, PatNone, 0.8f);
-                        B.Ell(pts[pts.Count - 1], hw * 0.6f, pal.accent, 0.01f * S, 0.7f, 0, PatNone);
-                    }
-                    break;
-                default:   // Swept: the original back-swept pair, plus a nose horn on big horn genes
-                    foreach (int side in Sides)
-                    {
-                        var bse = head + V(-hr * 0.1f, hr * 0.75f, side * hr * 0.45f);
-                        var pts = new List<float3> { bse };
-                        for (int i = 1; i < 6; i++)
-                        {
-                            float u = i / 5f;
-                            pts.Add(bse + V(-hl * 0.7f * u * u, hl * (0.9f * u - 0.25f * u * u), side * hl * 0.35f * u));
-                        }
-                        B.Chain(pts, hw, hw * 0.12f, pal.horn, 0, 0.03f * S, 0.6f, PatNone);
-                    }
-                    if (horns > 1.4f)
-                    {
-                        var bse = c.snout + V(c.sl * 0.3f, hr * 0.3f, 0);
-                        var pts = new List<float3>();
-                        foreach (float u in Linspace(0, 1, 4)) pts.Add(bse + V(hl * 0.25f * u, hl * 0.55f * u + hl * 0.1f * u * u, 0));
-                        B.Chain(pts, hw * 1.1f, hw * 0.12f, pal.horn, 0, 0.03f * S, 0.6f, PatNone);
-                    }
-                    break;
-            }
-        }
-
-        // ------------------------------------------------------------ antennae
-        static void Antennae(Ctx c, float ant, float glow)
-        {
-            if (ant <= 0.05f) return;
-            var B = c.B; var pal = c.pal; float S = c.S, hr = c.hr;
-            float al = (0.3f + 0.3f * ant) * math.pow(S, 0.7f) * Ramp(ant);
-            foreach (int side in Sides)
-            {
-                var bse = c.head + V(hr * 0.35f, hr * 0.8f, side * hr * 0.25f);
-                var pts = new List<float3>();
-                B.Begin("antenna", bse, side, side > 0 ? 0f : 1.7f, al);
-                switch (c.d.antennae)
-                {
-                    case AntennaDesign.Plume:
-                    {
-                        // feathery combs like a moth's: a curved rachis with a fringe of barbs on both sides
-                        foreach (float u in Linspace(0, 1, 7)) pts.Add(bse + V(al * 0.45f * u - al * 0.2f * u * u, al * (0.85f * u - 0.1f * u * u), side * al * 0.4f * u));
-                        B.Chain(pts, 0.02f * S, 0.01f * S, pal.dark, 0, 0.02f * S, 0.4f, PatNone);
-                        for (int i = 1; i < pts.Count; i++)
-                        {
-                            var t = math.normalize(pts[i] - pts[i - 1]);
-                            var sv = math.normalize(math.cross(t, V(0, 1, 0)) + V(0, 0.001f, 0));
-                            float u = i / (float)(pts.Count - 1), bl_ = al * 0.2f * math.sin(Pi * (0.15f + 0.8f * u));
-                            foreach (int s2 in Sides)
-                                B.Cone(pts[i], pts[i] + (sv * s2 + t * 0.6f) * bl_, 0.012f * S, 0.003f * S, pal.membrane, 0, 0.3f, 0, PatNone);
-                        }
-                        break;
-                    }
-                    case AntennaDesign.Club:
-                    {
-                        // a string of beads swelling into a coloured club
-                        foreach (float u in Linspace(0, 1, 7)) pts.Add(bse + V(al * 0.55f * u * u, al * (0.9f * u - 0.15f * u * u), side * al * 0.3f * u));
-                        B.Chain(pts, 0.016f * S, 0.012f * S, pal.dark, 0, 0.01f * S, 0.4f, PatNone);
-                        for (int i = 1; i < pts.Count - 1; i++) B.Ell(pts[i], (0.018f + 0.004f * i) * S, pal.dark, 0.008f * S, 0.4f, 0, PatNone);
-                        var tip = pts[pts.Count - 1];
-                        var tt = math.normalize(tip - pts[pts.Count - 2]);
-                        Orient(tt, V(0, 1, 0), out var f, out var uu, out var ss);
-                        B.Ell(tip, V(0.08f * S, 0.04f * S, 0.04f * S), pal.accent, 0.01f * S, 0.7f, glow > 0.3f ? 1.2f : 0f, PatNone, axes: new float3x3(f, ss, uu));
-                        break;
-                    }
-                    case AntennaDesign.Whip:
-                    {
-                        // long thin whips sweeping back over the body
-                        float L = al * 1.7f;
-                        foreach (float u in Linspace(0, 1, 9)) pts.Add(bse + V(L * (0.3f * u - 0.95f * u * u), L * (0.7f * u - 0.3f * u * u), side * L * 0.28f * u));
-                        B.Chain(pts, 0.018f * S, 0.005f * S, pal.dark, 0, 0.015f * S, 0.4f, PatNone);
-                        break;
-                    }
-                    default:   // Bulb: the original, a glowing bulb on the tip
-                        foreach (float u in Linspace(0, 1, 6)) pts.Add(bse + V(al * 0.6f * u * u, al * (0.9f * u - 0.15f * u * u), side * al * 0.35f * u));
-                        B.Chain(pts, 0.022f * S, 0.012f * S, pal.dark, 0, 0.02f * S, 0.4f, PatNone);
-                        B.Ell(pts[pts.Count - 1], 0.045f * S * (0.8f + 0.2f * ant), pal.glow, 0, 0.8f, 1.6f, PatNone);
-                        break;
-                }
-                B.End();
-            }
         }
 
         // ------------------------------------------------------------ wings
@@ -458,118 +331,6 @@ namespace EvolutionReplay
                 }
                 B.End();
             }
-        }
-
-        // ------------------------------------------------------------ tail
-        static void Tail(Ctx c, float tailG, float fins)
-        {
-            var B = c.B; var pal = c.pal; var main = c.main;
-            float S = c.S, bl = c.bl; bool legless = c.legless;
-            var t0 = c.spine[0];
-            // even a starting tail (gene near 0) is a proper tail, not a stub; the gene grows it from there
-            float tl = bl * (legless ? 1.3f : 1.0f + 0.8f * c.sprawl) + 0.25f * fins * S + 0.6f * math.pow(math.max(tailG, 0), 0.8f) * S;
-            float r0 = t0.w * (0.85f + 0.1f * math.min(tailG, 2)), r1 = (0.03f + 0.03f * math.min(tailG, 2)) * S;
-            var pts = new List<float3> { t0.xyz };
-            c.tailGid = B.Begin("tail", t0.xyz, length: tl);
-            switch (c.d.tail)
-            {
-                case TailDesign.Stinger:
-                {
-                    // a segmented tail arching up over the back, ending in a venom bulb and a barb
-                    float R = tl * 0.4f;
-                    var cen = t0.xyz + V(0, R, 0);
-                    for (int i = 1; i <= 9; i++)
-                    {
-                        float ph = Pi * 1.12f * i / 9f;
-                        pts.Add(cen + V(-math.sin(ph) * R * 1.15f, -math.cos(ph) * R, 0));
-                    }
-                    Ridged(B, pts, r0 * 0.85f, 0.05f * S, main, 0.03f * S, 0.4f, CreatureShape.PatSkin, 0.8f);
-                    var end = pts[pts.Count - 1];
-                    float bR = (0.1f + 0.04f * math.min(tailG, 2f)) * S;
-                    var bulb = end + V(bR * 0.5f, bR * 0.2f, 0);
-                    B.Ell(bulb, V(bR * 1.25f, bR, bR), Mix(main, pal.warn, 0.55f), 0.02f * S, 0.8f, 0.15f, PatNone);
-                    B.Cone(bulb + V(bR * 0.9f, -bR * 0.3f, 0), bulb + V(bR * 2.2f, -bR * 1.4f, 0), bR * 0.4f, 0.004f * S, pal.teeth, 0, 0.8f, 0, PatNone);
-                    c.tailTip = bulb;
-                    break;
-                }
-                case TailDesign.Club:
-                {
-                    // a stiff tail ending in a bony mace, with plates along it
-                    for (int i = 1; i < 5; i++)
-                    {
-                        float u = i / 4f;
-                        pts.Add(V(t0.x - tl * u, t0.y + (legless ? 0.02f : 0.1f) * tl * u * u - (legless ? 0f : 0.05f * tl * u), 0));
-                    }
-                    B.Chain(pts, r0, r1 * 1.4f, main, 0.06f * S, spec: 0.35f);
-                    var bone = Mix(pal.shell, pal.horn, 0.35f);
-                    for (int i = 1; i < 4; i++)
-                        B.Ell(pts[i] + V(0, r0 * (1f - i / 4.5f) * 0.75f, 0), V(0.07f * S, 0.03f * S, 0.06f * S), bone, 0.01f * S, 0.5f, 0, PatShell);
-                    float mR = (0.13f + 0.05f * math.min(tailG, 2f)) * S;
-                    var mace = pts[pts.Count - 1] + V(-mR * 0.6f, 0, 0);
-                    B.Ell(mace, V(mR * 1.15f, mR * 0.85f, mR), bone, 0.04f * S, 0.5f, 0, PatShell);
-                    foreach (var d in new[] { V(0, 1, 0), V(0, -0.3f, 1), V(0, -0.3f, -1), V(-1, 0.2f, 0) })
-                    {
-                        var dn = math.normalize(d);
-                        var b0 = mace + dn * mR * 0.8f;
-                        B.Cone(b0, b0 + dn * mR * 0.7f, mR * 0.3f, 0.005f * S, pal.horn, 0.01f * S, 0.6f, 0, PatNone);
-                    }
-                    c.tailTip = mace;
-                    break;
-                }
-                case TailDesign.Fluke:
-                {
-                    // a flat swimming tail: two broad horizontal flukes (so it beats up and down, like a whale's)
-                    B.s.groups[c.tailGid].upDown = true;
-                    for (int i = 1; i < 5; i++)
-                    {
-                        float u = i / 4f;
-                        pts.Add(V(t0.x - tl * u, t0.y + 0.06f * tl * u * u, 0));
-                    }
-                    B.Chain(pts, r0, r1, main, 0.06f * S, spec: 0.35f);
-                    var tip = pts[pts.Count - 1];
-                    float fl = (0.22f + 0.12f * math.min(fins, 2f) + 0.06f * math.min(tailG, 2f)) * S;
-                    foreach (int side in Sides)
-                        Blade(B, tip + V(fl * 0.1f, 0, 0), V(-0.55f, 0.02f, side * 0.85f), V(0, 1, 0), fl * 1.4f, fl * 0.42f, 0.032f * S, pal.fin, 0.04f * S, 0.5f, PatMem);
-                    c.tailTip = tip;
-                    break;
-                }
-                case TailDesign.Plume:
-                {
-                    // a short tail with a fanned spray of tail feathers
-                    for (int i = 1; i < 4; i++)
-                    {
-                        float u = i / 3f;
-                        pts.Add(V(t0.x - tl * 0.55f * u, t0.y + 0.12f * tl * u, 0));
-                    }
-                    B.Chain(pts, r0, r1 * 1.5f, main, 0.06f * S, spec: 0.35f);
-                    var tip = pts[pts.Count - 1];
-                    float lp = tl * (0.55f + 0.15f * math.min(tailG, 2f));
-                    for (int i = 0; i < 5; i++)
-                    {
-                        float a = (i - 2) * 0.32f;
-                        var dir = math.normalize(V(-1f, 0.25f + 0.05f * math.abs(i - 2), math.sin(a)));
-                        Blade(B, tip, dir, V(0, 1, 0), lp * (1f - 0.1f * math.abs(i - 2)), lp * 0.1f, 0.012f * S, i % 2 == 0 ? main : Mix(main, pal.membrane, 0.5f), 0.006f * S, 0.4f);
-                        B.Ell(tip + dir * lp * (0.95f - 0.1f * math.abs(i - 2)), V(0.04f * S, 0.015f * S, 0.04f * S), pal.accent, 0.005f * S, 0.4f, 0, PatNone);
-                    }
-                    c.tailTip = tip;
-                    break;
-                }
-                default:   // Taper: the original, with a knob on a big tail gene
-                {
-                    for (int i = 1; i < 5; i++)
-                    {
-                        float u = i / 4f;
-                        pts.Add(V(t0.x - tl * u, t0.y + (legless ? 0.05f : 0.25f) * tl * u * u - (legless ? 0f : 0.05f * tl * u), 0));
-                    }
-                    B.Chain(pts, r0, r1, main, 0.06f * S, spec: 0.35f);
-                    var tip = pts[pts.Count - 1];
-                    if (tailG > 1.2f)
-                        B.Ell(tip, (0.06f + 0.05f * tailG) * S, pal.horn * 0.5f + main * 0.5f, 0.03f * S, 0.5f, 0, PatNone);
-                    c.tailTip = tip;
-                    break;
-                }
-            }
-            B.End();
         }
 
         // ------------------------------------------------------------ fins
@@ -673,123 +434,6 @@ namespace EvolutionReplay
                     }
                     break;
                 }
-            }
-        }
-
-        // ------------------------------------------------------------ trunk
-        static void Trunk(Ctx c, float trunk)
-        {
-            if (trunk <= 0.05f) return;
-            var B = c.B; var pal = c.pal; float S = c.S, hr = c.hr;
-            float tl = (0.25f + 0.3f * trunk) * math.pow(S, 0.8f) * Ramp(trunk);
-            var bse = c.snout + V(c.sl * 0.75f, hr * 0.05f, 0);
-            var pts = new List<float3>();
-            B.Begin("trunk", bse, length: tl);
-            switch (c.d.trunk)
-            {
-                case TrunkDesign.Proboscis:
-                {
-                    // a slim sipping tube ending in a flared trumpet
-                    foreach (float u in Linspace(0, 1, 7)) pts.Add(bse + V(tl * (0.5f * u + 0.1f * u * u), -tl * (0.75f * u - 0.25f * u * u * u), 0));
-                    Ridged(B, pts, hr * 0.15f, hr * 0.08f, c.main, 0.04f * S, 0.4f, CreatureShape.PatSkin, 0.88f);
-                    var end = pts[pts.Count - 1];
-                    var t = math.normalize(end - pts[pts.Count - 2]);
-                    Orient(t, V(0, 1, 0), out var f, out var uu, out var ss);
-                    B.Ell(end + t * hr * 0.04f, V(hr * 0.06f, hr * 0.22f, hr * 0.22f), pal.lip, 0.02f * S, 0.4f, 0, PatNone, axes: new float3x3(f, uu, ss));
-                    B.Paint(end + t * hr * 0.09f, V(hr * 0.1f, hr * 0.1f, hr * 0.1f), pal.dark);
-                    break;
-                }
-                case TrunkDesign.Snorkel:
-                {
-                    // a short, thick upturned snorkel with a flat nostril disc
-                    float L = tl * 0.6f;
-                    foreach (float u in Linspace(0, 1, 5)) pts.Add(bse + V(L * 0.6f * u, L * 0.55f * u * u, 0));
-                    B.Chain(pts, hr * 0.34f, hr * 0.24f, c.main, 0.06f * S, spec: 0.35f);
-                    var end = pts[pts.Count - 1];
-                    var t = math.normalize(end - pts[pts.Count - 2]);
-                    Orient(t, V(0, 1, 0), out var f, out var uu, out var ss);
-                    B.Ell(end, V(hr * 0.07f, hr * 0.25f, hr * 0.25f), pal.lip, 0.03f * S, 0.3f, 0, PatNone, axes: new float3x3(f, uu, ss));
-                    foreach (int side in Sides) B.Paint(end + t * hr * 0.06f + V(0, 0, side * hr * 0.1f), V(hr * 0.06f, hr * 0.06f, hr * 0.06f), pal.dark);
-                    break;
-                }
-                default:   // Hose: the original curling trunk, with wrinkle rings
-                {
-                    foreach (float u in Linspace(0, 1, 7)) pts.Add(bse + V(tl * (0.35f * u + 0.25f * u * u * u), -tl * (0.9f * u - 0.35f * u * u * u), 0));
-                    B.Chain(pts, hr * 0.32f, hr * 0.13f, c.main, 0, 0.06f * S, 0.35f);
-                    for (int i = 1; i < pts.Count - 1; i++)
-                    {
-                        float r = hr * (0.32f - 0.19f * i / (pts.Count - 1));
-                        B.Paint(pts[i], V(r * 1.05f, r * 0.25f, r * 1.05f), c.main * 0.82f);
-                    }
-                    B.Ell(pts[pts.Count - 1], V(hr * 0.15f, hr * 0.12f, hr * 0.15f), pal.lip, 0.02f * S, 0.2f, 0, PatNone);
-                    break;
-                }
-            }
-            B.End();
-        }
-
-        // ------------------------------------------------------------ claws
-        static void Claws(Ctx c, float claws)
-        {
-            if (claws <= 0.05f) return;
-            var B = c.B; var pal = c.pal; float S = c.S, bl = c.bl, br = c.br, by = c.by;
-            float cl = (0.3f + 0.18f * claws) * math.pow(S, 0.8f) * Ramp(claws);
-            float cw = (0.05f + 0.025f * claws) * S * (0.5f + 0.5f * Ramp(claws));
-            var shellc = pal.shell * 0.8f + pal.horn * 0.2f;
-            foreach (int side in Sides)
-            {
-                var sh = V(bl * 0.6f, by - br * 0.1f, side * br * 0.75f);
-                B.Begin("claw", sh, side, side > 0 ? 0f : 2.1f, cl);
-                switch (c.d.claws)
-                {
-                    case ClawDesign.Scythe:
-                    {
-                        // a mantis's raptorial arm: a raised, toothed upper arm and a folded hooked blade
-                        var elbow = sh + V(cl * 0.55f, cl * 0.65f, side * cl * 0.22f);
-                        B.Cone(sh, elbow, cw * 1.4f, cw * 1.1f, c.main, 0.05f * S);
-                        var blade = new[] { elbow, elbow + V(cl * 0.1f, -cl * 0.55f, 0), elbow + V(-cl * 0.12f, -cl * 0.9f, 0) };
-                        B.Chain(blade, cw * 1.1f, cw * 0.25f, shellc, 0, 0.02f * S, 0.55f, PatNone);
-                        var end = blade[2];
-                        B.Cone(end, end + V(cl * 0.2f, cl * 0.02f, 0), cw * 0.35f, 0.004f * S, pal.teeth, 0, 0.7f, 0, PatNone);
-                        for (int i = 1; i <= 4; i++)
-                        {
-                            var p = Mix(sh, elbow, i / 5f);
-                            B.Cone(p, p + V(cl * 0.04f, -cw * 1.5f, 0), cw * 0.3f, 0.004f * S, pal.teeth, 0, 0.6f, 0, PatNone);
-                        }
-                        break;
-                    }
-                    case ClawDesign.Mallet:
-                    {
-                        // a club fist for smashing shells: thick forearm, round fist, studded knuckles
-                        var elbow = sh + V(cl * 0.3f, -cl * 0.3f, side * cl * 0.3f);
-                        var wrist = elbow + V(cl * 0.45f, cl * 0.06f, 0);
-                        B.Cone(sh, elbow, cw * 1.35f, cw * 1.15f, c.main, 0.06f * S);
-                        B.Cone(elbow, wrist, cw * 1.15f, cw * 1.45f, shellc, 0.02f * S, 0.5f, 0, PatNone);
-                        var fist = wrist + V(cl * 0.18f, 0, 0);
-                        B.Ell(fist, V(cl * 0.26f, cl * 0.22f, cl * 0.22f), shellc, 0.03f * S, 0.55f, 0, PatShell);
-                        foreach (int q in new[] { -1, 0, 1 })
-                            B.Ell(fist + V(cl * 0.24f, cl * 0.05f, q * cl * 0.1f), V(cl * 0.06f, cl * 0.05f, cl * 0.05f), pal.horn, 0.01f * S, 0.6f, 0, PatNone);
-                        break;
-                    }
-                    default:   // Pincer: the original crab claw
-                    {
-                        var elbow = sh + V(cl * 0.35f, -cl * 0.35f, side * cl * 0.35f);
-                        var wrist = elbow + V(cl * 0.55f, cl * 0.1f, -side * cl * 0.05f);
-                        B.Cone(sh, elbow, cw * 1.2f, cw, c.main, 0.06f * S);
-                        B.Cone(elbow, wrist, cw, cw * 0.9f, shellc, 0.02f * S, 0.5f, 0, PatNone);
-                        var palm = wrist + V(cl * 0.15f, 0, 0);
-                        B.Ell(palm, V(cl * 0.28f, cw * 1.6f + 0.02f * claws * S, cw * 1.3f), shellc, 0.03f * S, 0.55f, 0, PatNone);
-                        foreach (int up in new[] { 1, -1 })
-                        {
-                            var a = palm + V(cl * 0.18f, up * cw * 0.9f, 0);
-                            var m = a + V(cl * 0.22f, up * cw * 1.1f, 0);
-                            var e = m + V(cl * 0.15f, -up * cw * 1.1f, 0);
-                            B.Chain(new[] { a, m, e }, cw * 0.75f, cw * 0.12f, shellc, 0, 0.02f * S, 0.55f, PatNone);
-                        }
-                        break;
-                    }
-                }
-                B.End();
             }
         }
 
@@ -1100,52 +744,6 @@ namespace EvolutionReplay
             }
         }
 
-        // ------------------------------------------------------------ tentacles
-        static void Tentacles(Ctx c, float tent)
-        {
-            if (tent <= 0.05f) return;
-            var B = c.B; var pal = c.pal; float S = c.S, hr = c.hr;
-            int nT = 2 + 2 * (int)math.min(2f, tent);
-            float tl = 0.5f * S * math.pow(tent, 0.8f) * Ramp(tent);
-            var tc = Pal(c.main * 0.75f + pal.accent * 0.25f);
-            float r0 = 0.075f * S * Ramp(tent), r1 = 0.015f * S;
-            for (int q = 0; q < nT; q++)
-            {
-                int side = q % 2 == 1 ? -1 : 1;
-                float off = nT > 2 ? (q / 2) / (float)math.max(1, nT / 2 - 1) : 0.5f;
-                var bse = c.head + V(hr * (0.2f + 0.4f * off), -hr * 0.6f, side * hr * (0.15f + 0.3f * off));
-                var pts = new List<float3>();
-                foreach (float u in Linspace(0, 1, 7))
-                    pts.Add(bse + V(tl * (0.25f * u + 0.15f * math.sin(u * 5 + q)), -tl * 0.9f * u, side * tl * (0.25f * u + 0.1f * math.sin(u * 4 + q))));
-                B.Begin("tentacle", bse, side, q * 1.31f, tl);
-                B.Chain(pts, r0, r1, tc, 0, 0.04f * S, 0.55f);
-                switch (c.d.tentacles)
-                {
-                    case TentacleDesign.Suckered:
-                        // a row of pale suckers down the inner side
-                        for (int i = 1; i < pts.Count - 1; i++)
-                        {
-                            float r = r0 + (r1 - r0) * i / (pts.Count - 1);
-                            var toward = math.normalize(V(0.6f, 0, -side * 1f));
-                            B.Ell(pts[i] + toward * r * 0.75f, V(r * 0.5f, r * 0.5f, r * 0.5f), Pal(Mix(pal.lip, V(0.95f, 0.85f, 0.8f), 0.6f)), 0.008f * S, 0.6f, 0, PatNone);
-                        }
-                        break;
-                    case TentacleDesign.Fronded:
-                    {
-                        // feathery feeding fronds near the end and a flat paddle tip
-                        var end = pts[pts.Count - 1];
-                        var t = math.normalize(end - pts[pts.Count - 2]);
-                        for (int i = pts.Count - 3; i < pts.Count; i++)
-                            foreach (int sd in Sides)
-                                B.Cone(pts[i], pts[i] + math.normalize(V(0.4f, 0.2f, sd)) * tl * 0.14f, 0.012f * S, 0.003f * S, pal.fin, 0, 0.4f, 0, PatNone);
-                        Blade(B, end, t, V(0, 0, 1), tl * 0.18f, tl * 0.07f, 0.012f * S, pal.fin, 0.01f * S, 0.5f, PatMem);
-                        break;
-                    }
-                }
-                B.End();
-            }
-        }
-
         // ------------------------------------------------------------ ears
         static void Ears(Ctx c, float ears)
         {
@@ -1271,78 +869,6 @@ namespace EvolutionReplay
                 }
             }
             B.End();
-        }
-
-        // ------------------------------------------------------------ jumping legs
-        static void Jump(Ctx c, float jump)
-        {
-            if (jump <= 0.05f) return;
-            var B = c.B; var pal = c.pal; float S = c.S, bl = c.bl, br = c.br, by = c.by;
-            float jl = (0.5f + 0.4f * jump) * math.pow(S, 0.7f) * Ramp(jump);
-            float jt = (0.07f + 0.04f * jump) * S * (0.5f + 0.5f * Ramp(jump));
-            foreach (int side in Sides)
-            {
-                var hip = V(-bl * 0.5f, by - br * 0.15f, side * br * 0.72f);
-                B.Begin("jumpleg", hip, side, length: jl);
-                if (c.d.jump == JumpDesign.Cricket)
-                {
-                    // a cricket's leg: a long club-shaped thigh folded high, a thin spined shin
-                    var knee = hip + V(jl * 0.4f, jl * 0.5f, side * jl * 0.12f);
-                    var foot = V(hip.x - jl * 0.35f, 0.04f * S, side * (br * 0.82f + jl * 0.15f));
-                    B.Cone(hip, knee, jt * 1.7f, jt * 0.7f, c.main, 0.05f * S, 0.4f);
-                    B.Cone(knee, foot, jt * 0.42f, jt * 0.25f, Mix(c.main, pal.dark, 0.4f), 0.01f * S, 0.45f, 0, PatNone);
-                    for (int i = 1; i <= 3; i++)
-                    {
-                        var p = Mix(knee, foot, i / 4f);
-                        B.Cone(p, p + V(-jt * 0.9f, jt * 0.6f, 0), jt * 0.18f, 0.003f * S, pal.dark, 0, 0.5f, 0, PatNone);
-                    }
-                    B.Ell(foot + V(jt * 0.6f, 0, 0), V(jt * 1.1f, jt * 0.3f, jt * 0.4f), pal.dark, 0.01f * S, 0.4f, 0, PatNone);
-                }
-                else   // Frog: the original big folded pair
-                {
-                    var knee = hip + V(jl * 0.45f, jl * 0.3f, side * jl * 0.18f);
-                    var foot = V(hip.x - jl * 0.25f, 0.05f * S, side * (br * 0.82f + jl * 0.2f));
-                    B.Cone(hip, knee, jt * 1.6f, jt * 0.9f, c.main, 0.06f * S, 0.35f);
-                    B.Cone(knee, foot, jt * 0.85f, jt * 0.5f, c.main, 0.03f * S, 0.35f);
-                    B.Ell(foot + V(jt * 1.2f, 0, 0), V(jt * 2.4f, jt * 0.5f, jt * 0.9f), c.main, 0.03f * S, 0.3f);
-                }
-                B.End();
-            }
-        }
-
-        // ------------------------------------------------------------ digging claws
-        static void Dig(Ctx c, float dig, bool hasLegs)
-        {
-            if (dig <= 0.05f) return;
-            var B = c.B; var pal = c.pal; float S = c.S, bl = c.bl, br = c.br, by = c.by;
-            float dl = 0.16f * S * math.pow(dig, 0.7f) * Ramp(dig);
-            var dclaw = pal.dark * 0.5f + pal.horn * 0.5f;
-            float fx = hasLegs ? bl * 0.55f : bl * 0.7f;
-            foreach (int side in Sides)
-            {
-                var paw = V(fx + 0.05f * S, by - br * 0.8f, side * br * 0.62f);   // under the chest
-                B.Begin("dig", paw - V(dl * 0.6f, -dl * 0.3f, 0), side, side > 0 ? 0f : Pi);
-                if (c.d.dig == DigDesign.Spade)
-                {
-                    // a broad flat spade of a paw with five blunt claws
-                    B.Ell(paw, V(dl * 1.1f, dl * 0.32f, dl * 1.0f), c.main, 0.05f * S, 0.3f);
-                    for (int q = -2; q <= 2; q++)
-                    {
-                        var a = paw + V(dl * 0.75f, -dl * 0.05f, q * dl * 0.35f);
-                        B.Cone(a, a + V(dl * 0.55f, -dl * 0.25f, q * dl * 0.12f), dl * 0.2f, dl * 0.09f, dclaw, 0, 0.55f, 0, PatNone);
-                    }
-                }
-                else   // Rake: the original three long claws
-                {
-                    B.Ell(paw, V(dl * 0.9f, dl * 0.45f, dl * 0.75f), c.main, 0.05f * S, 0.3f);
-                    foreach (int q in new[] { -1, 0, 1 })
-                    {
-                        var a = paw + V(dl * 0.5f, 0, q * dl * 0.4f);
-                        B.Cone(a, a + V(dl * 1.1f, -dl * 0.45f, q * dl * 0.15f), dl * 0.22f, dl * 0.04f, dclaw, 0, 0.6f, 0, PatNone);
-                    }
-                }
-                B.End();
-            }
         }
     }
 }

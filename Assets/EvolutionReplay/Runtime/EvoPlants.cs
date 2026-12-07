@@ -35,6 +35,9 @@ namespace EvolutionReplay
         public float FruitCloseDist = 18f;
         const int BuildsPerFrame = 6;
         int builds;
+        // the plant being drawn is in view (EvoCull): only those spend the build budget, so a tree coming into view
+        // isn't kept waiting behind ones round the back of the camera
+        bool inView = true;
         readonly Matrix4x4[] chunk = new Matrix4x4[1023];
         public int drawn, deadCount;
         /// <summary>Ground kept bare (the player's home, SimRun.HOME_CLEAR): no plant is drawn inside, dead or alive.</summary>
@@ -135,7 +138,7 @@ namespace EvolutionReplay
         {
             int key = lk.BodyKey((int)st, v, state) * 2 + (far ? 1 : 0);
             if (bodyCache.TryGetValue(key, out var m)) return m;
-            if (builds >= BuildsPerFrame)                    // out of build budget this frame: the kind's plain look for now
+            if (builds >= BuildsPerFrame || !inView)         // out of build budget this frame (or out of view): the kind's plain look for now
             {
                 var dl = DefaultLook(st); int dk = dl.BodyKey((int)st, v, state) * 2 + (far ? 1 : 0);
                 if (!bodyCache.TryGetValue(dk, out m)) bodyCache[dk] = m = Body(st, v, state, dl, far);
@@ -149,7 +152,7 @@ namespace EvolutionReplay
         {
             int key = lk.FruitKey((int)st, v, level) * 2 + (close ? 1 : 0);
             if (fruitCache.TryGetValue(key, out var m)) return m;
-            if (builds >= BuildsPerFrame) return close ? FruitMesh(st, v, level, lk, false) : null;   // the cheap one meanwhile
+            if (builds >= BuildsPerFrame || !inView) return close ? FruitMesh(st, v, level, lk, false) : null;   // the cheap one meanwhile
             builds++;
             return fruitCache[key] = Fruit(st, v, level, lk, close);
         }
@@ -647,11 +650,142 @@ namespace EvolutionReplay
         /// <summary>Fruit on a plant: level 0 a few, 1 some, 2 laden; level 3 is flowers instead; 4 fallen under it.
         /// Everything sits on the canopy (or the ground under it) of the plant's Form.</summary>
         Mesh Fruit(Style st, int variant, int level, Look lk, bool close) =>
-            BuildFruit(st, variant, level, lk, close).ToMesh(level == 3 ? $"Flowers {st} {variant}" : level == 4 ? $"Fallen fruit {st} {variant}" : $"Fruit {st} {variant} {level}");
+            Register(BuildFruit(st, variant, level, lk, close).ToMesh(level == 3 ? $"Flowers {st} {variant}" : level == 4 ? $"Fallen fruit {st} {variant}" : $"Fruit {st} {variant} {level}"));
+
+        // ------------------------------------------------------------ single fruit
+        // Every fruit mesh remembers where each of its fruit sits (plant space) and which triangles are that fruit, so an
+        // animal can go for one real fruit: PickFruit finds it, Hide takes it off the plant while it's being eaten, and
+        // Loose is that fruit alone (centred on itself) to draw in a mouth or a hand (DrawLoose).
+        sealed class FruitSet
+        {
+            public readonly List<Vector4> at = new List<Vector4>();     // centre (plant space) and radius
+            public readonly List<FruitRange> range = new List<FruitRange>(); // first vertex, vertex count, first index, index count
+            public Dictionary<int, Mesh> without;                       // by mask of fruit taken off
+            public Mesh[] loose;
+        }
+        struct FruitRange { public int v0, vn, t0, tn; }
+        readonly Dictionary<Mesh, FruitSet> fruitSets = new Dictionary<Mesh, FruitSet>();
+        FruitSet building;                                  // the set BuildFruit is filling (registered with its mesh)
+
+        Mesh Register(Mesh m)
+        {
+            if (m != null && building != null && building.at.Count > 0) fruitSets[m] = building;
+            building = null;
+            return m;
+        }
+
+        void AddFruit(EvoWorld.MeshBuilder mb, Prim part, Matrix4x4 m, Color col, System.Random rng, float radius)
+        {
+            int v0 = mb.v.Count, t0 = mb.t.Count;
+            mb.Add(part, m, col, rng, 0.1f);
+            building.at.Add(new Vector4(m.m03, m.m13, m.m23, radius));
+            building.range.Add(new FruitRange { v0 = v0, vn = mb.v.Count - v0, t0 = t0, tn = mb.t.Count - t0 });
+        }
+
+        public struct FruitPick
+        {
+            public Vector3 p;            // world centre
+            public float r;              // world radius
+            public int plant, idx;
+            public bool fallen;
+            public Matrix4x4 m;          // the plant's matrix
+            public Mesh src;             // the fruit mesh it's on (for Hide)
+        }
+
+        /// <summary>The real fruit nearest a point (a mouth): on one plant (plant >= 0), or on any plant in fruit whose
+        /// crown comes within maxD. Fruit higher than the point costs upCost per unit above it (low fruit first).
+        /// Skips the one being eaten (Hide).</summary>
+        public bool PickFruit(Vector3 near, float maxD, int plant, Vector3 up, float upCost, out FruitPick pick)
+        {
+            pick = default;
+            float best = float.MaxValue; bool found = false;
+            foreach (var f in fruitSpots)
+            {
+                if (plant >= 0) { if (f.b != plant) continue; }
+                else
+                {
+                    var v = near - f.p;
+                    var hz = v - f.up * Vector3.Dot(v, f.up);
+                    if (hz.magnitude - f.r > maxD) continue;
+                }
+                for (int w = 0; w < 2; w++)
+                {
+                    var mesh = w == 0 ? f.fm : f.fall;
+                    if (mesh == null || !fruitSets.TryGetValue(mesh, out var set)) continue;
+                    float sc = (f.m.lossyScale.x + f.m.lossyScale.y + f.m.lossyScale.z) / 3f;
+                    int hidden = f.b != hidePlant ? 0 : mesh == hideA ? maskA : mesh == hideB ? maskB : 0;
+                    for (int q = 0; q < set.at.Count; q++)
+                    {
+                        if ((hidden >> q & 1) != 0) continue;
+                        var wp = f.m.MultiplyPoint3x4(set.at[q]);
+                        var d = wp - near;
+                        float s = d.magnitude + upCost * Mathf.Max(0f, Vector3.Dot(d, up));
+                        if (s >= best) continue;
+                        best = s; found = true;
+                        pick = new FruitPick { p = wp, r = set.at[q].w * sc, plant = f.b, idx = q, fallen = w == 1, m = f.m, src = mesh };
+                    }
+                }
+            }
+            return found;
+        }
+
+        /// <summary>Take fruit off one plant: those eaten (or being eaten) from it, as bit masks over the fruit of its
+        /// hanging-fruit mesh a and windfall mesh b (plant -1: none). Drawn so from the next frame; a mask only counts
+        /// while the plant still shows that mesh (when its fruit level changes, all of the new level shows).</summary>
+        public void Hide(int plant, Mesh a, int ma, Mesh b, int mb) { hidePlant = plant; hideA = a; maskA = ma; hideB = b; maskB = mb; }
+        int hidePlant = -1, maskA, maskB; Mesh hideA, hideB;
+
+        Mesh Hidden(Mesh m, int b, bool fallen)
+        {
+            if (m == null || b != hidePlant) return m;
+            int mask = m == hideA ? maskA : m == hideB ? maskB : 0;
+            if (mask == 0 || !fruitSets.TryGetValue(m, out var set)) return m;
+            mask &= (1 << set.at.Count) - 1;
+            if (mask == 0) return m;
+            set.without ??= new Dictionary<int, Mesh>();
+            if (set.without.TryGetValue(mask, out var done)) return done;
+            var tris = m.triangles;
+            var keep = new List<int>(tris.Length);
+            int at = 0;
+            for (int q = 0; q < set.range.Count; q++)
+            {
+                var r = set.range[q];
+                for (int i = at; i < r.t0; i++) keep.Add(tris[i]);        // anything between fruit (none today)
+                if ((mask >> q & 1) == 0) for (int i = r.t0; i < r.t0 + r.tn; i++) keep.Add(tris[i]);
+                at = r.t0 + r.tn;
+            }
+            for (int i = at; i < tris.Length; i++) keep.Add(tris[i]);
+            var o = new Mesh { name = m.name + " eaten", indexFormat = IndexFormat.UInt32 };
+            o.vertices = m.vertices; o.normals = m.normals; o.colors32 = m.colors32;
+            o.SetTriangles(keep, 0); o.RecalculateBounds();
+            if (set.without.Count > 32) { foreach (var x in set.without.Values) Object.Destroy(x); set.without.Clear(); }
+            return set.without[mask] = o;
+        }
+
+        /// <summary>The picked fruit alone, centred on itself (plant-space size: draw it with the plant's scale).</summary>
+        public Mesh Loose(in FruitPick pick)
+        {
+            if (pick.src == null || !fruitSets.TryGetValue(pick.src, out var set) || pick.idx >= set.at.Count) return null;
+            set.loose ??= new Mesh[set.at.Count];
+            if (set.loose[pick.idx] != null) return set.loose[pick.idx];
+            var r = set.range[pick.idx];
+            Vector3 c = set.at[pick.idx];
+            var vs = pick.src.vertices; var ns = pick.src.normals; var cs = pick.src.colors32; var ts = pick.src.triangles;
+            var v = new Vector3[r.vn]; var n = new Vector3[r.vn]; var col = new Color32[r.vn]; var t = new int[r.tn];
+            for (int i = 0; i < r.vn; i++) { v[i] = vs[r.v0 + i] - c; n[i] = ns[r.v0 + i]; col[i] = cs[r.v0 + i]; }
+            for (int i = 0; i < r.tn; i++) t[i] = ts[r.t0 + i] - r.v0;
+            var o = new Mesh { name = "Loose fruit" };
+            o.vertices = v; o.normals = n; o.colors32 = col; o.triangles = t; o.RecalculateBounds();
+            return set.loose[pick.idx] = o;
+        }
+
+        /// <summary>Draw a loose fruit this frame (world matrix).</summary>
+        public void DrawLoose(Mesh m, in Matrix4x4 w) { if (m != null) Graphics.RenderMesh(rp, m, 0, w); }
 
         EvoWorld.MeshBuilder BuildFruit(Style st, int variant, int level, Look lk, bool close = false, Form given = null)
         {
             var mb = new EvoWorld.MeshBuilder();
+            building = new FruitSet();
             var rng = new System.Random(5000 + (int)st * 31 + variant * 7 + level);
             float r = variant / (float)Variants + 0.1f, phase = r * 6f;
             bool flowers = level == 3, fallen = level == 4;
@@ -674,8 +808,8 @@ namespace EvolutionReplay
                 {
                     // ripe fruit dropped round the foot of the plant
                     float a = q * 2.4f + phase, d = form.foot * (0.45f + 0.5f * ((q * 0.618f + r) % 1f)) + 0.2f;
-                    mb.Add(fruit, Matrix4x4.TRS(new Vector3(Mathf.Cos(a) * d, 0.05f * size, Mathf.Sin(a) * d), Quaternion.Euler(q * 40 + 70, q * 70, 0), Vector3.one * 0.09f * size * fk),
-                           q % 2 == 1 ? EvoPalette.Snap(Color.Lerp(col, EvoPalette.Earth, 0.35f)) : col, rng, 0.1f);
+                    AddFruit(mb, fruit, Matrix4x4.TRS(new Vector3(Mathf.Cos(a) * d, 0.05f * size, Mathf.Sin(a) * d), Quaternion.Euler(q * 40 + 70, q * 70, 0), Vector3.one * 0.09f * size * fk),
+                             q % 2 == 1 ? EvoPalette.Snap(Color.Lerp(col, EvoPalette.Earth, 0.35f)) : col, rng, 0.09f * size * fk);
                     continue;
                 }
                 if (flowers)
@@ -693,20 +827,20 @@ namespace EvolutionReplay
                 {
                     // floating bladder pods at the top of the fronds
                     float a = q * 2.4f + phase;
-                    mb.Add(fruit, Matrix4x4.TRS(new Vector3(Mathf.Cos(a) * 0.6f, 0.95f, Mathf.Sin(a) * 0.6f), Quaternion.identity, new Vector3(0.16f, 0.06f, 0.16f) * size * fk), col, rng, 0.1f);
+                    AddFruit(mb, fruit, Matrix4x4.TRS(new Vector3(Mathf.Cos(a) * 0.6f, 0.95f, Mathf.Sin(a) * 0.6f), Quaternion.identity, new Vector3(0.16f, 0.06f, 0.16f) * size * fk), col, rng, 0.16f * size * fk);
                     continue;
                 }
                 if (st == Style.Nut)
                 {
                     // pods hanging from the underside of the canopy
                     var p = form.Surface(Spread(q, count, -0.8f, -0.45f, phase), out _);
-                    mb.Add(fruit, Matrix4x4.TRS(p - Vector3.up * fr * 0.6f, Hang(q), new Vector3(0.2f, 0.28f, 0.2f) * size * fk), col, rng, 0.1f);
+                    AddFruit(mb, fruit, Matrix4x4.TRS(p - Vector3.up * fr * 0.6f, Hang(q), new Vector3(0.2f, 0.28f, 0.2f) * size * fk), col, rng, 0.24f * size * fk);
                     continue;
                 }
                 // round the outside of the canopy (on top of a cactus), half out of the leaves
                 var dir = lk.succ == 1 && st != Style.Tree ? Spread(q, count, 0.55f, 0.98f, phase) : Spread(q, count, -0.45f, 0.5f, phase);
                 var at = form.Surface(dir, out var n);
-                mb.Add(fruit, Matrix4x4.TRS(at + n * fr * (form.pieces.Count > 2 ? 0.25f : 0f), Hang(q), Vector3.one * fr), col, rng, 0.1f);   // one-piece bodies are approximated: seat deeper
+                AddFruit(mb, fruit, Matrix4x4.TRS(at + n * fr * (form.pieces.Count > 2 ? 0.25f : 0f), Hang(q), Vector3.one * fr), col, rng, fr);   // one-piece bodies are approximated: seat deeper
             }
             return mb;
         }
@@ -715,12 +849,17 @@ namespace EvolutionReplay
         void Add(Mesh m, in Matrix4x4 mat, bool far = false)
         {
             if (m == null) return;
+            if (!EvoCull.Visible(m, mat, !far)) return;          // off screen (far ones cast no shadow)
             var bt = far ? batchFar : batch;
             if (!bt.TryGetValue(m, out var l)) bt[m] = l = new List<Matrix4x4>(256);
             l.Add(mat);
         }
 
-        public struct FruitSpot { public Vector3 p, up; public float h, r; }
+        public struct FruitSpot
+        {
+            public Vector3 p, up; public float h, r;
+            internal int b; internal Matrix4x4 m; internal Mesh fm, fall;   // fruit spots: the plant, its matrix, fruit and windfall meshes
+        }
         readonly List<FruitSpot> fruitSpots = new List<FruitSpot>();
         /// <summary>Living tall plants drawn this frame near the camera (where tree nests sit): base, up, height, crown radius.</summary>
         public readonly List<FruitSpot> crowns = new List<FruitSpot>();
@@ -1248,7 +1387,8 @@ namespace EvolutionReplay
             long key = ((long)b << 32) | (uint)life.tick;
             if (!ltrees.TryGetValue(key, out var t))
             {
-                if (lBuilds >= LBuildsPerFrame) return true;
+                // near trees first: far ones only take half the budget; nothing for trees out of view
+                if (lBuilds >= (far ? LBuildsPerFrame / 2 : LBuildsPerFrame) || !inView) return true;
                 lBuilds++;
                 t = new LTree { body = Trees.TreeGrowth.Grow(life.tree, Trees.TreeForest.Model()), lk = LookOf(life, st), st = st };
                 t.crown = CrownMix(t.lk, pp);
@@ -1269,7 +1409,7 @@ namespace EvolutionReplay
             }
             int state = isDead ? 2 : vig < 0.4f ? 1 : 0, v = Mathf.Abs(b) % Variants;
             int bi = state * 2 + (far ? 1 : 0);
-            if (t.bodies[bi] == null && lBuilds < LBuildsPerFrame)
+            if (t.bodies[bi] == null && lBuilds < LBuildsPerFrame && inView)
             {
                 lBuilds++;
                 Form form;
@@ -1287,19 +1427,20 @@ namespace EvolutionReplay
             var m = Matrix4x4.TRS(root, EvoPlanet.FrameRotation(pp) * Quaternion.Euler(0, rot, 0) * lean, Vector3.one * sc);
             Add(mesh, m, far);
             var lf = t.live;
+            Mesh hang = null, fall = null;
             if (!isDead && !far && lf != null)
             {
                 // fruit on the blobs (flowers before it sets), and windfall under a laden tree, as on the other plants
                 bool fclose = (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist;
                 int level = full > 0.04f ? (full < 0.3f ? 0 : full < 0.65f ? 1 : 2) : state == 0 && grown > 0.6f ? 3 : -1;
-                if (level >= 0) Add(LFruit(t, v, level, fclose), m);
-                if (full > 0.65f) Add(LFruit(t, v, 4, fclose), m);
+                if (level >= 0) { hang = LFruit(t, v, level, fclose); Add(Hidden(hang, b, false), m); }
+                if (full > 0.65f) { fall = LFruit(t, v, 4, fclose); Add(Hidden(fall, b, true), m); }
             }
             if (!isDead && lf != null && (pp - camPos).sqrMagnitude < 40000f)
             {
                 float h = (lf.centre.y + lf.size) * sc, r = lf.foot * sc;
                 crowns.Add(new FruitSpot { p = root, up = up, h = h, r = r });
-                if (full > 0.04f && (pp - camPos).sqrMagnitude < 8100f) fruitSpots.Add(new FruitSpot { p = root, up = up, h = h, r = r });
+                if (full > 0.04f && (pp - camPos).sqrMagnitude < 8100f) fruitSpots.Add(new FruitSpot { p = root, up = up, h = h, r = r, b = b, m = m, fm = full > 0.04f ? hang : null, fall = fall });
             }
             LTreesDrawn++;
             return true;
@@ -1309,10 +1450,10 @@ namespace EvolutionReplay
         {
             int fi = level * 2 + (close ? 1 : 0);
             if (t.fruit[fi] != null) return t.fruit[fi];
-            if (lBuilds >= LBuildsPerFrame) return close ? t.fruit[level * 2] : null;
+            if (lBuilds >= LBuildsPerFrame || !inView) return close ? t.fruit[level * 2] : null;
             lBuilds++;
             var mb = BuildFruit(t.st, v, level, t.lk, close, t.live);
-            return t.fruit[fi] = mb.v.Count == 0 ? null : mb.ToMesh("L-tree fruit");
+            return t.fruit[fi] = mb.v.Count == 0 ? Register(null) : Register(mb.ToMesh("L-tree fruit"));
         }
 
         void EvictLTrees()
@@ -1371,6 +1512,7 @@ namespace EvolutionReplay
                 var st = styleOf[kind]; int v = b % Variants;
                 if (isDead) deadCount++;
                 bool far = false;
+                float gP = 0f;
                 if (data.IsPlanet)
                 {
                     float d2 = (pp - camPos).sqrMagnitude;
@@ -1381,10 +1523,13 @@ namespace EvolutionReplay
                     if (bare) continue;                                                            // a home's cleared ground
                     if (d2 > 1600f && Vector3.Dot(pp.normalized, camPos) < horizon) continue;     // round the back of the globe
                     far = d2 > NearDist * NearDist;
+                    gP = world.HeightP(pp);
+                    inView = EvoCull.Visible(pp.normalized * (world.BaseR + gP + 5f), 12f, !far);   // a generous sphere: the tallest trees
                     if (far) { lk.thorn = 0; lk.wind = 0; lk.wet = 0; lk.broad = 0; }
                 }
+                else inView = true;                                                              // flat: the copies are culled as they're added
                 float rot = (b * 137.508f) % 360f;
-                float g = data.IsPlanet ? world.HeightP(pp) : world.Height(p.x, p.y);
+                float g = data.IsPlanet ? gP : world.Height(p.x, p.y);
                 if (life.tree != null && (st == Style.Tree || st == Style.Bush) && data.IsPlanet && DrawLTree(b, life, st, pp, camPos, isDead, vig, full, grown, rot, g, far, tick))
                 {
                     drawn++;
@@ -1410,15 +1555,19 @@ namespace EvolutionReplay
                     var up = pp.normalized;
                     var lean = isDead ? Quaternion.Euler(10f + (b % 7) * 2.5f, 0, 0) : Quaternion.identity;     // dead husks lean before they fall
                     var m = Matrix4x4.TRS(up * (world.BaseR + g), EvoPlanet.FrameRotation(pp) * Quaternion.Euler(0, rot, 0) * lean, scale);
-                    Add(body, m, far); Add(fm, m, far);
+                    Add(body, m, far); Add(Hidden(fm, b, false), m, far);
+                    Mesh fall = null;
+                    if (!isDead && !far && full > 0.65f && st != Style.Kelp)
+                    {
+                        fall = FruitMesh(st, v, 4, lk, (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist);   // windfall under laden plants
+                        Add(Hidden(fall, b, true), m);
+                    }
                     if (!isDead && full > 0.04f && body != null && (pp - camPos).sqrMagnitude < 8100f)
                     {
                         var bb = body.bounds;
                         fruitSpots.Add(new FruitSpot { p = up * (world.BaseR + g), up = up, h = bb.max.y * scale.y,
-                                                       r = Mathf.Max(bb.extents.x * scale.x, bb.extents.z * scale.z) });
+                                                       r = Mathf.Max(bb.extents.x * scale.x, bb.extents.z * scale.z), b = b, m = m, fm = fm, fall = fall });
                     }
-                    if (!isDead && !far && full > 0.65f && st != Style.Kelp)
-                        Add(FruitMesh(st, v, 4, lk, (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist), m);   // windfall under laden plants
                     if (!isDead && body != null && (st == Style.Tree || st == Style.Nut) && (pp - camPos).sqrMagnitude < 40000f)
                     {
                         var bb = body.bounds;
@@ -1439,6 +1588,7 @@ namespace EvolutionReplay
                         drawn++;
                     }
             }
+            inView = true;
             // preview trees (editor tools): drawn like any L-tree, in fruit, at their spots
             if (data.IsPlanet)
                 for (int i = 0; i < previewTrees.Count; i++)

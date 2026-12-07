@@ -13,6 +13,7 @@ using System.IO;
 using System.Text;
 using Unity.Collections;
 using Unity.Jobs;
+using EvolutionReplay.Trees;
 using static EvolutionReplay.Sim.SimTables;
 
 namespace EvolutionReplay.Sim
@@ -25,7 +26,7 @@ namespace EvolutionReplay.Sim
         // can differ only by chance (comparisons without the planet-to-planet spread)
         public int lifeSeed;
         public int ticks = 60000;
-        public int start = 2800;                  // starting animals
+        public int start = 2500;                  // starting animals
         public double scavengers = 0.04;          // share of the starting animals that are scavengers (FoundScavenger)
         public double swimmers = 0.05;            // share that are water dwellers (FoundSwimmer), started in open water
         public double predators = 0.07;           // share of the starting animals that are hunters (0 = plant eaters only).
@@ -46,6 +47,16 @@ namespace EvolutionReplay.Sim
         public double syncNear = 15.0;            // teacher within this distance (KIN_NEAR: a herd mate it can watch)
         public double syncBrainDist = 0.6;        // and with a brain no further than this (RMS per weight: ~20 generations of drift)
         public bool birthChoice = true;
+        // parallel interactions (SimKernel.Tiles.cs): PhaseB in spatial tiles side by side (needs parallel and birthChoice).
+        // Off = the old serial PhaseB, which keeps runs identical to those made before it.
+        public bool parallelInteract = true;
+        public int mateEvery;
+        public bool founderBase = true;               // start grazers and hunters from the evolved templates in FounderBase.cs
+        public bool nbrSense = true, alignConfuse = true;
+        public bool halfSense = true;                 // look around every other tick (SimKernel.halfSense)
+        public bool waterAhead = true;                // work out the water epoch ahead on a worker (same result; off = all at the epoch)   // neighbour-sense inputs and confusion by kin running beside the prey (SimKernel)
+        public bool fovea;                            // eye rays with a narrow centre ray (SimKernel.fovea)
+        public bool eyes;                             // eye rays instead of best-food / nearest-animal directions (SimKernel.eyes)                         // a waiting animal looks for a mate every this many ticks (0 or 1: every tick)
         public bool preyNonKin = true;            // the nearest-animal inputs and bite target skip their own kind (SimKernel.SameKind)
         public bool satiation = true;             // a full animal doesn't attack (SimKernel.SATED)
         public bool mimicImmune;                  // old rule: any look-alike can't be bitten, whatever it eats (mimicry as immunity)
@@ -56,6 +67,10 @@ namespace EvolutionReplay.Sim
         // Nov 2026: 0.4 each (with satiation and the same-kind bite rule): over 9 runs of 30k ticks hunters never died out
         // (lowest 15-48), 3.5-9.4% of deaths were kills; at 0.25 they sat at ~23 and fell to single digits.
         public double meatStore = 0.4, meatValue = 0.4;
+        public bool revivePredators = true;       // the last hunter gone, the best plant eater turns hunter (SimRun.Revive)
+        public bool reviveBody = true;            // ... in the last hunter's build (off: only its diet turns)
+        public bool shapeMating = true;           // mates are chosen by body plan as well as by the signal hue (SimKernel.ShapeMatch)
+        public double shapeWidth0 = 2.0;          // founders' shape_width: how much unlikeness of build they put up with in a mate
         public bool mating = true;                    // breeders look for a look-alike mate near them (genes and brain units from both); alone after a wait
         public bool siteFidelity = true;          // with no clutch, the own-nest inputs point to where it last nested (or was born): an evolved pull home
         public bool scavenge = true;                  // carcasses rot (rotten meat poisons all but the toxin tolerant: poison_skin); antennae smell carcasses far
@@ -67,6 +82,7 @@ namespace EvolutionReplay.Sim
         public double toxinShare = 0.3;
         public int toxinOff;
         public double toxinHarm = 1.0;
+        public double skinBite = 1.0;            // scale on the poison a biter takes from poison_skin (0: the experiment arm)
         // learning within a life: from its own meals (SimKernel.learnOn) and by copying adults (SimRun.Imitation)
         public bool learning = true, imitation = true;
         public bool learnBaseline = true;
@@ -151,7 +167,7 @@ namespace EvolutionReplay.Sim
         readonly Stopwatch clock = new Stopwatch();
 
         // recorder
-        readonly BinaryWriter wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, matingsF;
+        readonly BinaryWriter wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, matingsF, convertsF;
         readonly StreamWriter evf, census;
         BinaryWriter replayF;
         int nWframes = 1, nBtrack, nBirths, storyN, replaySnaps, replayChunks, nestRecs;
@@ -329,6 +345,7 @@ namespace EvolutionReplay.Sim
 
             // ---------------------------------------------------------------- animals
             AllocAnimals(P);
+            k.AllocTiles(P);
             foreach (var item in c.unlock.Split(','))
             {
                 if (item.Length == 0) continue;
@@ -347,13 +364,18 @@ namespace EvolutionReplay.Sim
             }
             k.rng.Seed((uint)(c.lifeSeed != 0 ? c.lifeSeed * 7919 + c.seed : c.seed));
             k.gestTicks = c.gestation; k.youngWeak = c.youngWeak; k.nestScale = c.nesting; k.birthChoice = c.birthChoice;
-            k.preyNonKin = c.preyNonKin; k.mimicImmune = c.mimicImmune; k.satiation = c.satiation; k.meatSmell = c.meatSmell; k.meatBreed = c.meatBreed; k.meatStore = c.meatStore; k.meatValue = c.meatValue; k.mating = c.mating; k.scavenge = c.scavenge; k.siteFid = c.siteFidelity; k.toxOn = c.toxins; k.toxHarm = c.toxinHarm; k.learnOn = c.learning; k.keepIO = c.imitation || c.learning; k.seeDiet = c.seeDiet; k.learnBase = c.learnBaseline; k.learnMeals = c.learnMeals; k.learnFear = c.learnFear; k.learnUpkeep = c.learnUpkeep;
+            k.parB = c.parallel && c.parallelInteract && c.birthChoice;
+            k.mateEvery = c.mateEvery > 0 ? c.mateEvery : 1;
+            k.eyes = c.eyes; k.fovea = c.fovea; k.nbrSense = c.nbrSense; k.alignConfuse = c.alignConfuse; k.halfSense = c.halfSense;
+            k.prSeed = (ulong)(c.lifeSeed != 0 ? c.lifeSeed * 7919L + c.seed : c.seed) * 0x9E3779B97F4A7C15UL + 12345UL;
+            k.preyNonKin = c.preyNonKin; k.mimicImmune = c.mimicImmune; k.shapeMating = c.shapeMating; k.satiation = c.satiation; k.meatSmell = c.meatSmell; k.meatBreed = c.meatBreed; k.meatStore = c.meatStore; k.meatValue = c.meatValue; k.mating = c.mating; k.scavenge = c.scavenge; k.siteFid = c.siteFidelity; k.toxOn = c.toxins; k.toxHarm = c.toxinHarm; k.skinBite = c.skinBite; k.learnOn = c.learning; k.keepIO = c.imitation || c.learning; k.seeDiet = c.seeDiet; k.learnBase = c.learnBaseline; k.learnMeals = c.learnMeals; k.learnFear = c.learnFear; k.learnUpkeep = c.learnUpkeep;
 
             // ---------------------------------------------------------------- recorder
             storyF = new BinaryWriter(Out(Path.Combine(c.outDir, "story.bin")));
             nestsF = new BinaryWriter(Out(Path.Combine(c.outDir, "nests.bin")));
             lineage = new BinaryWriter(Out(Path.Combine(c.outDir, "lineage.bin")));
             matingsF = new BinaryWriter(Out(Path.Combine(c.outDir, "matings.bin")));     // int32 tick, id, mate id (RunPrepare: species)
+            convertsF = new BinaryWriter(Out(Path.Combine(c.outDir, "converts.bin")));   // int32 tick, id: plant eaters turned hunter (SimRun.Revive)
             File.WriteAllText(Path.Combine(c.outDir, "lineage_genes.txt"), NG.ToString(CultureInfo.InvariantCulture));   // record size (RunPrepare)
             evf = new StreamWriter(Out(Path.Combine(c.outDir, "events.log")));
             census = new StreamWriter(Out(Path.Combine(c.outDir, "census.csv")));
@@ -367,7 +389,8 @@ namespace EvolutionReplay.Sim
             for (int m = 0; m < 4; m++) head.Add("sown_" + MODE_NAMES[m]);
             foreach (var pk in PLANT_KINDS) head.Add("alive_" + pk);
             head.AddRange(new[] { "pregnant", "nests_now", "eggs_now", "nests_laid", "nests_hatched", "nests_lost", "eggs_lost", "hatchlings",
-                                  "laid_den", "laid_spawn", "laid_mound", "laid_high", "egg_layers", "egg_layer_meat", "tox_eaten", "tox_poison", "toxic_plants", "warn_hue_plants", "warn_hue_toxic", "learn_meals", "learn_bad_meals", "imitations", "imitations_parent", "pain_lessons", "alarm_lessons" });
+                                  "laid_den", "laid_spawn", "laid_mound", "laid_high", "egg_layers", "egg_layer_meat", "tox_eaten", "tox_poison", "toxic_plants", "warn_hue_plants", "warn_hue_toxic", "learn_meals", "learn_bad_meals", "imitations", "imitations_parent", "pain_lessons", "alarm_lessons", "stored", "store_eaten", "store_food",
+                                  "grp_align", "nb_front", "nb_side", "nb_back", "aligned_runners", "herd_share" });
             census.WriteLine(string.Join(",", head));
             foreach (var kd in KINDS) milestones[kd] = 0;
             if (c.replayEvery > 0) Directory.CreateDirectory(Path.Combine(c.outDir, "replay"));
@@ -393,8 +416,11 @@ namespace EvolutionReplay.Sim
             int N = MAXN;
             k.alive = new NativeArray<bool>(N, P); k.flying = new NativeArray<bool>(N, P); k.burrowed = new NativeArray<bool>(N, P);
             k.pos = new NativeArray<double>(N * 3, P); k.hdir = new NativeArray<double>(N * 3, P); k.energy = new NativeArray<double>(N, P);
-            k.genes = new NativeArray<double>(N * NG, P); k.brain = new NativeArray<double>(N * NWB, P); k.gbrain = new NativeArray<double>(N * NWB, P);
+            k.genes = new NativeArray<double>(N * NG, P); k.brain = new NativeArray<float>(N * NWB, P); k.gbrain = new NativeArray<float>(N * NWB, P);
+            k.grp = new NativeArray<float>(N * 4, P);
+            k.scanI = new NativeArray<int>(N * SimKernel.SCI, P); k.scanD = new NativeArray<double>(N * SimKernel.SCD, P);
             k.toxTaken = new NativeArray<double>(N, P);
+            k.ctrlUse = new NativeArray<double>(SimKernel.CU_N, P);
             k.tgtIn = new NativeArray<float>(N * NI, P); k.tgtB = new NativeArray<long>(N, P); k.tgtU = new NativeArray<long>(N, P); k.tgtUsed = new NativeArray<bool>(N, P); k.mealAvg = new NativeArray<double>(N, P);
             k.callCol = new NativeArray<float>(N * 3, P); k.scratchIn = new NativeArray<float>(NI, P); k.callOk = new NativeArray<bool>(N, P);
             k.callT = new NativeArray<long>(N, P); k.painT = new NativeArray<long>(N, P); k.lessonFrom = new NativeArray<long>(N, P); k.lessonT = new NativeArray<long>(N, P); k.heard = new NativeArray<int>(N, P);
@@ -423,21 +449,26 @@ namespace EvolutionReplay.Sim
             k.preg = new NativeArray<long>(N, P); k.pregN = new NativeArray<long>(N, P);
             k.nestOf = new NativeArray<long>(N, P); for (int i = 0; i < N; i++) { k.nestOf[i] = -1; k.grow0[i] = 1.0; }
             k.npos = new NativeArray<double>(NNEST * 3, P); k.negg = new NativeArray<double>(NNEST, P); k.ntime = new NativeArray<double>(NNEST, P);
-            k.ntemp = new NativeArray<double>(NNEST, P); k.ngenes = new NativeArray<double>(NNEST * NG, P); k.nbrain = new NativeArray<double>(NNEST * NWB, P);
+            k.ntemp = new NativeArray<double>(NNEST, P); k.ngenes = new NativeArray<double>(NNEST * NG, P); k.nbrain = new NativeArray<float>(NNEST * NWB, P);
             k.nowner = new NativeArray<long>(NNEST, P); k.nslot = new NativeArray<long>(NNEST, P); k.ntype = new NativeArray<long>(NNEST, P);
             k.neggs = new NativeArray<long>(NNEST, P); k.nplant = new NativeArray<long>(NNEST, P); k.nuid = new NativeArray<long>(NNEST, P);
             k.nstall = new NativeArray<long>(NNEST, P); k.ngrid_head = new NativeArray<long>(SimKernel.NCELL, P); k.ngrid_next = new NativeArray<long>(NNEST, P);
             k.nest_next = new NativeArray<long>(1, P);
             // the player's game (EvoPossession): mates, rally calls, home
             k.mateGenes = new NativeArray<double>(N * NG, P); k.pregMate = new NativeArray<bool>(N, P);
+            k.pregMateId = new NativeArray<long>(N, P);
             k.homeBound = new NativeArray<bool>(N, P); k.rally = new NativeArray<long>(N, P);
             k.intake = new NativeArray<double>(N, P);
             k.plankS = new NativeArray<double>(nwc, P); k.plankT = new NativeArray<long>(nwc, P);
             for (int c = 0; c < nwc; c++) k.plankT[c] = -1;                // full everywhere to start
             k.filtTake = new NativeArray<double>(N, P); k.filtCell = new NativeArray<int>(N, P);
             k.plankG = new NativeArray<double>(2, P); k.plankG[0] = 1.0;
-            k.mateBrain = new NativeArray<double>(N * NWB, P); k.mateWait = new NativeArray<long>(N, P);
-            k.cborn = new NativeArray<long>(NCAR, P); k.xstat = new NativeArray<double>(10, P);
+            k.mateBrain = new NativeArray<float>(N * NWB, P); k.mateWait = new NativeArray<long>(N, P);
+            k.cborn = new NativeArray<long>(NCAR, P); k.xstat = new NativeArray<double>(12, P);   // [10] fruit carried for stores, [11] eaten from stores
+            k.carry = new NativeArray<double>(N, P); k.storePos = new NativeArray<double>(SimKernel.NSTORE * 3, P);
+            k.storeFood = new NativeArray<double>(SimKernel.NSTORE, P); k.storeCol = new NativeArray<double>(SimKernel.NSTORE * 3, P);
+            k.storeEaten = new NativeArray<double>(SimKernel.NSTORE, P);
+            k.storeKeep = Math.Pow(0.5, 1.0 / SimKernel.STORE_HALF);
             k.site = new NativeArray<double>(N * 3, P);
             // constant tables
             var pi = new long[PARTS.Length]; var pm = new double[PARTS.Length]; var pu = new double[PARTS.Length];
@@ -453,11 +484,15 @@ namespace EvolutionReplay.Sim
             k.hasParA = new NativeArray<bool>(N, P); k.alarmA = new NativeArray<bool>(N, P); k.seedA = new NativeArray<bool>(N, P); k.newborn = new NativeArray<bool>(N, P);
             k.pos0 = new NativeArray<double>(N * 3, P); k.hdir0 = new NativeArray<double>(N * 3, P); k.ls0 = new NativeArray<double>(N, P);
             k.bur0 = new NativeArray<bool>(N, P); k.call0 = new NativeArray<long>(N, P); k.nEvOut = new NativeArray<int>(2, P);
+            k.eatCell = new NativeArray<int>(N, P); k.eatB = new NativeArray<int>(N * SimKernel.EATK, P); k.eatBn = new NativeArray<int>(N, P);
+            k.ccell = new NativeArray<int>(NCAR, P);
             k.snapBuf = new NativeArray<byte>(SimKernel.SnapshotBytes(N), P);
         }
 
         public void Dispose()
         {
+            try { Settle(); } catch (Exception e) { UnityEngine.Debug.LogWarning("[EvoSim] tick at dispose: " + e.Message); }
+            try { SettleWater(); } catch (Exception e) { UnityEngine.Debug.LogWarning("[EvoSim] water epoch at dispose: " + e.Message); }
             object boxed = k;
             foreach (var f in typeof(SimKernel).GetFields())
             {
@@ -467,7 +502,8 @@ namespace EvolutionReplay.Sim
             k.clim.wdirs.Dispose(); k.clim.wfreq.Dispose(); k.clim.wspeed.Dispose(); k.clim.phase.Dispose();
             k.rng.mt.Dispose(); k.rng.meta.Dispose(); k.rng.gauss.Dispose();
             water.Dispose();
-            foreach (var s in new IDisposable[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, evf, census, replayF, brainLog, ethLog, matingsF, treeF }) s?.Dispose();
+            DisposeImitation();
+            foreach (var s in new IDisposable[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, evf, census, replayF, brainLog, ethLog, matingsF, convertsF, treeF }) s?.Dispose();
         }
         static bool IsCreated(object v) => (bool)(v.GetType().GetProperty("IsCreated")?.GetValue(v) ?? false);
 
@@ -508,7 +544,8 @@ namespace EvolutionReplay.Sim
         }
 
         // tall plants live longer (up to 3 units' worth: a jungle giant isn't immortal)
-        double Lifespan(double h) => rng.Uniform(6000, 12000) * (1 + 0.3 * (Math.Min(h, 3.0) - 0.6));
+        double Lifespan(double h) => SpanOf(rng.Uniform(6000, 12000), h);
+        static double SpanOf(double roll, double h) => roll * (1 + 0.3 * (Math.Min(h, 3.0) - 0.6));
 
         /// <summary>How high plant b's fruit hangs (SimKernel.bfh): an L-tree's own (TreeForest.Grown.FruitReach), else its height.</summary>
         double FruitReach(int b) => trees?[b] != null ? trees[b].FruitReach * (bsize != null ? bsize[b] : 1.0) : k.bpg[b * NPG + PG_H];
@@ -530,12 +567,14 @@ namespace EvolutionReplay.Sim
             }
         }
 
+        // the rivers as the map was built (the water moves on ahead of the epoch: see StartWater)
+        readonly List<double[]> riverPts = new List<double[]>();
         void BuildRiverMap()
         {
-            rmap.Clear();
+            rmap.Clear(); riverPts.Clear();
             for (int si = 0; si < water.rivers.Count; si++)
             {
-                var pts = water.rivers[si].pts;
+                var pts = (double[])water.rivers[si].pts.Clone(); riverPts.Add(pts);
                 for (int q = 0; q < pts.Length / 3; q++)
                 {
                     int c = SimPlanet.CellOf(pts[q * 3], pts[q * 3 + 1], pts[q * 3 + 2], PlanetWater.NW);
@@ -552,7 +591,7 @@ namespace EvolutionReplay.Sim
             {
                 SimPlanet.OffsetPoint(p[0], p[1], p[2], rng.Normal(0, 3.5), rng.Normal(0, 3.5), out double x, out double y, out double z);
                 if (!rmap.TryGetValue(SimPlanet.CellOf(x, y, z, PlanetWater.NW), out var hit)) continue;
-                var pts = water.rivers[hit.river].pts; int n = pts.Length / 3;
+                var pts = riverPts[hit.river]; int n = pts.Length / 3;
                 int k2 = Math.Min(n - 1, hit.k + rng.Integers(20, 260));
                 if (k2 <= hit.k + 5) return false;
                 for (int i = hit.k; i < k2; i++)
@@ -613,6 +652,13 @@ namespace EvolutionReplay.Sim
             return n;
         }
 
+        /// <summary>A seed taking root, waiting for its tree to grow (FinishSprouts). Its genes, the dice it rolled and its
+        /// place are already set; what depends on the grown tree (height, thorns, wind, fruit, lifespan) comes after.</summary>
+        struct Sprout { public int b, mode, kind; public double[] g, p; public TreeGenome tg; public double spanRoll; }
+        readonly List<Sprout> sprouts = new List<Sprout>();
+
+        /// <summary>A seed takes root in slot b. Everything but the tree's growth happens now, in seed order (the same
+        /// dice in the same order as ever); the trees of a whole plant tick then grow side by side (FinishSprouts).</summary>
         void Establish(int b, int par, double[] p, int mode)
         {
             var g = new double[NPG];
@@ -623,35 +669,63 @@ namespace EvolutionReplay.Sim
             for (int i = 0; i < NPG; i++) if (i != PG_LH && i != PG_FH) g[i] = Math.Min(PG_HI[i], Math.Max(PG_LO[i], g[i]));
             if (!cfg.toxins) g[PG_TX] = 0.0;
             int kind = (int)k.bkind[par];
-            var tg = TreeSeed(b, par, g);
-            for (int i = 0; i < NPG; i++) k.bpg[b * NPG + i] = g[i];
+            var tg = TreeSeed(b, par);
+            for (int i = 0; i < NPG; i++) k.bpg[b * NPG + i] = g[i];          // (the tree's own genes once it has grown)
             k.bkind[b] = kind;
             for (int q = 0; q < 3; q++) k.bpos[b * 3 + q] = p[q];
             k.belev[b] = water.E[WCell(p)]; k.bgrow[b] = -1.0;
             Habitat(b);
             k.bfert[b] = KIND_FERT[kind] * rng.Uniform(0.75, 1.25);
-            PlantCosts(g, 0, kind, out double mul, out double val); k.bmul[b] = mul; k.bval[b] = val;
             if (bsize != null) bsize[b] = SPROUT;                              // a new sprout: it grows in (GrowSaplings)
-            if (tg != null) TreeMul(b);
-            k.bfh[b] = FruitReach(b);
-            bage[b] = 0; bspan[b] = Lifespan(g[PG_H]); k.buid[b] = nextUid++;
+            double spanRoll = rng.Uniform(6000, 12000);                        // its lifespan's dice (Lifespan), scaled by height later
+            bage[b] = 0; k.buid[b] = nextUid++;
             k.bfallow[b] = 0; k.bvig[b] = 0.6; k.berries[b] = 0.0;
-            births.Write((int)tick); births.Write((short)b); births.Write((byte)mode); births.Write((byte)kind);
-            births.Write((float)p[0]); births.Write((float)p[1]); births.Write((float)p[2]); births.Write(QGenes(g, 0));
-            if (tg != null) WriteTree(tick, b, tg);
             nBirths++; sown[mode]++;
-            if (cfg.live)
-                feed.plants.Add((b, new ReplayData.PlantLife { tick = (int)tick, kind = (byte)kind, mode = (byte)mode, g = QGenes(g, 0), tree = tg,
-                                                               p = EvoPlanet.ToUnity(new UnityEngine.Vector3((float)p[0], (float)p[1], (float)p[2])) }));
+            sprouts.Add(new Sprout { b = b, mode = mode, kind = kind, g = g, p = p, tg = tg, spanRoll = spanRoll });
+        }
+
+        /// <summary>Grow the trees of this plant tick's sprouts (in parallel: each tree grows from its genome alone), then
+        /// finish each sprout in the order it took root: the tree's genes, costs, fruit, lifespan, and the records.</summary>
+        void FinishSprouts()
+        {
+            if (sprouts.Count == 0) return;
+            var grown = new TreeForest.Grown[sprouts.Count];
+            System.Threading.Tasks.Parallel.For(0, sprouts.Count, i =>
+            {
+                var tg = sprouts[i].tg;
+                if (tg != null) grown[i] = new TreeForest.Grown(tg, tmodel);
+            });
+            for (int i = 0; i < sprouts.Count; i++)
+            {
+                var sp = sprouts[i]; int b = sp.b; var g = sp.g;
+                if (sp.tg != null) { trees[b] = grown[i]; ApplyTree(b, g); treeBirths++; }
+                for (int q = 0; q < NPG; q++) k.bpg[b * NPG + q] = g[q];
+                PlantCosts(g, 0, sp.kind, out double mul, out double val); k.bmul[b] = mul; k.bval[b] = val;
+                if (sp.tg != null) TreeMul(b);
+                k.bfh[b] = FruitReach(b);
+                bspan[b] = SpanOf(sp.spanRoll, g[PG_H]);
+                var p = sp.p;
+                births.Write((int)tick); births.Write((short)b); births.Write((byte)sp.mode); births.Write((byte)sp.kind);
+                births.Write((float)p[0]); births.Write((float)p[1]); births.Write((float)p[2]); births.Write(QGenes(g, 0));
+                if (sp.tg != null) WriteTree(tick, b, sp.tg);
+                if (cfg.live)
+                    feed.plants.Add((b, new ReplayData.PlantLife { tick = (int)tick, kind = (byte)sp.kind, mode = (byte)sp.mode, g = QGenes(g, 0), tree = sp.tg,
+                                                                   p = EvoPlanet.ToUnity(new UnityEngine.Vector3((float)p[0], (float)p[1], (float)p[2])) }));
+            }
+            sprouts.Clear();
         }
 
         struct Seed { public double[] p; public int par, mode; public double dist; }
 
         void PlantTick()
         {
+            long tf = SimProf.Now;
             if (trees != null && tick % Trees.TreeForest.LightEvery == 0) ForestLight();
+            SimProf.Lap(SimProf.FOREST, ref tf);
             for (int b = 0; b < NB; b++) if (k.bfallow[b] == 0) bage[b] += PLANT_EVERY;
+            long tp = SimProf.Now;
             GrowSaplings();
+            SimProf.Lap(SimProf.P_GROW, ref tp);
             for (int b = 0; b < NB; b++)
                 if (k.bfallow[b] == 0 && bage[b] > bspan[b]) { k.bvig[b] = 0.0; k.berries[b] = 0.0; k.bfallow[b] = 400; }   // old age: the gap soon fills
             var seeds = new List<Seed>();
@@ -704,6 +778,7 @@ namespace EvolutionReplay.Sim
                     if (!free.TryGetValue(kd, out var l)) free[kd] = l = new List<int>();
                     l.Add(b);
                 }
+            SimProf.Lap(SimProf.P_SEEDS, ref tp);
             if (free.Count == 0 || seeds.Count == 0) return;
             var placed = new List<double[]>();
             foreach (int si in rng.Permutation(seeds.Count))
@@ -744,7 +819,11 @@ namespace EvolutionReplay.Sim
                 else if (sd.mode == M_RIVER && sd.dist > 80 && tick - riverT > 2500) { riverT = tick; Story(12, b, sd.mode, sd.p, (int)sd.dist); }
                 else if (sd.mode == M_ANIMAL && sd.dist > 90 && tick - farT > 2500) { farT = tick; Story(13, b, sd.mode, sd.p, (int)sd.dist); }
             }
+            FinishSprouts();
+            SimProf.Lap(SimProf.P_ESTABLISH, ref tp);
+            SimProf.established += placed.Count;
             if (placed.Count > 0) BuildBgrid();
+            SimProf.Lap(SimProf.P_GRID, ref tp);
         }
 
         int NearPlants(double[] p, double r)
@@ -779,35 +858,39 @@ namespace EvolutionReplay.Sim
             for (int q = 0; q < 3; q++) k.hdir[i * 3 + q] = rng.Normal();
             SimPlanet.Tangent(k.pos, k.hdir, i);
             k.energy[i] = 30;
-            k.grow0[i] = 1.0; k.preg[i] = 0; k.pregE[i] = 0; k.nestOf[i] = -1;
+            k.grow0[i] = 1.0; k.preg[i] = 0; k.pregE[i] = 0; k.nestOf[i] = -1; k.carry[i] = 0;
             for (int g = 0; g < NG; g++) k.genes[i * NG + g] = START[g];
+            k.genes[i * NG + G_SHAPE_W] = Math.Clamp(cfg.shapeWidth0, LO[G_SHAPE_W], HI[G_SHAPE_W]);
             for (int g = 12; g < 15; g++) k.genes[i * NG + g] = rng.Uniform(0, 1);
             if (cfg.birthChoice) k.genes[i * NG + 46] = rng.Uniform(0.2, 0.8);   // founders split between live birth and eggs; selection decides
             int o = i * NWB;
-            for (int q = 0; q < NWB; q++) k.brain[o + q] = rng.Normal(0, 0.8);
+            for (int q = 0; q < NWB; q++) k.brain[o + q] = (float)(rng.Normal(0, 0.8));
+            if (NH != 8) for (int q = NI * NH; q < NWB; q++) k.brain[o + q] = (float)(k.brain[o + q] * (Math.Sqrt(8.0 / NH)));   // same output spread as 8 hidden
             if (initial)
             {
-                for (int h = 0; h < NH; h++) k.brain[o + NI * NH + h * NO] *= 0.25;          // weak turning: founders walk fairly straight
+                for (int h = 0; h < NH; h++) k.brain[o + NI * NH + h * NO] = (float)(k.brain[o + NI * NH + h * NO] * (0.25));          // weak turning: founders walk fairly straight
                 // hidden 1 is the steering neuron: it should answer only to directions (food, animal, water, family, ...)
-                var dirs = new HashSet<int> { 2, 3, 5, 6, 14, 15, 16, 17, 18, 19, 21, 22, 24, 25, 26, 27, 29, 30, 31, 32 };
-                for (int q = 0; q < NI; q++) if (!dirs.Contains(q)) k.brain[o + q * NH + 1] *= 0.1;
-                k.brain[o + 0 * NH + 0] += 1.5;              // bias -> hidden 0
-                k.brain[o + NI * NH + 0 * NO + 1] += 1.5;    // hidden 0 -> speed
-                k.brain[o + NI * NH + 1 * NO + 0] += 1.5;    // hidden 1 -> turn
-                k.brain[o + NI * NH + 0 * NO + 3] -= 2.0;    // don't try to fly at first
-                k.brain[o + 15 * NH + 1] += 1.5;             // water left/right -> hidden 1: head for water
-                k.brain[o + 27 * NH + 1] += 1.2;             // food scent left/right: follow your nose to food (carcasses too, for meat eaters)
-                k.brain[o + 32 * NH + 1] += 1.0;             // own nest left/right: a weak pull home while it has eggs
-                k.brain[o + NI * NH + 0 * NO + 4] -= 1.5;    // don't call at first
+                var dirs = cfg.eyes ? new HashSet<int> { 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 14, 15, 18, 19, 21, 22, 24, 25, 26, 27, 29, 30, 31, 32 }
+                                    : new HashSet<int> { 2, 3, 5, 6, 14, 15, 16, 17, 18, 19, 21, 22, 24, 25, 26, 27, 29, 30, 31, 32 };
+                for (int q = 0; q < NI; q++) if (!dirs.Contains(q)) k.brain[o + q * NH + 1] = (float)(k.brain[o + q * NH + 1] * (0.1));
+                k.brain[o + 0 * NH + 0] = (float)(k.brain[o + 0 * NH + 0] + (1.5));              // bias -> hidden 0
+                k.brain[o + NI * NH + 0 * NO + 1] = (float)(k.brain[o + NI * NH + 0 * NO + 1] + (1.5));    // hidden 0 -> speed
+                k.brain[o + NI * NH + 1 * NO + 0] = (float)(k.brain[o + NI * NH + 1 * NO + 0] + (1.5));    // hidden 1 -> turn
+                k.brain[o + NI * NH + 0 * NO + 3] = (float)(k.brain[o + NI * NH + 0 * NO + 3] - (2.0));    // don't try to fly at first
+                k.brain[o + 15 * NH + 1] = (float)(k.brain[o + 15 * NH + 1] + (1.5));             // water left/right -> hidden 1: head for water
+                k.brain[o + 27 * NH + 1] = (float)(k.brain[o + 27 * NH + 1] + (1.2));             // food scent left/right: follow your nose to food (carcasses too, for meat eaters)
+                k.brain[o + 32 * NH + 1] = (float)(k.brain[o + 32 * NH + 1] + (1.0));             // own nest left/right: a weak pull home while it has eggs
+                k.brain[o + NI * NH + 0 * NO + 4] = (float)(k.brain[o + NI * NH + 0 * NO + 4] - (1.5));    // don't call at first
                 if (kind == 1) FoundPredator(i, o);
                 else if (kind == 2) FoundScavenger(i, o);
                 else if (kind == 3) FoundSwimmer(i, o);
                 else
                 {
-                    k.brain[o + 3 * NH + 1] += 2.0;              // berry left/right -> hidden 1
-                    k.brain[o + NI * NH + 0 * NO + 2] -= 2.0;    // don't attack at first
-                    k.brain[o + 17 * NH + 1] += 0.8;             // relative left/right: a weak pull toward family
-                    k.brain[o + 19 * NH + 1] += 0.5;             // group heading: a weak urge to go the same way
+                    if (cfg.eyes) EyeSteer(o, true, 2.0);
+                    else k.brain[o + 3 * NH + 1] = (float)(k.brain[o + 3 * NH + 1] + (2.0));         // berry left/right -> hidden 1
+                    k.brain[o + NI * NH + 0 * NO + 2] = (float)(k.brain[o + NI * NH + 0 * NO + 2] - (2.0));    // don't attack at first
+                    if (!cfg.eyes) k.brain[o + 17 * NH + 1] = (float)(k.brain[o + 17 * NH + 1] + (0.8));   // relative left/right: a weak pull toward family
+                    k.brain[o + 19 * NH + 1] = (float)(k.brain[o + 19 * NH + 1] + (0.5));             // group heading: a weak urge to go the same way
                 }
             }
             for (int q = 0; q < NWB; q++) k.gbrain[o + q] = k.brain[o + q];     // what its young inherit (see SimKernel.gbrain)
@@ -817,7 +900,20 @@ namespace EvolutionReplay.Sim
             double hue = kind == 1 ? 0.05 : kind == 2 ? 0.75 : kind == 3 ? 0.55 : 0.33;
             hue = (hue + rng.Normal(0, 0.02) + 1.0) % 1.0;
             k.genes[i * NG + G_SIG_HUE] = hue; k.genes[i * NG + G_PREF_HUE] = hue;
+            if (initial && cfg.founderBase && (kind == 0 || kind == 1) && !cfg.eyes && FounderBase.NG == NG && FounderBase.NI == NI &&
+                FounderBase.NH == NH && FounderBase.NO == NO)
+            {   // the evolved base (FounderBase.cs): a grazer or hunter taken whole -- body, colour, mating signal and inherited brain
+                var gs = kind == 1 ? FounderBase.HuntersGenes : FounderBase.GrazersGenes;
+                var bs = kind == 1 ? FounderBase.HuntersBrains : FounderBase.GrazersBrains;
+                if (gs.Length > 0)
+                {
+                    int t = Math.Min(gs.Length - 1, (int)(rng.Uniform(0, 1) * gs.Length));
+                    for (int g = 0; g < NG; g++) k.genes[i * NG + g] = gs[t][g];
+                    for (int q = 0; q < NWB; q++) { k.brain[o + q] = bs[t][q]; k.gbrain[o + q] = bs[t][q]; }
+                }
+            }
             DerivedManaged(i);
+            kidsArr[i] = 0;
             k.ids[i] = k.next_id[0]; k.next_id[0] += 1; k.parent[i] = -1;
         }
 
@@ -837,15 +933,30 @@ namespace EvolutionReplay.Sim
             k.genes[gi + 13] = Math.Min(1, Math.Max(0, 0.22 + rng.Normal(0, 0.04)));
             k.genes[gi + 14] = Math.Min(1, Math.Max(0, 0.18 + rng.Normal(0, 0.04)));
             k.energy[i] = 55;                                       // a head start: the first hunt takes a while
-            k.brain[o + 3 * NH + 1] += 2.0;                         // food left/right -> hidden 1: for a meat eater the "food" is
+            if (cfg.eyes) { EyeSteer(o, true, 2.0); EyeSteer(o, false, 2.0); }
+            else
+            {
+            k.brain[o + 3 * NH + 1] = (float)(k.brain[o + 3 * NH + 1] + (2.0));                         // food left/right -> hidden 1: for a meat eater the "food" is
                                                                     // nearly always a carcass, so scavenge whatever it can see
-            k.brain[o + 6 * NH + 1] += 2.0;                         // animal left/right -> hidden 1: chase
-            k.brain[o + 5 * NH + 1] *= 0.3;                         // (not ahead/behind: that would only make it circle)
-            for (int q = 0; q < NI; q++) k.brain[o + q * NH + 2] *= 0.1;
-            k.brain[o + 0 * NH + 2] += 2.0;                         // bias -> hidden 2 (the bite neuron)
-            k.brain[o + 9 * NH + 2] -= 2.6;                         // ... but not kin (input 9: colour likeness)
-            for (int h = 0; h < NH; h++) k.brain[o + NI * NH + h * NO + 2] *= 0.25;
-            k.brain[o + NI * NH + 2 * NO + 2] += 2.5;               // hidden 2 -> attack
+            k.brain[o + 6 * NH + 1] = (float)(k.brain[o + 6 * NH + 1] + (2.0));                         // animal left/right -> hidden 1: chase
+            k.brain[o + 5 * NH + 1] = (float)(k.brain[o + 5 * NH + 1] * (0.3));                         // (not ahead/behind: that would only make it circle)
+            }
+            for (int q = 0; q < NI; q++) k.brain[o + q * NH + 2] = (float)(k.brain[o + q * NH + 2] * (0.1));
+            k.brain[o + 0 * NH + 2] = (float)(k.brain[o + 0 * NH + 2] + (2.0));                         // bias -> hidden 2 (the bite neuron)
+            if (!cfg.eyes) k.brain[o + 9 * NH + 2] = (float)(k.brain[o + 9 * NH + 2] - (2.6));          // ... but not kin (input 9: colour likeness; eyes: rays skip kin)
+            for (int h = 0; h < NH; h++) k.brain[o + NI * NH + h * NO + 2] = (float)(k.brain[o + NI * NH + h * NO + 2] * (0.25));
+            k.brain[o + NI * NH + 2 * NO + 2] = (float)(k.brain[o + NI * NH + 2 * NO + 2] + (2.5));               // hidden 2 -> attack
+        }
+
+        /// <summary>Eye rays: steer toward the side whose rays are brightest (right rays push the turn up, as the old
+        /// left/right input did), w at the outer rays.</summary>
+        void EyeSteer(int o, bool food, double w)
+        {
+            for (int r = 0; r < SimKernel.EYE_R; r++)
+            {
+                int q = food ? SimKernel.EyeFoodSlot(r) : SimKernel.EyeAnimSlot(r);
+                k.brain[o + q * NH + 1] = (float)(k.brain[o + q * NH + 1] + (w * (r - SimKernel.EYE_R / 2) / (double)(SimKernel.EYE_R / 2)));
+            }
         }
 
         static double Jit(SimRng r, double v) => Math.Min(1, Math.Max(0, v + r.Normal(0, 0.04)));
@@ -853,6 +964,7 @@ namespace EvolutionReplay.Sim
         /// <summary>A founding scavenger: small and cheap to run, quick on its legs, a meat diet and some fat to fast on.
         /// Antennae smell carcasses from far off (SimKernel.SCENT_ANT, with scavenging on) and a toxin-tolerant skin
         /// (poison_skin, fully tolerant at 0.6) eats rotten meat no one else can. All dusky violet (kin to each other).
+        /// A carrion gut (gene carrion) gets ~1.6x from a carcass but less than half from a live bite: not worth hunting.
         /// Brain: steer at the food it sees and follow the scent of carcasses, strongly; it never chases or bites.</summary>
         void FoundScavenger(int i, int o)
         {
@@ -862,6 +974,7 @@ namespace EvolutionReplay.Sim
             k.genes[gi + G["size"]] = 0.8; k.genes[gi + G["leg_len"]] = 1.0; k.genes[gi + G["mouth"]] = 1.0;
             k.genes[gi + G["eye_size"]] = 1.0; k.genes[gi + G["diet"]] = 0.85; k.genes[gi + G["fat"]] = 0.5;
             k.genes[gi + G["antennae"]] = 1.0; k.genes[gi + G["poison_skin"]] = 0.6;
+            k.genes[gi + G_CARRION] = 0.8;                          // a carrion gut: far more from a carcass, little from a bite
             k.genes[gi + G["fins"]] = 0.5;                          // a wader: shoreline carcasses cost ~0.05 a tick to reach
                                                                     // without fins (it was in the water 30-40% of its time)
             // live birth: a pregnancy goes anywhere it roams. As egg-layers they could breed (energy enough ~25% of the time)
@@ -869,11 +982,12 @@ namespace EvolutionReplay.Sim
             if (cfg.birthChoice) k.genes[gi + 46] = 0.25;
             k.genes[gi + 12] = Jit(rng, 0.42); k.genes[gi + 13] = Jit(rng, 0.32); k.genes[gi + 14] = Jit(rng, 0.5);
             k.energy[i] = 50;
-            k.brain[o + 3 * NH + 1] += 2.0;                         // food left/right -> hidden 1: carcasses it can see
-            k.brain[o + 27 * NH + 1] += 1.6;                        // ...and the scent of them, further off
-            k.brain[o + NI * NH + 0 * NO + 2] -= 2.0;               // don't attack
-            k.brain[o + 17 * NH + 1] += 0.5;                        // a weak pull toward its own kind (they share finds)
-            k.brain[o + 15 * NH + 1] -= 1.0;                        // a weaker pull to the water (it paid ~0.05 a tick wading
+            if (cfg.eyes) EyeSteer(o, true, 2.0);
+            else k.brain[o + 3 * NH + 1] = (float)(k.brain[o + 3 * NH + 1] + (2.0));                    // food left/right -> hidden 1: carcasses it can see
+            k.brain[o + 27 * NH + 1] = (float)(k.brain[o + 27 * NH + 1] + (1.6));                        // ...and the scent of them, further off
+            k.brain[o + NI * NH + 0 * NO + 2] = (float)(k.brain[o + NI * NH + 0 * NO + 2] - (2.0));               // don't attack
+            if (!cfg.eyes) k.brain[o + 17 * NH + 1] = (float)(k.brain[o + 17 * NH + 1] + (0.5));         // a weak pull toward its own kind (they share finds)
+            k.brain[o + 15 * NH + 1] = (float)(k.brain[o + 15 * NH + 1] - (1.0));                        // a weaker pull to the water (it paid ~0.05 a tick wading
                                                                     // after shoreline carcasses, 35-40% of its time)
         }
 
@@ -892,12 +1006,13 @@ namespace EvolutionReplay.Sim
             k.genes[gi + G["body_len"]] = 0.6;
             k.genes[gi + 12] = Jit(rng, 0.2); k.genes[gi + 13] = Jit(rng, 0.55); k.genes[gi + 14] = Jit(rng, 0.8);
             k.energy[i] = 50;
-            k.brain[o + 3 * NH + 1] += 2.0;                         // food left/right -> hidden 1 (kelp)
-            k.brain[o + NI * NH + 0 * NO + 2] -= 2.0;               // don't attack
+            if (cfg.eyes) EyeSteer(o, true, 2.0);
+            else k.brain[o + 3 * NH + 1] = (float)(k.brain[o + 3 * NH + 1] + (2.0));                    // food left/right -> hidden 1 (kelp)
+            k.brain[o + NI * NH + 0 * NO + 2] = (float)(k.brain[o + NI * NH + 0 * NO + 2] - (2.0));               // don't attack
         }
 
         // derived() for one slot from managed code (same maths as the kernel)
-        void DerivedManaged(int slot)
+        public void DerivedManaged(int slot)
         {
             var s = k; s.tick = tick;
             new DerivedJob { s = s, slot = slot }.Run();
@@ -958,21 +1073,46 @@ namespace EvolutionReplay.Sim
         }
 
         // ---------------------------------------------------------------- one tick
-        public void Tick()
+        /// <summary>Live play: called with the newborn's slot for every birth, before anything reads its genes.</summary>
+        public Action<int, int> onBirth;      // (the young's slot, its mother's slot or -1 for a hatchling)
+
+        // A tick can be split (BeginTick / EndTick) so its jobs run while the game draws a frame; Settle finishes one in flight.
+        // Anything that reads or writes the kernel must Settle first (Tick does; the live director does at the top of its
+        // Update and OnGUI).
+        JobHandle tickJobs; bool tickInFlight;
+        public bool InFlight => tickInFlight;
+        public void Settle() { if (tickInFlight) EndTick(); }
+        public void Tick() { Settle(); BeginTick(); EndTick(); }
+
+        public void BeginTick()
         {
+            Settle();
             tick++;
             k.ramp = cfg.rampTicks > 0 ? Math.Min(cfg.rampMax, tick / (double)cfg.rampTicks) : 0.0;
             if (unlocks.TryGetValue((int)tick, out var names))
                 foreach (var n in names) { k.unlock_mask[G[n]] = 1; Event($"UNLOCK {n} can now evolve"); }
             if (cfg.toxinOff > 0 && tick == cfg.toxinOff && k.toxOn) { k.toxHarm = 0.0; Event("TOXINS OFF (extinction test): violet plants stay, harmless now"); }
             k.ethNow = cfg.ethogramEvery > 0 && tick % cfg.ethogramEvery == 0;
-            SimJobs.Step(ref k, tick, cfg.parallel);
+            tickJobs = SimJobs.Begin(ref k, tick, cfg.parallel);
+            tickInFlight = true;
+        }
+
+        public void EndTick()
+        {
+            if (!tickInFlight) return;
+            tickInFlight = false;
+            SimJobs.End(ref k, tickJobs, cfg.parallel);
+            long t0 = SimProf.Now;
             int nEv = k.nEvOut[0];
             if (cfg.imitateOff > 0 && tick == cfg.imitateOff && cfg.imitation) { cfg.imitation = false; Event("IMITATION OFF (culture-crash test)"); }
             if (cfg.imitation && tick % IMIT_EVERY == 0) Imitate();
+            SimProf.Lap(SimProf.IMITATE, ref t0);
             if ((cfg.learning || cfg.imitation) && tick % FORGET_EVERY == 0) Forget();
+            SimProf.Lap(SimProf.FORGET, ref t0);
             if (k.ethNow) EthogramTick();
+            SimProf.Lap(SimProf.ETHO, ref t0);
             if (tick % PLANT_EVERY == 0) PlantTick();
+            SimProf.Lap(SimProf.PLANT_TICK, ref t0);
             if (tick % BUSH_TRACK == 0)
             {
                 var buf = new byte[3 * NB];
@@ -985,7 +1125,11 @@ namespace EvolutionReplay.Sim
                 btrack.Write(buf); nBtrack++;
                 if (cfg.live) feed.bushTrack.Add(buf);
             }
+            SimProf.Lap(SimProf.BUSH_TRACK, ref t0);
+            if (cfg.waterAhead && tick % WATER_EVERY == WATER_EVERY - WATER_LEAD) StartWater();
+            PumpWater();
             if (tick % WATER_EVERY == 0) WaterEpoch();
+            SimProf.Lap(SimProf.WATER, ref t0);
             // what happened this tick: births, deaths, story moments
             for (int e = 0; e < nEv; e++)
             {
@@ -993,7 +1137,8 @@ namespace EvolutionReplay.Sim
                 switch (code)
                 {
                     case EV_BIRTH:
-                        bornAtArr[i] = tick; SyncBorn(i);
+                        onBirth?.Invoke(i, other);               // live play: the player's design reaches its young (EvoCreatorDesign)
+                        bornAtArr[i] = tick; SyncBorn(i); CountKid(i);
                         if (cfg.ethogramEvery > 0) LamarckCheck(i);
                         if (other < 0) { lastHatchId = (int)k.ids[i]; hatchlings++; }
                         if (cfg.live) feed.births.Add(((int)k.ids[i], (int)k.parent[i], (int)tick));
@@ -1045,6 +1190,7 @@ namespace EvolutionReplay.Sim
                         break;
                 }
             }
+            SimProf.Lap(SimProf.EVENTS, ref t0);
             int pop = k.nEvOut[1];                    // counted in Burst at the end of the step
             animalTicks += pop;
             if (pop < 30)
@@ -1065,19 +1211,99 @@ namespace EvolutionReplay.Sim
                 pop += done;
             }
             Population = pop;
+            SimProf.Lap(SimProf.RESEED, ref t0);
+            ReviveTick();
+            SimProf.Lap(SimProf.REVIVE, ref t0);
             if (cfg.replayEvery > 0 && tick % cfg.replayEvery == 0) ReplaySnapshot();
+            SimProf.Lap(SimProf.SNAPSHOT, ref t0);
             if (tick % 200 == 0) Census();
+            SimProf.Lap(SimProf.CENSUS, ref t0);
             BrainTick(nEv);
+            SimProf.Lap(SimProf.BRAIN, ref t0);
         }
+
+        // The water epoch is worked out ahead: WATER_LEAD ticks early the streams move on (Evolve, main thread: it is quick
+        // and rolls the water's own dice) and a worker thread computes the new fields; the Burst relax jobs it needs are
+        // started and finished on the main thread by PumpWater, every tick. At the epoch the result goes in -- the same
+        // result, on the same tick, however long the worker took (it waits for it if need be), so runs stay reproducible.
+        // Nothing else reads the moving parts of the water (rivers, lakes, dams) between the two.
+        const int WATER_LEAD = 400;
+        sealed class WaterNext { public float[] nw, nn, ns, nf, rl; public sbyte[] qf, qst; public short[] qs; }
+        System.Threading.Tasks.Task<WaterNext> waterTask;
+        int mainThreadId = -1;
+        readonly System.Collections.Concurrent.ConcurrentQueue<(Func<JobHandle> start, Action finish, System.Threading.ManualResetEventSlim done, Exception[] err)> wjobQ =
+            new System.Collections.Concurrent.ConcurrentQueue<(Func<JobHandle>, Action, System.Threading.ManualResetEventSlim, Exception[])>();
+        readonly List<(JobHandle h, Action finish, System.Threading.ManualResetEventSlim done, Exception[] err)> wjobRun =
+            new List<(JobHandle, Action, System.Threading.ManualResetEventSlim, Exception[])>();
+
+        WaterNext ComputeWater()
+        {
+            var r = new WaterNext();
+            water.Field(out r.nw, out r.nn, out r.ns, out r.nf, out _);
+            r.qf = PlanetWater.Quantize(r.nw); r.qs = PlanetWater.QuantizeSurf(r.ns);
+            r.qst = PlanetWater.Quantize(water.StillSd());
+            r.rl = water.RiverLines();
+            return r;
+        }
+
+        void StartWater()
+        {
+            if (waterTask != null) return;
+            mainThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            water.Evolve(wrng);
+            water.jobHook = (start, finish) =>
+            {
+                if (System.Threading.Thread.CurrentThread.ManagedThreadId == mainThreadId) { start().Complete(); finish(); return; }
+                var item = (start, finish, new System.Threading.ManualResetEventSlim(false), new Exception[1]);
+                wjobQ.Enqueue(item);
+                item.Item3.Wait();
+                if (item.Item4[0] != null) throw item.Item4[0];
+            };
+            waterTask = System.Threading.Tasks.Task.Run(ComputeWater);
+        }
+
+        /// <summary>Start the worker's jobs and hand back the finished ones (main thread; cheap when there are none).</summary>
+        void PumpWater()
+        {
+            if (waterTask == null) return;
+            while (wjobQ.TryDequeue(out var js))
+            {
+                try { wjobRun.Add((js.start(), js.finish, js.done, js.err)); }
+                catch (Exception ex) { js.err[0] = ex; js.done.Set(); }
+            }
+            for (int q = wjobRun.Count - 1; q >= 0; q--)
+            {
+                var rj = wjobRun[q];
+                if (!rj.h.IsCompleted) continue;
+                try { rj.h.Complete(); rj.finish(); } catch (Exception ex) { rj.err[0] = ex; }
+                rj.done.Set();
+                wjobRun.RemoveAt(q);
+            }
+        }
+
+        /// <summary>The worked-out epoch, waiting for it (and keeping its jobs going) if it isn't done yet.</summary>
+        WaterNext TakeWater()
+        {
+            if (waterTask == null) { water.Evolve(wrng); return ComputeWater(); }   // (not started ahead: a run that began mid-way)
+            while (!waterTask.IsCompleted) { PumpWater(); System.Threading.Thread.Yield(); }
+            PumpWater();
+            var t = waterTask; waterTask = null; water.jobHook = null;
+            if (t.IsFaulted) throw t.Exception.InnerException ?? t.Exception;
+            return t.Result;
+        }
+
+        /// <summary>Let a pending epoch finish (before anything reads the water whole: the end of a run, dispose).</summary>
+        void SettleWater() { if (waterTask != null) { while (!waterTask.IsCompleted) { PumpWater(); System.Threading.Thread.Yield(); } PumpWater(); } }
 
         void WaterEpoch()
         {
-            water.Evolve(wrng);
-            water.Field(out var nw, out var nn, out var ns, out var nf, out _);
+            long tw = SimProf.Now;
+            var wn = TakeWater();
+            var nw = wn.nw; var nn = wn.nn; var nf = wn.nf;
+            SimProf.Lap(SimProf.W_FIELD, ref tw);
             Array.Copy(nw, wsd, nwc); Array.Copy(nf, fresh, nwc);
             k.wsd.CopyFrom(nw); k.wnear.CopyFrom(nn); k.fresh.CopyFrom(nf);
-            var qf = PlanetWater.Quantize(wsd); var qs = PlanetWater.QuantizeSurf(ns);
-            var qst = PlanetWater.Quantize(water.StillSd()); var rl = water.RiverLines();
+            var qf = wn.qf; var qs = wn.qs; var qst = wn.qst; var rl = wn.rl;
             WriteShorts(wsurf, qs);
             WriteSbytes(wframes, qf); nWframes++;
             WriteSbytes(wstill, qst); WriteRiverLines(wrivers, rl);
@@ -1101,6 +1327,7 @@ namespace EvolutionReplay.Sim
             for (int b = 0; b < NB; b++) Habitat(b);
             foreach (int b in drowned) { k.bvig[b] = 0.0; k.berries[b] = 0.0; k.bfallow[b] = 1; }    // its slot frees at once
             BuildRiverMap();
+            SimProf.Lap(SimProf.W_REST, ref tw);
         }
 
         // replay "planet1" snapshot (layout: SimKernel.PackSnapshot), packed in Burst and written in one go
@@ -1209,7 +1436,22 @@ namespace EvolutionReplay.Sim
             }
             row.AddRange(new[] { F3(k.xstat[4]), F3(k.xstat[5]), toxicN.ToString(), warnN.ToString(), warnTox.ToString(),
                                  F3(k.xstat[6]), F3(k.xstat[7]), imitations.ToString(), imitParent.ToString(), F3(k.xstat[8]), F3(k.xstat[9]) });
-            k.xstat[4] = 0; k.xstat[5] = 0; k.xstat[6] = 0; k.xstat[7] = 0; k.xstat[8] = 0; k.xstat[9] = 0; imitations = 0; imitParent = 0;
+            double inStores = 0; for (int s = 0; s < SimKernel.NSTORE; s++) inStores += k.storeFood[s];
+            row.AddRange(new[] { F3(k.xstat[10]), F3(k.xstat[11]), F3(inStores) });
+            {   // groups: how aligned an animal is with the kin around it (mean heading cos, animals with kin near); where its
+                // nearest kin is (ahead |b| < 45 deg, beside 45-135, behind); kin running beside it, and the share with 2+ (a herd)
+                double alg = 0, runners = 0; int withKin = 0, nbN = 0, front = 0, side = 0, back = 0, herd = 0;
+                foreach (int i in al)
+                {
+                    float kn = k.grp[i * 4 + 3], br = k.grp[i * 4 + 1], an = k.grp[i * 4];
+                    if (kn > 0) { withKin++; alg += k.grp[i * 4 + 2]; }
+                    if (br < 8f) { nbN++; double a = Math.Abs(br); if (a < Math.PI / 4) front++; else if (a < 3 * Math.PI / 4) side++; else back++; }
+                    runners += an; if (an >= 2) herd++;
+                }
+                int nb = Math.Max(1, nbN);
+                row.AddRange(new[] { F3(alg / Math.Max(1, withKin)), F3(front / (double)nb), F3(side / (double)nb), F3(back / (double)nb), F3(runners / n), F3(herd / (double)n) });
+            }
+            k.xstat[4] = 0; k.xstat[5] = 0; k.xstat[6] = 0; k.xstat[7] = 0; k.xstat[8] = 0; k.xstat[9] = 0; k.xstat[10] = 0; k.xstat[11] = 0; imitations = 0; imitParent = 0;
             census.WriteLine(string.Join(",", row));
             foreach (var kd in KINDS)
             {
@@ -1232,7 +1474,7 @@ namespace EvolutionReplay.Sim
         /// existed at this moment, and the records of everyone alive now (also written to lineage_alive.bin).</summary>
         public void Flush(out long lineageBytes, out byte[] aliveRecords)
         {
-            foreach (var w in new BinaryWriter[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, replayF, matingsF, treeF }) w?.Flush();
+            foreach (var w in new BinaryWriter[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, replayF, matingsF, convertsF, treeF }) w?.Flush();
             evf.Flush(); census.Flush();
             WriteWorld(); WriteIndex();
             lineageBytes = lineage.BaseStream.Length;
@@ -1251,12 +1493,38 @@ namespace EvolutionReplay.Sim
         bool finished;
 
         /// <summary>End of the run: the living go into the lineage, and the world description and index are written.</summary>
+        /// <summary>living.bin: every animal alive at the end, for picking founders (FounderBase). int32 NG, NI, NH, NO, count;
+        /// then per animal int64 id, int64 age, int32 kills, int32 kind (0 grazer, 1 hunter: diet > 0.6), float32 genes[NG],
+        /// float32 inherited brain[NW] (gbrain: no in-life learning), float32 energy.</summary>
+        void WriteLiving()
+        {
+            try
+            {
+                using var w = new BinaryWriter(File.Create(Path.Combine(cfg.outDir, "living.bin")));
+                int n = 0; for (int i = 0; i < MAXN; i++) if (k.alive[i]) n++;
+                w.Write(NG); w.Write(NI); w.Write(NH); w.Write(NO); w.Write(n);
+                int dietG = Array.IndexOf(GENES, "diet");
+                for (int i = 0; i < MAXN; i++)
+                {
+                    if (!k.alive[i]) continue;
+                    w.Write(k.ids[i]); w.Write(k.age[i]); w.Write((int)k.kills[i]); w.Write(k.genes[i * NG + dietG] > 0.6 ? 1 : 0);
+                    for (int g = 0; g < NG; g++) w.Write((float)k.genes[i * NG + g]);
+                    for (int q = 0; q < NWB; q++) w.Write((float)k.gbrain[i * NWB + q]);
+                    w.Write((float)k.energy[i]);
+                }
+            }
+            catch (Exception e) { UnityEngine.Debug.LogWarning("[EvoSim] living.bin: " + e.Message); }
+        }
+
         public void Finish()
         {
             if (finished) return;
             finished = true;
+            Settle();
+            SettleWater();
+            WriteLiving();
             for (int i = 0; i < MAXN; i++) if (k.alive[i]) WriteDeath(i, 0, -1);
-            foreach (var w in new BinaryWriter[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, replayF, matingsF, treeF }) w?.Flush();
+            foreach (var w in new BinaryWriter[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, replayF, matingsF, convertsF, treeF }) w?.Flush();
             evf.Flush(); census.Flush(); brainLog?.Flush(); ethLog?.Flush();
             if (cfg.ethogramEvery > 0)
             {   // and instinct untouched: the largest lived-vs-inherited change outside the cue weights (must be 0 unless BrainSync is on)
@@ -1289,7 +1557,7 @@ namespace EvolutionReplay.Sim
             bool first = true;
             var keys = new List<int>(unlocks.Keys); keys.Sort();
             foreach (int t in keys) { info.Append(first ? "" : ",").Append($"\n  \"{t}\": [{string.Join(", ", unlocks[t].ConvertAll(s => Json.Str(s)))}]"); first = false; }
-            info.Append($"\n }},\n \"ticks\": {cfg.ticks},\n \"seed\": {cfg.seed},\n \"start\": {cfg.start},\n \"predators\": {Json.Num(cfg.predators)},\n \"scavengers\": {Json.Num(cfg.scavengers)},\n \"swimmers\": {Json.Num(cfg.swimmers)},\n \"parallel\": {(cfg.parallel ? "true" : "false")},\n \"gestation\": {cfg.gestation},\n \"young_weak\": {Json.Num(cfg.youngWeak)},\n \"nesting\": {Json.Num(cfg.nesting)},\n \"birth_choice\": {(cfg.birthChoice ? "true" : "false")},\n \"brain_sync\": {(cfg.brainSync ? "true" : "false")},\n \"prey_non_kin\": {(cfg.preyNonKin ? "true" : "false")},\n \"meat_smell\": {Json.Num(cfg.meatSmell)},\n \"meat_breed\": {Json.Num(cfg.meatBreed)},\n \"meat_store\": {Json.Num(cfg.meatStore)},\n \"meat_value\": {Json.Num(cfg.meatValue)},\n \"mating\": {(cfg.mating ? "true" : "false")},\n \"scavenge\": {(cfg.scavenge ? "true" : "false")},\n \"site_fidelity\": {(cfg.siteFidelity ? "true" : "false")}\n}}\n");
+            info.Append($"\n }},\n \"ticks\": {cfg.ticks},\n \"seed\": {cfg.seed},\n \"start\": {cfg.start},\n \"predators\": {Json.Num(cfg.predators)},\n \"scavengers\": {Json.Num(cfg.scavengers)},\n \"swimmers\": {Json.Num(cfg.swimmers)},\n \"parallel\": {(cfg.parallel ? "true" : "false")},\n \"gestation\": {cfg.gestation},\n \"young_weak\": {Json.Num(cfg.youngWeak)},\n \"nesting\": {Json.Num(cfg.nesting)},\n \"birth_choice\": {(cfg.birthChoice ? "true" : "false")},\n \"brain_sync\": {(cfg.brainSync ? "true" : "false")},\n \"prey_non_kin\": {(cfg.preyNonKin ? "true" : "false")},\n \"meat_smell\": {Json.Num(cfg.meatSmell)},\n \"meat_breed\": {Json.Num(cfg.meatBreed)},\n \"meat_store\": {Json.Num(cfg.meatStore)},\n \"meat_value\": {Json.Num(cfg.meatValue)},\n \"mating\": {(cfg.mating ? "true" : "false")},\n \"scavenge\": {(cfg.scavenge ? "true" : "false")},\n \"site_fidelity\": {(cfg.siteFidelity ? "true" : "false")},\n \"revive_predators\": {(cfg.revivePredators ? "true" : "false")},\n \"revive_body\": {(cfg.reviveBody ? "true" : "false")},\n \"shape_mating\": {(cfg.shapeMating ? "true" : "false")},\n \"converts\": {converts}\n}}\n");
             File.WriteAllText(Path.Combine(cfg.outDir, "run_info.json"), info.ToString());
         }
 

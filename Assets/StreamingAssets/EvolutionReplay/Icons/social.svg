@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Social: two lined figures, one behind the other (round ends), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <g fill="none" stroke="#c32454" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="25" cy="24" r="5.5"/>
+    <path d="M14 49 C14 41 18.5 37.5 25 37.5 C31.5 37.5 36 41 36 49"/>
+    <circle cx="43.5" cy="21" r="5"/>
+    <path d="M41.5 33.5 C47 33.5 51 37 51 44"/>
+  </g>
+</svg>

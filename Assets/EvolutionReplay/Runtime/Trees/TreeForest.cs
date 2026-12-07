@@ -78,10 +78,12 @@ namespace EvolutionReplay.Trees
             /// reaching up has to reach (SimKernel.FoodEff), rather than the top of the crown.</summary>
             public double fruitHeight;
 
+            [ThreadStatic] static TreeBody scratch;     // the body is only read here, so each thread grows into one of its own
+
             public Grown(TreeGenome g, TreeModel m)
             {
                 genome = g;
-                var body = TreeGrowth.Grow(g, m);
+                var body = scratch = TreeGrowth.Grow(g, m, scratch);
                 stats = TreeEval.Evaluate(g, body, m);
                 int n = 0;
                 for (int i = 0; i < body.count; i++) if (body.type[i] == Cell.L) n++;
@@ -157,11 +159,14 @@ namespace EvolutionReplay.Trees
                 l.Add(i);
             }
             var light = new double[n];
-            foreach (var g in groups.Values)
+            // groups share no trees, so they light up side by side (each writes only its own trees' light)
+            var gl = new List<List<int>>(groups.Values);
+            System.Threading.Tasks.Parallel.For(0, gl.Count, q =>
             {
-                if (g.Count == 1) { light[g[0]] = trees[g[0]].stats.soloLight; continue; }
-                SharedLight(g, trees, pos, R, light);
-            }
+                var g = gl[q];
+                if (g.Count == 1) light[g[0]] = trees[g[0]].stats.soloLight;
+                else SharedLight(g, trees, pos, R, light);
+            });
             for (int i = 0; i < n; i++)
             {
                 var s = trees[i].stats;
@@ -169,12 +174,25 @@ namespace EvolutionReplay.Trees
             }
         }
 
+        [ThreadStatic] static Dictionary<long, int> colOfKey;
+        static readonly Comparer<(double h, int t)> HighFirst = Comparer<(double h, int t)>.Create((a, b) => b.h.CompareTo(a.h));
+
+        /// <summary>Light in one group of overlapping crowns: every leaf drops into a column (a bin on the cube face); in
+        /// each column the leaves are taken from the top down, each catching what the ones above let through. Columns
+        /// are kept as slices of one array, in the order they were first met (as a dictionary of lists would hold them),
+        /// so each tree's light adds up in the same order.</summary>
         static void SharedLight(List<int> group, IReadOnlyList<Grown> trees, IReadOnlyList<(double x, double y, double z)> pos, double R, double[] light)
         {
             double bin = TreeEval.LeafCell * Scale / R;     // column width on a unit cube face
-            var cols = new Dictionary<long, List<(double h, int t)>>();
-            foreach (int t in group)
+            int ng = group.Count;
+            var start = new int[ng + 1];
+            for (int q = 0; q < ng; q++) start[q + 1] = start[q] + trees[group[q]].leaf.Length / 3;
+            int total = start[ng];
+            var keys = new long[total]; var hs = new double[total];
+            // each leaf's column and height (trees apart: a big group's trees side by side)
+            void Fill(int q)
             {
+                int t = group[q];
                 var (px, py, pz) = pos[t];
                 double pl = Math.Sqrt(px * px + py * py + pz * pz);
                 double ux = px / pl, uy = py / pl, uz = pz / pl;
@@ -184,29 +202,44 @@ namespace EvolutionReplay.Trees
                 ex /= el; ey /= el;
                 double nx = uy * ez - uz * ey, ny = uz * ex - ux * ez, nz = ux * ey - uy * ex;
                 var lf = trees[t].leaf;
-                for (int i = 0; i < lf.Length; i += 3)
+                for (int i = 0, e = start[q]; i < lf.Length; i += 3, e++)
                 {
                     double lx = lf[i] * Scale, ly = lf[i + 1] * Scale, lz = lf[i + 2] * Scale;
                     double wx = px + ex * lx + ux * ly + nx * lz, wy = py + ey * lx + uy * ly + ny * lz, wz = pz + ez * lx + uz * ly + nz * lz;
-                    double h = Math.Sqrt(wx * wx + wy * wy + wz * wz);
+                    hs[e] = Math.Sqrt(wx * wx + wy * wy + wz * wz);
                     // cube-face bin of the leaf's direction
                     double ax = Math.Abs(wx), ay = Math.Abs(wy), az = Math.Abs(wz), u, v; int face;
                     if (ax >= ay && ax >= az) { face = wx > 0 ? 0 : 1; u = wy / ax; v = wz / ax; }
                     else if (ay >= az) { face = wy > 0 ? 2 : 3; u = wx / ay; v = wz / ay; }
                     else { face = wz > 0 ? 4 : 5; u = wx / az; v = wy / az; }
                     long iu = (long)Math.Round(u / bin), iv = (long)Math.Round(v / bin);
-                    long key = ((long)face << 56) ^ ((iu & 0xFFFFFFF) << 28) ^ (iv & 0xFFFFFFF);
-                    if (!cols.TryGetValue(key, out var c)) cols[key] = c = new List<(double, int)>();
-                    c.Add((h, t));
+                    keys[e] = ((long)face << 56) ^ ((iu & 0xFFFFFFF) << 28) ^ (iv & 0xFFFFFFF);
                 }
             }
-            var area = new Dictionary<int, double>(); var pass = new Dictionary<int, double>();
-            foreach (int t in group) { area[t] = TreeEval.LeafCellArea(trees[t].genome); pass[t] = TreeEval.PassDown(trees[t].genome); }
-            foreach (var c in cols.Values)
+            if (total > 20000) System.Threading.Tasks.Parallel.For(0, ng, Fill);
+            else for (int q = 0; q < ng; q++) Fill(q);
+            // columns numbered in the order first met; then each column's leaves together, in the order met
+            var colOf = colOfKey ??= new Dictionary<long, int>();
+            colOf.Clear();
+            var col = new int[total]; var cs = new int[total + 1]; int ncol = 0;
+            for (int e = 0; e < total; e++)
             {
-                if (c.Count > 1) c.Sort((a, b) => b.h.CompareTo(a.h));
+                if (!colOf.TryGetValue(keys[e], out int c)) { c = ncol++; colOf[keys[e]] = c; }
+                col[e] = c; cs[c + 1]++;
+            }
+            for (int c = 0; c < ncol; c++) cs[c + 1] += cs[c];
+            var at = new int[ncol]; Array.Copy(cs, at, ncol);
+            var leaves = new (double h, int t)[total];
+            for (int q = 0; q < ng; q++)
+                for (int e = start[q]; e < start[q + 1]; e++) leaves[at[col[e]]++] = (hs[e], q);       // (the group slot: only h is compared)
+            var area = new double[ng]; var pass = new double[ng];
+            for (int q = 0; q < ng; q++) { area[q] = TreeEval.LeafCellArea(trees[group[q]].genome); pass[q] = TreeEval.PassDown(trees[group[q]].genome); }
+            for (int c = 0; c < ncol; c++)
+            {
+                int a = cs[c], n = cs[c + 1] - a;
+                if (n > 1) Array.Sort(leaves, a, n, HighFirst);
                 double through = 1;
-                foreach (var (_, t) in c) { light[t] += area[t] * through; through *= pass[t]; }
+                for (int e = a; e < a + n; e++) { int q = leaves[e].t; light[group[q]] += area[q] * through; through *= pass[q]; }
             }
         }
     }

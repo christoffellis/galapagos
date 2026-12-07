@@ -42,6 +42,7 @@ Shader "Evolution/Water"
             #include "EvoClimate.hlsl"
             #include "EvoStyle.hlsl"
             #include "EvoShore.hlsl"
+            #include "EvoWaterStyle.hlsl"
 
             CBUFFER_START(UnityPerMaterial)
                 half4 _Shallow;
@@ -63,31 +64,6 @@ Shader "Evolution/Water"
                 float fogFactor : TEXCOORD2;
                 float4 shore : TEXCOORD3;          // distance from shore, surf amount (0 small or old water), 1 valid, how big the water is (0..1)
             };
-
-            float Hash21(float2 p)
-            {
-                p = frac(p * float2(123.34, 456.21));
-                p += dot(p, p + 45.32);
-                return frac(p.x * p.y);
-            }
-
-            float Noise(float2 p)
-            {
-                float2 i = floor(p), f = frac(p);
-                f = f * f * (3 - 2 * f);
-                float a = Hash21(i), b = Hash21(i + float2(1, 0)), c = Hash21(i + float2(0, 1)), d = Hash21(i + float2(1, 1));
-                return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
-            }
-
-            // a 2D coordinate that works anywhere on the planet (the dominant plane of the position)
-            float2 Plane(float3 p)
-            {
-                float3 a = abs(p);
-                return a.x > a.y && a.x > a.z ? p.yz : a.y > a.z ? p.xz : p.xy;
-            }
-
-            // 1 where v < edge, 0 beyond, with a one-pixel soft edge (crisp at any distance)
-            float Crisp(float v, float edge) { float w = max(fwidth(v), 1e-4); return saturate((edge - v) / w + 0.5); }
 
             // the swash: the waterline runs up the beach and back, every few seconds
             float Swash(float d, float t) { return sin(t * 0.85 - d * 0.9); }
@@ -146,11 +122,13 @@ Shader "Evolution/Water"
                 if (_EvoPlanetR > 0 && _EvoShoreOn > 0.5 && i.shore.z > 0.5)
                 {
                     float2 sh = ShoreSd(i.positionWS);
-                    dS = sh.x + (Noise(Plane(i.positionWS) * 0.6) - 0.5) * 0.5;
+                    dS = sh.x + (EvoNoise3(i.positionWS * 0.6) - 0.5) * 0.5;
                     rE = sh.y;
                 }
-                Light light = GetMainLight(TransformWorldToShadowCoord(i.positionWS));
-                half shadow = lerp(0.45, 1.0, light.shadowAttenuation);
+                float3 pw = i.positionWS;
+                half3 up = normalize(i.normalWS);
+                Light light = GetMainLight(TransformWorldToShadowCoord(pw));
+                half shadow = EvoWaterShadow(light, pw);
                 half fres = pow(1 - saturate(dot(n, viewDir)), 4);
                 half3 water = lerp(_Shallow.rgb, _Deep.rgb, 0.5 + 0.5 * saturate(1 - fres * 2));
                 if (_EvoPlanetR > 0 && i.shore.z > 0.5)
@@ -159,39 +137,36 @@ Shader "Evolution/Water"
                     float deep = smoothstep(1.0, 14.0, dS);
                     water = lerp(lerp(_Shallow.rgb, water, 0.5), _Deep.rgb * lerp(1.0, 0.8, big), deep);
                 }
-                half3 color = water * (light.color * saturate(dot(n, light.direction)) * 0.6 * shadow + _EvoSkyAmbient.rgb)
-                            + _EvoSkyAmbient.rgb * fres * 1.2
-                            + EvoGlowLight(i.positionWS, n) * (0.35 + fres);   // glowing animals light the water
-                half3 h = normalize(light.direction + viewDir);
-                color += light.color * pow(saturate(dot(n, h)), 90) * 1.6 * shadow;
+                half3 color = EvoWaterShade(water, pw, n, light, shadow, fres, 1) + EvoWaterGlint(n, viewDir, light, shadow);
                 half alpha = saturate(_Opacity + fres * 0.3);
+                half3 foamCol = EvoFoamColor(_Foam.rgb, up, light, shadow);
 
                 // surf (sea and big lakes): foam lines rolling in to the beach, breaking up along the shore, and a band of
                 // white where the wash runs up the sand
                 float d = dS, surfAmt = i.shore.y, t = _Time.y;
                 if (surfAmt > 0.001)
                 {
-                    float2 q = Plane(i.positionWS);
                     // cartoon foam, crisp edged (each edge a pixel wide, from fwidth): a solid band hugging the shore that runs
                     // up the sand and back, and thin lines rolling in from further out, broken into dashes and thinning as
-                    // they go out. (It used to be soft gradients: blurry glowing smudges up close.)
+                    // they go out. (It used to be soft gradients: blurry glowing smudges up close.) Far off, where a line
+                    // gets thinner than a pixel, it fades to its average instead of flickering (CrispLine).
+                    float wD = fwidth(d);
                     float swash = Swash(0, t) * 0.5 + 0.5;
-                    float band = Crisp(d, 0.35 + 0.45 * swash) * Crisp(-d, 1.2);
+                    float band = Crisp(d, 0.35 + 0.45 * swash, wD) * Crisp(-d, 1.2, wD);
                     float ph = d * 0.5 + t * 0.3;                        // lines move shoreward
                     float lineV = abs(frac(ph) - 0.5) / 0.5;            // distance from the line, in d units
                     float halfW = lerp(0.22, 0.05, saturate((d - 1.0) / 5.0));
-                    float dash = Crisp(-(Noise(q * 0.22 + float2(t * 0.04, 0)) * 0.7 + Noise(q * 0.6) * 0.3), -0.42);
-                    float lines = Crisp(lineV, halfW) * dash * Crisp(-d, -1.1) * Crisp(d, 6.0);
+                    float dash = Crisp(-(EvoNoise3(pw * 0.22 + float3(t * 0.04, 0, 0)) * 0.7 + EvoNoise3(pw * 0.6) * 0.3), -0.42);
+                    float lines = CrispLine(lineV, halfW, wD) * dash * Crisp(-d, -1.1, wD) * Crisp(d, 6.0, wD);
                     float foam = max(band, lines) * Crisp(-surfAmt, -0.15);
-                    half3 foamCol = _Foam.rgb * (light.color * (0.5 + 0.5 * saturate(dot(normalize(i.normalWS), light.direction))) * shadow + _EvoSkyAmbient.rgb * 1.3);
                     color = lerp(color, foamCol, foam);
                     alpha = max(alpha, foam * 0.95);
 
                     // bioluminescence: only some stretches of coast, and only in the dark, glow where the waves break,
                     // with a few sparks flickering in the swell beyond
-                    float night = smoothstep(0.55, 0.2, dot(light.color, half3(0.2126, 0.7152, 0.0722)) * saturate(dot(normalize(i.normalWS), light.direction) + 0.2));
-                    float patch = smoothstep(0.66, 0.85, Noise(q / 38.0 + float2(t * 0.004, 0)));
-                    float spark = step(0.992, Hash21(floor(q * 2.5) + floor(t * 1.5))) * (1 - smoothstep(2, 9, d));
+                    float night = smoothstep(0.55, 0.2, dot(light.color, half3(0.2126, 0.7152, 0.0722)) * saturate(dot(up, light.direction) + 0.2));
+                    float patch = smoothstep(0.66, 0.85, EvoNoise3(pw / 38.0 + float3(t * 0.004, 0, 0)));
+                    float spark = step(0.992, EvoHash13(floor(pw * 2.5) + floor(t * 1.5))) * (1 - smoothstep(2, 9, d));
                     float glow = patch * night * _Plankton * saturate(surfAmt) * (foam * 1.8 + spark * 1.2);
                     color += _GlowCol.rgb * glow;
                     alpha = max(alpha, saturate(glow));
@@ -201,21 +176,19 @@ Shader "Evolution/Water"
                 if (rE < 9 && d > -0.5)
                 {
                     float tt = _Time.y;
+                    float wE = fwidth(rE) * 0.9;
                     float outV = abs(frac(rE * 0.45 - tt * 0.35) - 0.5) / 0.5;
                     float halfW = lerp(0.16, 0.04, saturate(rE / 8));
-                    float2 q2 = Plane(i.positionWS);
-                    float dash2 = Crisp(-(Noise(q2 * 0.3 - float2(0, tt * 0.05)) * 0.7 + Noise(q2 * 0.8) * 0.3), -0.38);
-                    float outL = Crisp(outV, halfW) * dash2 * Crisp(rE, 8.5) * Crisp(-rE, -0.3) * Crisp(-d, -0.6);
-                    half3 outCol = _Foam.rgb * (light.color * 0.75 * shadow + _EvoSkyAmbient.rgb * 1.2);
-                    color = lerp(color, outCol, outL * 0.9);
+                    float dash2 = Crisp(-(EvoNoise3(pw * 0.3 - float3(0, tt * 0.05, 0)) * 0.7 + EvoNoise3(pw * 0.8) * 0.3), -0.38);
+                    float outL = CrispLine(outV, halfW, wE) * dash2 * Crisp(rE, 8.5) * Crisp(-rE, -0.3) * Crisp(-d, -0.6);
+                    color = lerp(color, foamCol, outL * 0.9);
                     alpha = max(alpha, outL * 0.9);
                 }
                 if (_EvoPlanetR > 0)
                 {
                     // frozen where it is cold enough: polar lakes and winter ponds turn to ice
-                    float ice = smoothstep(0.13, 0.06, EvoTemperature(i.positionWS));
-                    half3 iceCol = (light.color * saturate(dot(normalize(i.normalWS), light.direction)) * shadow + _EvoSkyAmbient.rgb * 1.4);
-                    color = lerp(color, iceCol, ice);
+                    float ice = smoothstep(0.13, 0.06, EvoTemperature(pw));
+                    color = lerp(color, EvoIceColor(pw, up, viewDir, light, shadow), ice);
                     alpha = lerp(alpha, 1, ice);
                 }
                 // a little past the shore the surface fades out (it is under the bank there, except where it runs on into

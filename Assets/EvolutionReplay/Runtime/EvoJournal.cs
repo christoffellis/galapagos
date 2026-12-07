@@ -79,7 +79,7 @@ namespace EvolutionReplay
         }
         public readonly List<Home> homes = new List<Home>();
         public Home current;
-        const double HomeRadius = 20.0, LivingRadius = 25.0;
+        public const double HomeRadius = 20.0; const double LivingRadius = 25.0;
 
         public void SetHome(double x, double y, double z, Biome b)
         {

@@ -56,6 +56,29 @@ namespace EvolutionReplay.Trees
         public bool hitCellCap, hitPassCap;
         /// <summary>Cells shed by self-pruning while it grew.</summary>
         public int shed;
+        internal bool[] gone; internal int[] born;      // self-pruning's scratch, kept for the body's next growth
+        // scratch for Prune, Compact and Mechanics (they used to allocate it every pass)
+        internal double[] sBal, sR2, sM, sMx, sMz, sA, sAy; internal int[] sMap;
+        internal Dictionary<long, List<int>> sCols; internal List<List<int>> sSpare;
+
+        /// <summary>A scratch array of at least n (as long as the body's capacity), its first n cleared.</summary>
+        internal T[] Scratch<T>(ref T[] a, int n)
+        {
+            if (a == null || a.Length < n) a = new T[Math.Max(n, type.Length)];
+            else Array.Clear(a, 0, n);
+            return a;
+        }
+
+        /// <summary>Empty again, for TreeGrowth.Grow to grow another tree into (the arrays are kept).</summary>
+        internal TreeBody Clear()
+        {
+            count = 0; roots.Clear();
+            Array.Clear(childCount, 0, childCount.Length); Array.Clear(radius, 0, radius.Length);
+            if (gone != null) Array.Clear(gone, 0, gone.Length);
+            if (born != null) Array.Clear(born, 0, born.Length);
+            pipeRadius = null; baseGravityMoment = baseWindMoment = 0; hitCellCap = hitPassCap = false; shed = 0;
+            return this;
+        }
     }
 
     /// <summary>grow(): applies the rules for up to <see cref="TreeModel.steps"/> passes, capped at
@@ -70,17 +93,22 @@ namespace EvolutionReplay.Trees
         public const double WoodDensity = 6;   // mass per unit wood volume (as the reference's stability check)
         const double Golden = 2.39996;
 
-        public static TreeBody Grow(TreeGenome g, TreeModel m)
+        public static TreeBody Grow(TreeGenome g, TreeModel m) => Grow(g, m, null);
+
+        /// <summary>As Grow, but into reuse (a body from an earlier growth, emptied first) when it fits: for callers that
+        /// only read the body and let it go (TreeForest.Grown), so a planet's thousands of trees don't each leave
+        /// half a megabyte of garbage. The tree is the same.</summary>
+        public static TreeBody Grow(TreeGenome g, TreeModel m, TreeBody reuse)
         {
             int steps = m.Passes(g), maxCells = m.maxCells;
-            var b = new TreeBody(maxCells);
+            var b = reuse != null && reuse.type.Length == maxCells ? reuse.Clear() : new TreeBody(maxCells);
             // 1. one trunk cell at the origin pointing up
             Add(b, g, Cell.T, -1, 0, new V3(0, 0, 0), new V3(0, 1, 0), 0);
 
             // 2. breadth-first passes: every cell added in the previous pass applies its rule
             int from = 0, to = 1;
-            bool[] gone = m.selfPrune ? new bool[maxCells] : null;
-            int[] born = m.selfPrune ? new int[maxCells] : null;
+            bool[] gone = m.selfPrune ? (b.gone ??= new bool[maxCells]) : null;
+            int[] born = m.selfPrune ? (b.born ??= new int[maxCells]) : null;
             for (int pass = 0; pass < steps && b.count < maxCells; pass++)
             {
                 for (int p = from; p < to && b.count < maxCells; p++)
@@ -156,14 +184,21 @@ namespace EvolutionReplay.Trees
             int n = b.count;
             double area = TreeEval.LeafCellArea(g), through = TreeEval.PassDown(g);
             double leafKeep = TreeEval.LeafUpkeep * Math.Pow(area, 1.3) / Math.Pow(g.LeafK, 0.3);
-            var bal = new double[n];
+            var bal = b.Scratch(ref b.sBal, n);
             // light on each leaf cell in its own crown (the same columns as the stand's light grid)
-            var cols = new Dictionary<long, List<int>>();
+            var cols = b.sCols ??= new Dictionary<long, List<int>>();
+            var spare = b.sSpare ??= new List<List<int>>();
+            foreach (var l in cols.Values) { l.Clear(); spare.Add(l); }
+            cols.Clear();
             for (int i = 0; i < n; i++)
             {
                 if (gone[i] || b.type[i] != Cell.L) continue;
                 long key = TreeEval.ColumnKey(b.end[i].x, b.end[i].z);
-                if (!cols.TryGetValue(key, out var c)) cols[key] = c = new List<int>();
+                if (!cols.TryGetValue(key, out var c))
+                {
+                    if (spare.Count > 0) { c = spare[spare.Count - 1]; spare.RemoveAt(spare.Count - 1); } else c = new List<int>();
+                    cols[key] = c;
+                }
                 c.Add(i);
             }
             foreach (var c in cols.Values)
@@ -173,7 +208,7 @@ namespace EvolutionReplay.Trees
                 foreach (int i in c) { bal[i] += area * t; t *= through; }
             }
             // pipe radii of what's left, for the wood's upkeep
-            var r2 = new double[n];
+            var r2 = b.Scratch(ref b.sR2, n);
             double safety = 0.8 + 1.8 * g.traits[0].thickness;
             for (int i = n - 1; i >= 0; i--)
             {
@@ -201,7 +236,7 @@ namespace EvolutionReplay.Trees
         static void Compact(TreeBody b, bool[] gone, int[] born)
         {
             int n = b.count, k = 0;
-            var map = new int[n];
+            var map = b.Scratch(ref b.sMap, n);
             for (int i = 0; i < n; i++)
             {
                 if (gone[i]) { map[i] = -1; continue; }
@@ -230,8 +265,8 @@ namespace EvolutionReplay.Trees
         static void Mechanics(TreeBody b, TreeGenome g, TreeModel m)
         {
             int n = b.count;
-            var M = new double[n]; var Mx = new double[n]; var Mz = new double[n];    // subtree mass and its first moments
-            var A = new double[n]; var Ay = new double[n];                           // subtree wind area (x pressure), and x height
+            var M = b.Scratch(ref b.sM, n); var Mx = b.Scratch(ref b.sMx, n); var Mz = b.Scratch(ref b.sMz, n);    // subtree mass and its first moments
+            var A = b.Scratch(ref b.sA, n); var Ay = b.Scratch(ref b.sAy, n);                                   // subtree wind area (x pressure), and x height
             double leafArea = TreeEval.LeafCellArea(g), leafMass = 0.02 * leafArea, leafWind = leafArea * m.leafDrag;
             foreach (var rt in b.roots)
             {

@@ -15,14 +15,16 @@ namespace EvolutionReplay
         public int foodState = -1;                  // -1 none near, 0 in reach (or eating), 1 too far, 2 picked clean, 3 can't eat plants
         public string line;                         // "Line: 7 alive · gen 4"
         public bool breedManual, breedReady, expecting;
+        public float expectT;                       // expecting: how far to the birth or the hatch (0..1)
         public readonly float[] pillars = new float[EvoJournal.PillarCount];
     }
 
-    /// <summary>The HUD while you control an animal: two curved bars in the bottom-left corner on the left side
-    /// of a circle (135° to 225°) that fill from the bottom up. Energy is the outer bar and water the inner one. They
-    /// have no panel behind them: only a see-through track under the fill. The fill eases toward the real value, and a
-    /// sudden loss (a bite, a call) leaves a pale "ghost" that drains slowly after it, as in fighting games. A low bar
-    /// pulses. The animal's name and state sit inside the curve. Drawn with GL in OnGUI (no textures, smooth edges).</summary>
+    /// <summary>The HUD while you control an animal, in the bottom-left corner: two curved bars on the left side of a
+    /// circle (135° to 225°) that fill from the bottom up, energy outer and water inner, on one white crescent that wraps
+    /// just them (high contrast on any ground). Each is marked only by its icon (EvoIcons) at its bottom end: no words or
+    /// numbers. The fill eases toward the real value, and a sudden loss (a bite, a call) leaves a pale "ghost" that drains
+    /// slowly after it, as in fighting games. A low bar pulses. Just past the crescent's end, a round breeding indicator:
+    /// a pulsing heart when ready to breed, an egg when expecting, nothing otherwise. Drawn with GL in OnGUI.</summary>
     public sealed class EvoGameHud
     {
         const float A0 = 225f, A1 = 135f;           // bottom and top ends of the bars (degrees, counter-clockwise from +x)
@@ -45,7 +47,7 @@ namespace EvolutionReplay
 
         readonly Gauge energy = new Gauge(), water = new Gauge();
         int forId = -1;
-        GUIStyle name, line, faint, label, value;
+        GUIStyle label;
         static Material mat;
 
         public void Draw(HudInfo h)
@@ -55,60 +57,149 @@ namespace EvolutionReplay
             float dt = Mathf.Min(0.1f, Time.unscaledDeltaTime);
             if (Event.current.type == EventType.Repaint) { energy.Update(h.energy, dt); water.Update(h.water, dt); }
 
-            float R = Mathf.Clamp(Screen.height * 0.2f, 120f, 210f);
-            const float pad = 34f, gap = 9f, thE = 16f, thW = 11f;
+            // compact, hugging the corner
+            float R = Mathf.Clamp(Screen.height * 0.14f, 92f, 150f);
+            const float m = 12f, gap = 13f, thE = 14f, thW = 10f, isz = 25f, pad = 8f, bsz = 30f;
             float rW = R - thE * 0.5f - gap - thW * 0.5f;
-            var c = new Vector2(pad + R + thE * 0.5f, Screen.height - pad - R * 0.7071f - thE * 0.5f);
+            // both bars start and end at the same angles; each icon sits right at its bar's end, side by side (the gap
+            // between the bars leaves them room)
+            float dW = (isz * 0.5f + thW * 0.5f) / rW * Mathf.Rad2Deg, dE = (isz * 0.5f + thE * 0.5f) / R * Mathf.Rad2Deg;
+            var iW = Point(Vector2.zero, rW, A0 + dW);
+            var iE = Point(Vector2.zero, R, A0 + dE);
+            // the white backing: one crescent round both bars, carrying on round the same curve to hold the breeding
+            // badge at its end (a wide arc with round ends)
+            float bIn = rW - thW * 0.5f - pad, bOut = R + thE * 0.5f + pad, rm = (bIn + bOut) * 0.5f, bw = bOut - bIn;
+            float rr = bsz * 0.5f + 7f;                                     // the badge with its ring
+            float aB = A0 + Mathf.Max(dE, dW);
+            while (aB < 320f && ((Point(Vector2.zero, rm, aB) - iE).magnitude < isz * 0.5f + rr + 3f
+                                 || (Point(Vector2.zero, rm, aB) - iW).magnitude < isz * 0.5f + rr + 3f)) aB += 0.5f;
+            var pB = Point(Vector2.zero, rm, aB);
+            float low = pB.y + bw * 0.5f;                                    // the crescent's round end, under the badge
+            var c = new Vector2(m + bOut, Screen.height - m - low);
 
             if (Event.current.type == EventType.Repaint)
             {
                 Begin();
                 float t = Time.realtimeSinceStartup;
-                Bar(c, R, thE, energy, h.energy, EnergyColour(h.energy), t);
-                // well fed enough to breed: a soft pulsing halo just outside the energy bar
-                if (h.breedReady && !h.expecting)
-                    Arc(c, R + thE * 0.5f + 5f, 3f, A1, A0, new Color(EvoUI.Leaf.r, EvoUI.Leaf.g, EvoUI.Leaf.b, 0.35f + 0.3f * Mathf.Sin(t * 4f)), true, true);
-                Bar(c, rW, thW, water, h.water, EvoUI.Teal, t);
+                Arc(c, rm, bw, A1, aB, new Color(1f, 1f, 1f, 0.95f), true, true);
+                Bar(c, R, thE, energy, h.energy, EnergyColour(h.energy), t, A0);
+                Bar(c, rW, thW, water, h.water, EvoUI.Teal, t, A0);
                 GL.PopMatrix();
             }
 
-            // labels beside the bottom end of each bar
-            Label(c, R, "ENERGY", h.energy, 4f);
-            Label(c, rW, "WATER", h.water, -6f);
+            // each bar's icon at its end: no words, no numbers
+            EvoIcons.Draw(Centred(Point(c, R, A0 + dE), isz), EvoIcons.Icon.Food);
+            EvoIcons.Draw(Centred(Point(c, rW, A0 + dW), isz), EvoIcons.Icon.Water);
 
-            // name and state inside the curve
-            float x = c.x - rW + thW + 22f, w = 360f, y = c.y - 96f;
-            var dot = new Rect(x, y + 7, 14, 14);
-            EvoUI.Round(new Rect(dot.x - 2, dot.y - 2, 18, 18), new Color(0, 0, 0, 0.35f), 9f);
-            EvoUI.Dot(dot, h.colour);
-            Text(new Rect(x + 22, y, w, 28), h.name, name);
-            y += 28;
-            // the line, and how it breeds
-            Text(new Rect(x, y, 200, 18), h.line, line);
-            string chip = h.expecting ? "expecting young" : h.breedReady ? (h.breedManual ? "ready · B to breed" : "ready to breed") : h.breedManual ? "breeding by hand" : "breeding on its own";
-            var cs = faint.CalcSize(new GUIContent(chip));
-            var cr = new Rect(x + Mathf.Min(200f, line.CalcSize(new GUIContent(h.line)).x + 12f), y + 1, cs.x + 16, 17);
-            Color cc = h.expecting ? EvoUI.Sun : h.breedReady ? EvoUI.Leaf : new Color(0.05f, 0.06f, 0.09f, 1f);
-            EvoUI.Round(cr, new Color(cc.r, cc.g, cc.b, h.breedReady || h.expecting ? 0.75f : 0.35f), 8.5f);
-            GUI.Label(new Rect(cr.x + 8, cr.y, cs.x + 4, 17), chip, faint);
-            y += 20;
-            Text(new Rect(x, y, w, 18), h.about, line);
-            y += 20;
-            Color tc = h.biteState == 0 ? EvoUI.Coral : h.biteState == 2 ? EvoUI.Leaf : Color.white;
-            Text(new Rect(x, y, w, 18), h.target, line, h.biteState == 0 ? Color.Lerp(tc, Color.white, 0.25f) : tc);
-            y += 20;
-            Color fc = h.foodState == 0 ? EvoUI.Leaf : Color.white;
-            Text(new Rect(x, y, w, 18), h.food, line, h.foodState == 0 ? Color.Lerp(fc, Color.white, 0.25f) : fc);
-            y += 24;
-            Text(new Rect(x, y, w, 16), h.keys, faint);
+            // breeding, always there: a faint heart while not ready; a full, pulsing heart when ready; while expecting, a
+            // little one with a ring round it filling clockwise from the top toward the birth (or the hatch)
+            {
+                var at = c + pB;
+                bool ready = h.breedReady && !h.expecting;
+                float a = h.expecting || ready ? 1f : 0.35f;
+                float s = bsz * (ready ? 1f + 0.08f * Mathf.Sin(Time.realtimeSinceStartup * 4f) : 1f);
+                // its own light pink disc, out to the outer edge of the progress ring: one shape,
+                // no borders
+                float ring = bsz * 0.5f + 5f, th = 4f, disc = 2f * (ring + th * 0.5f);
+                var pink = EvoPalette.Get(60);
+                EvoUI.Round(Centred(at, disc), new Color(0.98f, 0.89f, 0.92f, 1f), disc * 0.5f);
+                if (h.expecting && Event.current.type == EventType.Repaint)
+                {
+                    Begin();
+                    Arc(at, ring, th, 0f, 360f, new Color(pink.r, pink.g, pink.b, 0.25f), false, false);   // the ring's track
+                    float f = Mathf.Clamp01(h.expectT);
+                    if (f > 0.005f) Arc(at, ring, th, 90f - 360f * f, 90f, pink, true, true);            // filling to the birth
+                    GL.PopMatrix();
+                }
+                EvoIcons.Draw(Centred(at, s), h.expecting ? EvoIcons.Icon.Child : EvoIcons.Icon.Breed, a);
+            }
         }
 
-        /// <summary>The four pillars as small rings (filled clockwise from the top), each with its initial; the
-        /// fourth, still to come, greyed.</summary>
+        static Rect Centred(Vector2 p, float s) => new Rect(p.x - s * 0.5f, p.y - s * 0.5f, s, s);
+
+        /// <summary>The den's scent: motes in the den's colour curl out from you (at `from`, screen pixels) in a widening
+        /// spiral along `dir` (screen direction to the den), thicker and brighter the closer you are (near 0..1). At the den
+        /// (`home`) they gather into a slow ring round you instead, with the creator's key under it.</summary>
+        public void Scent(Vector2 from, Vector2 dir, float near, Color col, bool home, string prompt)
+        {
+            Styles();
+            float t = Time.realtimeSinceStartup;
+            const int N = 46;
+            if (Event.current.type == EventType.Repaint)
+            {
+                Begin();
+                GL.Begin(GL.TRIANGLES);
+                if (home)
+                {
+                    for (int i = 0; i < N; i++)
+                    {
+                        float f = i / (float)N, a = (f + t * 0.06f) * Mathf.PI * 2f;
+                        float r = 64f + 10f * Mathf.Sin(t * 1.3f + i * 2.1f) + 6f * Mathf.Sin(a * 3f + t);
+                        var p = from + new Vector2(Mathf.Cos(a), Mathf.Sin(a) * 0.55f) * r;      // a flat ring: it lies on the ground
+                        float al = 0.35f + 0.35f * Mathf.Sin(t * 2f + i * 1.7f);
+                        Mote(p, 2.5f + 1.5f * Mathf.Sin(i * 3.3f + t), Tint(col, i), al);
+                    }
+                }
+                else if (dir.sqrMagnitude > 1e-4f)
+                {
+                    dir.Normalize();
+                    var side = new Vector2(-dir.y, dir.x);
+                    int n = Mathf.RoundToInt(Mathf.Lerp(16, N, near));
+                    float len = Mathf.Lerp(110f, 190f, near);
+                    for (int i = 0; i < n; i++)
+                    {
+                        float f = Mathf.Repeat(t * 0.32f + i / (float)n + 0.37f * Mathf.Sin(i * 7.1f), 1f);   // each mote's way along
+                        float curl = f * Mathf.PI * 2f * 1.4f + i * 0.9f + t * 1.8f;
+                        float amp = 6f + 26f * f;                                                             // the spiral widens as it goes
+                        var p = from + dir * (28f + len * f) + side * Mathf.Sin(curl) * amp + dir * Mathf.Cos(curl) * amp * 0.35f;
+                        float al = Mathf.Sin(f * Mathf.PI) * Mathf.Lerp(0.35f, 0.85f, near);
+                        Mote(p, Mathf.Lerp(2f, 4.5f, 1f - f) + near, Tint(col, i), al);
+                    }
+                }
+                GL.End();
+                GL.PopMatrix();
+            }
+            if (home && !string.IsNullOrEmpty(prompt))
+            {
+                var st = new GUIStyle(label) { alignment = TextAnchor.MiddleCenter, fontSize = 13 };
+                Text(new Rect(from.x - 160, from.y + 52, 320, 22), prompt, st);
+            }
+        }
+
+        static Color Tint(Color c, int i)
+        {
+            // a little drift in hue and lightness from mote to mote, so the stream shimmers
+            Color.RGBToHSV(c, out float h, out float s, out float v);
+            h = Mathf.Repeat(h + 0.04f * Mathf.Sin(i * 1.93f), 1f);
+            return Color.HSVToRGB(h, Mathf.Clamp01(s * 0.85f + 0.1f), Mathf.Clamp01(v * 0.5f + 0.55f));
+        }
+
+        /// <summary>A soft round dot (inside a GL.TRIANGLES block).</summary>
+        static void Mote(Vector2 p, float r, Color c, float a)
+        {
+            if (a <= 0.01f) return;
+            var core = new Color(c.r, c.g, c.b, a);
+            var clear = new Color(c.r, c.g, c.b, 0f);
+            const int seg = 10;
+            for (int k = 0; k < seg; k++)
+            {
+                float a0 = k * Mathf.PI * 2f / seg, a1 = (k + 1) * Mathf.PI * 2f / seg;
+                var d0 = new Vector2(Mathf.Cos(a0), Mathf.Sin(a0)); var d1 = new Vector2(Mathf.Cos(a1), Mathf.Sin(a1));
+                GL.Color(core); V(p); V(p + d0 * r); V(p + d1 * r);
+                // halo ring out to 2.4 r
+                GL.Color(core); V(p + d0 * r); V(p + d1 * r);
+                GL.Color(clear); V(p + d1 * r * 2.4f);
+                GL.Color(core); V(p + d0 * r);
+                GL.Color(clear); V(p + d1 * r * 2.4f); V(p + d0 * r * 2.4f);
+            }
+        }
+
+        /// <summary>The four pillars as small rings (filled clockwise from the top), each round its icon (EvoIcons); the
+        /// fourth, still to come, greyed with its initial.</summary>
         public void Pillars(Vector2 at, float[] fill)
         {
             Styles();
-            const float r = 11f, th = 4f, step = 34f;
+            const float r = 15f, th = 4f, step = 40f;
             if (Event.current.type == EventType.Repaint)
             {
                 Begin();
@@ -126,6 +217,8 @@ namespace EvolutionReplay
             for (int p = 0; p < fill.Length; p++)
             {
                 var rc = new Rect(at.x + p * step, at.y, 2 * r, 2 * r);
+                float ins = th * 0.5f + 1.5f;
+                if (EvoIcons.ForPillar(p, out var icon) && EvoIcons.Draw(new Rect(rc.x + ins, rc.y + ins, rc.width - 2 * ins, rc.height - 2 * ins), icon)) continue;
                 var st = new GUIStyle(label) { alignment = TextAnchor.MiddleCenter };
                 Text(rc, EvoJournal.PillarNames[p].Substring(0, 1), st, p == (int)EvoJournal.Pillar.Fourth ? new Color(1, 1, 1, 0.35f) : Color.white);
             }
@@ -139,29 +232,18 @@ namespace EvolutionReplay
             return v > 0.5f ? Color.Lerp(EvoUI.Sun, EvoUI.Leaf, (v - 0.5f) * 2f) : Color.Lerp(EvoUI.Coral, EvoUI.Sun, Mathf.Clamp01((v - Low) / (0.5f - Low)));
         }
 
-        void Bar(Vector2 c, float r, float th, Gauge g, float real, Color fill, float t)
+        /// <summary>One bar from its bottom end (a0) up to A1, filled from the bottom.</summary>
+        void Bar(Vector2 c, float r, float th, Gauge g, float real, Color fill, float t, float a0)
         {
             bool low = real < Low;
             float pulse = low ? 0.5f + 0.5f * Mathf.Sin(t * 7f) : 0f;
             // the see-through track (a coral tint when it's running out)
-            var track = Color.Lerp(new Color(0.05f, 0.06f, 0.09f, 0.32f), new Color(EvoUI.Coral.r, EvoUI.Coral.g, EvoUI.Coral.b, 0.4f), pulse * 0.6f);
-            Arc(c, r, th + 4f, A1, A0, track, true, true);
-            float aF = Mathf.Lerp(A0, A1, Mathf.Clamp01(g.shown)), aG = Mathf.Lerp(A0, A1, Mathf.Clamp01(g.ghost));
-            if (aG < aF - 0.2f) Arc(c, r, th, aG, aF, new Color(1f, 0.96f, 0.9f, 0.55f), true, false);
+            var track = Color.Lerp(new Color(0.05f, 0.06f, 0.09f, 0.12f), new Color(EvoUI.Coral.r, EvoUI.Coral.g, EvoUI.Coral.b, 0.4f), pulse * 0.6f);
+            Arc(c, r, th + 4f, A1, a0, track, true, true);
+            float aF = Mathf.Lerp(a0, A1, Mathf.Clamp01(g.shown)), aG = Mathf.Lerp(a0, A1, Mathf.Clamp01(g.ghost));
+            if (aG < aF - 0.2f) Arc(c, r, th, aG, aF, new Color(fill.r, fill.g, fill.b, 0.35f), true, false);   // the ghost: a pale trail of what was lost
             if (g.shown > 0.004f)
-            {
-                var f = new Color(fill.r, fill.g, fill.b, low ? 0.7f + 0.3f * pulse : 0.95f);
-                Arc(c, r, th, aF, A0, f, true, true);
-                // a faint highlight along the outer edge
-                Arc(c, r + th * 0.3f, th * 0.22f, aF, A0, new Color(1f, 1f, 1f, 0.18f), false, false);
-            }
-        }
-
-        void Label(Vector2 c, float r, string text, float v, float dy)
-        {
-            var p = Point(c, r, A0);
-            Text(new Rect(p.x + 16f, p.y - 9f + dy, 70, 18), text, label);
-            Text(new Rect(p.x + 16f + 58f, p.y - 9f + dy, 40, 18), Mathf.RoundToInt(Mathf.Clamp01(v) * 100f).ToString(), value);
+                Arc(c, r, th, aF, a0, new Color(fill.r, fill.g, fill.b, low ? 0.7f + 0.3f * pulse : 1f), true, true);
         }
 
         static void Text(Rect r, string s, GUIStyle st) => Text(r, s, st, Color.white);
@@ -181,15 +263,11 @@ namespace EvolutionReplay
 
         void Styles()
         {
-            if (name != null) return;
+            if (label != null) return;
             EvoUI.Init();
             GUIStyle S(GUIStyle b, int size, FontStyle fs, float a) =>
                 new GUIStyle(b) { fontSize = size, fontStyle = fs, wordWrap = false, normal = { textColor = new Color(1, 1, 1, a) } };
-            name = S(EvoUI.heading, 19, FontStyle.Bold, 1f);
-            line = S(EvoUI.body, 13, FontStyle.Normal, 0.95f);
-            faint = S(EvoUI.body, 11, FontStyle.Normal, 0.7f);
             label = S(EvoUI.bold, 11, FontStyle.Bold, 0.85f);
-            value = S(EvoUI.bold, 13, FontStyle.Bold, 1f);
         }
 
         // ------------------------------------------------------------ drawing (GL, GUI pixel coordinates)

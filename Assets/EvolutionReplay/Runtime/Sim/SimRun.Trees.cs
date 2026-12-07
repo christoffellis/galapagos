@@ -80,19 +80,17 @@ namespace EvolutionReplay.Sim
             treeF.Flush();      // a live viewer reads the founders as soon as it starts
         }
 
-        /// <summary>A seed of a tree takes root: the parent's genome, mutated, grown. Sets the genes the tree decides in g.</summary>
-        TreeGenome TreeSeed(int b, int par, double[] g)
+        /// <summary>A seed of a tree takes root in slot b: the parent's genome, mutated (the trees' dice, in seed order).
+        /// The tree grows later (SimRun.FinishSprouts); until then the slot has no tree. Null for plants without a genome.</summary>
+        TreeGenome TreeSeed(int b, int par)
         {
             if (trees == null) return null;
-            if (!HasGenome(k.bkind[par])) { trees[b] = null; return null; }
+            trees[b] = null;
+            if (!HasGenome(k.bkind[par])) return null;
             var parent = trees[par]?.genome ?? (k.bkind[par] == K_BUSH ? TreeGenome.Bush() : TreeGenome.SmallTree());
             var child = parent.Clone();
             child.Mutate(trng, 1, tmodel.decayMax, tmodel.steps);
-            child = child.Quantized();
-            trees[b] = new TreeForest.Grown(child, tmodel);
-            ApplyTree(b, g);
-            treeBirths++;
-            return child;
+            return child.Quantized();
         }
 
         void ApplyTree(int b, double[] g)

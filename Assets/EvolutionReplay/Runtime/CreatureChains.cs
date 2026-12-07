@@ -42,11 +42,16 @@ namespace EvolutionReplay
             return list;
         }
 
-        /// <summary>Does this run have limb chains? (Old runs' gene lists stop before them.)</summary>
-        static bool HasChainGenes(Func<string, float> raw)
+        /// <summary>A genome from before the limb chains, read with chains: built from its old limb genes the way the sim
+        /// builds its founders' (LimbChains.FromLegacy), so every body is drawn by the chain system. (The old way, parts
+        /// budding from the limb genes one design each, is retired.) Every other gene reads as it was. For a run whose gene
+        /// list has no chain genes (CreatureForge).</summary>
+        public static Func<string, float> WithChains(Func<string, float> raw)
         {
-            for (int k = 0; k < LimbChains.MAXC; k++) if (raw(LimbChains.NameOf(k, LimbChains.N)) > 0.5f) return true;
-            return false;
+            var row = new float[SimTables.NG];
+            for (int q = 0; q < row.Length; q++) row[q] = raw(SimTables.GENES[q]);
+            var w = LimbChains.Widen(row, preChains: true);
+            return n => SimTables.G.TryGetValue(n, out int q) && q >= LimbChains.BASE && q < LimbChains.END ? w[q] : raw(n);
         }
 
         static bool IsSeg(string kind) => kind == "segtail" || kind == "seghead" || kind == "segarm";
@@ -65,7 +70,8 @@ namespace EvolutionReplay
                 c.legAmt.Add(math.clamp(((float)(l.g.L / meanL) - 0.35f) / 0.65f, 0.2f, 1.3f));
                 xs.Add(c.bl * math.clamp(2f * (float)l.g.u - 1f, -0.95f, 0.9f));
                 // thickness against the old legs' (~0.11 sim units at the shin for a size-1 body)
-                th.Add(math.clamp((float)math.sqrt(l.g.S) / 0.11f, 0.4f, 2.5f));
+                // (a narrower range than the strength's: a weak leg is still a chunky one, a strong one doesn't balloon)
+                th.Add(math.clamp(math.pow((float)math.sqrt(l.g.S) / 0.11f, 0.6f), 0.6f, 1.8f));
             }
             c.chainLegX = xs.ToArray(); c.chainLegTh = th.ToArray(); c.legChains = legs;
         }
@@ -79,11 +85,24 @@ namespace EvolutionReplay
             return V(h.x * math.cos(p), math.sin(p), h.y * math.cos(p));
         }
 
+        /// <summary>The body's surface at every socket (CreatureShape.sockets), as Surface places a limb's root.</summary>
+        static void SocketGrid(Ctx c)
+        {
+            var g = new UnityEngine.Vector3[CreatureShape.SockU * CreatureShape.SockT];
+            for (int iu = 0; iu < CreatureShape.SockU; iu++)
+                for (int it = 0; it < CreatureShape.SockT; it++)
+                {
+                    float u = iu / (float)(CreatureShape.SockU - 1), th = it / (float)(CreatureShape.SockT - 1);
+                    g[iu * CreatureShape.SockT + it] = Surface(c, new Socket(u, Pi * (1f - th)), 1f);
+                }
+            c.B.s.sockets = g;
+        }
+
         /// <summary>Every chain that isn't a leg, segment by segment.</summary>
         static void ChainLimbs(Ctx c, List<ChainView> chains)
         {
             var B = c.B; float S = c.S;
-            float kL = 0.85f * math.pow(S, 0.6f), kR = 0.95f * math.sqrt(S);      // sim units -> model units
+            float kL = 0.85f * math.pow(S, 0.6f);      // sim units -> model units (radii: ChainR)
             foreach (var v in chains)
             {
                 if (v.Leg) continue;
@@ -94,13 +113,14 @@ namespace EvolutionReplay
                 {
                     float side = sides == 2 && si == 1 ? -1f : 1f;
                     float3 bse, dir;
-                    if (v.Tail)
+                    bool free = c.bp != null && c.bp.RootFree(v.k);     // the player's line: on its socket, whatever it is
+                    if (v.Tail && !free)
                     {
                         var t0 = c.spine[0];
                         bse = t0.xyz + V(t0.w * 0.3f, 0, sides == 2 ? side * t0.w * 0.5f : 0f);
                         dir = math.normalize(V(-1f, 0.1f + 0.5f * ((float)g.th - 0.5f), sides == 2 ? side * 0.3f : 0f));
                     }
-                    else if (v.Head)
+                    else if (v.Head && !free)
                     {
                         // on the skull: th 1 = the crown, 0.5 = the side, 0 = under the jaw (an unpaired low one: a trunk
                         // from the snout)
@@ -120,31 +140,43 @@ namespace EvolutionReplay
                     else
                     {
                         var sock = new Socket((float)g.u, Pi * (1f - (float)g.th));
-                        bse = Surface(c, sock, side);
-                        if (sides == 1) bse.z = 0;
+                        // (an unpaired limb sits on the midline, unless the player's line set it free: then on the side it was put)
+                        bse = Surface(c, sock, sides == 1 && free ? c.bp.Side(v.k) : side);
+                        if (sides == 1 && !free) bse.z = 0;
                         var cen = V(bse.x, SpineAt(c, bse.x).x, 0);
                         var n = bse - cen; n = math.lengthsq(n) > 1e-8f ? math.normalize(n) : V(0, 1, 0);
                         dir = math.normalize(n * 0.7f + V(0.55f, -0.3f, 0));
+                        // an arm hangs from the shoulder, a little forward and out; the joints below fold it forward
+                        // (ArmBend). Posed against gravity, not the trunk: Warp carries it to the posed shoulder without
+                        // tipping it, so a reared-up body doesn't swing its arms out level
+                        if (Arm(c, v)) dir = math.normalize(V(0.3f, -1f, sides == 2 ? side * 0.35f : 0f));
                     }
+                    bool arm = Arm(c, v);
+                    float armK = arm ? ArmScale(c, v, kL) : 1f;
                     var root = bse; var p = bse;
                     int parentG = -1;
                     float lastR = 0.02f * S;
                     for (int s = 0; s < g.n; s++)
                     {
-                        float len = math.max(0.01f, v.Len(s) * kL), ra = math.max(0.006f, v.Rad(s) * kR);
-                        float rb = s + 1 < g.n ? math.max(0.006f, v.Rad(s + 1) * kR) : ra * 0.85f;
-                        if (s > 0)
+                        float len = math.max(0.01f, v.Len(s) * kL * armK);
+                        float ra = ChainR(c, v, s), rb = s + 1 < g.n ? ChainR(c, v, s + 1) : ra * 0.85f;
+                        if (arm) { ra *= ArmSlim; rb *= ArmSlim; }
+                        rb = math.max(rb, ra * 0.72f);                          // cartoon limbs taper little
+                        if (s > 0 && arm) dir = ArmBend(dir, s, sides == 2 ? side : 0f);
+                        else if (s > 0)
                         {
                             float bend = v.Tail ? 0.12f : v.Head ? (g.grip > g.sense ? -0.18f : 0.12f) : (s == 1 ? -0.6f : -0.15f);
                             dir = Pitch(dir, bend);
                         }
+                        if (c.bp != null) dir = math.normalizesafe(math.mul(Q(c.bp.Bend(v.k, s, side)), dir), dir);   // its custom bend
                         var q = p + dir * len;
                         int gid = B.Begin(kind, p, side, (side > 0 ? 0f : 2.1f) + v.k * 0.7f, len);
                         var info = B.s.groups[gid];
                         info.pair = s; info.knee = root;                      // segment index; the chain's root (Warp)
+                        info.chain = v.k; info.tip = q;
                         if (parentG >= 0) info.parent = B.s.groups[parentG];
                         B.Cone(p, q, ra, rb, c.main, s == 0 ? 0.06f * S : 0.02f * S, 0.35f);
-                        if (s > 0) B.Ell(p, ra * 1.04f, c.main, 0.015f * S, 0.35f);   // the joint
+                        if (s > 0) B.Ell(p, ra * (c.bp != null ? 1.22f : 1.12f), c.main, 0.015f * S, 0.35f);   // the joint: a round knuckle
                         if (s == g.n - 1) TipShape(c, q, dir, rb, g, side);
                         B.End();
                         if (v.Tail && s == g.n - 1) { c.tailGid = gid; c.tailTip = q; }
@@ -152,6 +184,47 @@ namespace EvolutionReplay
                     }
                 }
             }
+        }
+
+        // ------------------------------------------------------------ arms
+        // An arm is a chain that is neither leg, tail nor head: usually a front leg pair that stopped reaching the ground.
+        // It keeps the long, thick build it had as a leg (the sim reads its length as reach). Drawn straight out from a
+        // reared-up chest that looked like a zombie: so it hangs from the shoulder, its forearm folds forward, a longer
+        // arm curls into a hand, and its length is drawn eased past the length of a leg.
+        // (The player's line keeps the old placement: its studio bends are measured from it.)
+        const float ArmSlim = 0.85f;           // a little slimmer than a leg of the same genes
+        const float ArmReach = 0.9f;           // drawn full length up to this x the leg length; beyond it ...
+        const float ArmPast = 0.35f;           // ... only this share of the extra shows
+
+        static bool Arm(Ctx c, ChainView v) => !v.Leg && !v.Tail && !v.Head && c.bp == null;
+
+        /// <summary>The factor on an arm's segment lengths: whole up to ArmReach x the leg length, eased past it.</summary>
+        static float ArmScale(Ctx c, ChainView v, float kL)
+        {
+            float tot = 0f;
+            for (int s = 0; s < v.g.n; s++) tot += math.max(0.01f, v.Len(s) * kL);
+            float cap = ArmReach * math.max(0.2f * c.S, c.lh);
+            return tot <= cap ? 1f : (cap + (tot - cap) * ArmPast) / tot;
+        }
+
+        /// <summary>The direction of an arm's segment s (s >= 1): the forearm reaches forward, a little out; any further
+        /// joints curl it down, like a hand.</summary>
+        static float3 ArmBend(float3 dir, int s, float side)
+        {
+            if (s == 1) return math.normalize(V(1f, -0.1f, side * 0.15f));
+            return Pitch(dir, -0.35f);
+        }
+
+        /// <summary>A chain's drawn radius at segment s (model units): the sim's radius made chunky (ToonLimb), never a
+        /// hairline, and a tail thick at its root where it runs out of the rump (ToonTail), easing down along it.</summary>
+        static float ChainR(Ctx c, ChainView v, int s)
+        {
+            float r = (float)v.Rad(s) * 0.95f * math.sqrt(c.S);
+            float k = ToonLimb;
+            if (v.Tail) k = math.lerp(ToonTail, ToonLimb, s / math.max(1f, v.g.n - 1f));
+            r = math.max(r * k, 0.028f * c.S);
+            if (v.Tail) r = math.max(r, c.br * 0.4f * math.pow(0.78f, s));   // runs out of the rump, tapering (not a stick)
+            return r;
         }
 
         /// <summary>The tip at end (pointing along dir, limb radius r): each value grows its feature from nothing, so mixes

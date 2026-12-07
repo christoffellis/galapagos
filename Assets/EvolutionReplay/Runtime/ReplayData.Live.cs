@@ -12,10 +12,12 @@ namespace EvolutionReplay
     {
         List<Snapshot> liveChunk;
         int liveChunkIndex = -1;
-        // Live runs aren't saved for replay, so history lives in memory, but only a window of it (memory stays flat
-        // however long the sim runs): the last LiveKeepChunks chunks of snapshots (250 each, ~10,000 ticks) and the
-        // last LiveKeepWater water epochs.
-        public const int LiveKeepChunks = 4, LiveKeepWater = 4;
+        // Live play is always in the moment: there is no going back, so only what drawing the present needs is kept
+        // (memory stays flat however long the sim runs): the chunk of snapshots being written and the one before it (for
+        // the last moments: the dying, interpolation), the current water epoch and the one before, the last few plant
+        // samples, and LiveHistoryTicks of deaths, story and events (the survival panel looks back that far).
+        public const int LiveKeepChunks = 1, LiveKeepWater = 2, LiveKeepBushSamples = 8, LiveHistoryTicks = 30000;
+        int trimmedTo;                              // history before this tick is gone
         readonly List<int> keptLive = new List<int>();
 
         /// <summary>The earliest tick that can still be shown (live play forgets older snapshots).</summary>
@@ -116,9 +118,15 @@ namespace EvolutionReplay
             if (nests.Count > 4096) PruneNests(EarliestTick);
             foreach (var bt in f.bushTrack)
             {
-                int n0 = bushTrack?.Length ?? 0;
-                Array.Resize(ref bushTrack, n0 + bt.Length);
-                Buffer.BlockCopy(bt, 0, bushTrack, n0, bt.Length);
+                int kept = bushTrackCount - bushTrackBase;
+                if (kept >= 2 * LiveKeepBushSamples)
+                {   // drop the oldest: keep the last LiveKeepBushSamples - 1, then this one
+                    int drop = kept - (LiveKeepBushSamples - 1);
+                    Buffer.BlockCopy(bushTrack, drop * bt.Length, bushTrack, 0, (kept - drop) * bt.Length);
+                    bushTrackBase += drop; kept -= drop;
+                }
+                if (bushTrack == null || bushTrack.Length < (kept + 1) * bt.Length) Array.Resize(ref bushTrack, 2 * LiveKeepBushSamples * bt.Length);
+                Buffer.BlockCopy(bt, 0, bushTrack, kept * bt.Length, bt.Length);
                 bushTrackCount++;
             }
             foreach (var w in f.water)
@@ -146,6 +154,30 @@ namespace EvolutionReplay
             if (f.water.Count > 0) TrimWater();
             endTick = Mathf.Max(endTick, (int)run.tick);
             f.Clear();
+            if (endTick - LiveHistoryTicks - trimmedTo > LiveHistoryTicks / 4) TrimHistory(endTick - LiveHistoryTicks);
+        }
+
+        /// <summary>Forget deaths, kills, story, events and plant lives from before a tick (in steps, so it is rare).</summary>
+        void TrimHistory(int before)
+        {
+            trimmedTo = before;
+            if (deathTicks != null)
+            {
+                int cut = UpperBound(deathTicks, before);
+                for (int i = 0; i < cut; i++) killer.Remove(deathIds[i]);
+                deathTicks = deathTicks[cut..]; deathIds = deathIds[cut..];
+            }
+            int sc = StoryIndex(before);
+            if (sc > 0) story = story[sc..];
+            events.RemoveAll(e => e.Key < before);
+            unlocks.RemoveAll(e => e.Key < before);
+            if (plantLives != null)
+                foreach (var l in plantLives)
+                {   // keep the life that was current at the cut, and everything after
+                    int k = 0;
+                    while (k + 1 < l.Count && l[k + 1].tick <= before) k++;
+                    if (k > 0) l.RemoveRange(0, k);
+                }
         }
 
         /// <summary>Drop water epochs older than the window (the world's worker thread reads these under the same locks).</summary>
@@ -174,7 +206,7 @@ namespace EvolutionReplay
         }
 
         /// <summary>Names the player gave species (their own kind), by the species' founder id (SpeciesInfo.seed): they
-        /// outlast every re-analysis. Every other species goes by its description (RunPrepare.CommonName).</summary>
+        /// outlast every re-analysis. Every other species goes by its generated alien name (RunPrepare.AlienName).</summary>
         public readonly Dictionary<int, string> customNames = new Dictionary<int, string>();
         /// <summary>Live: who killed whom (victim id -> killer id), for the survival panel.</summary>
         public readonly Dictionary<int, int> killer = new Dictionary<int, int>();
@@ -184,7 +216,7 @@ namespace EvolutionReplay
         {
             if (sp < 0 || sp >= species.Count) return;
             name = (name ?? "").Trim();
-            if (name.Length == 0) { customNames.Remove(species[sp].seed); species[sp].name = species[sp].common; return; }
+            if (name.Length == 0) { customNames.Remove(species[sp].seed); species[sp].name = species[sp].autoName ?? species[sp].common; return; }
             customNames[species[sp].seed] = name; species[sp].name = name;
         }
 
@@ -197,14 +229,18 @@ namespace EvolutionReplay
             for (int s = 0; s < r.species.Count && s < species.Count; s++)
             {
                 var src = r.species[s]; var dst = species[s];
-                dst.name = src.name; dst.common = src.common; dst.colour = src.colour; dst.pop = src.pop;
+                dst.name = src.name; dst.autoName = src.autoName; dst.common = src.common; dst.colour = src.colour; dst.pop = src.pop;
                 dst.peak = src.peak; dst.founded = src.founded; dst.seed = src.seed; dst.founderGenes = src.founderGenes; dst.parent = src.parent;
                 dst.change.Clear(); dst.change.AddRange(src.change);
                 if (customNames.TryGetValue(dst.seed, out var own)) dst.name = own;     // the player's name for their kind
             }
-            // ids born after the analysis read the lineage keep their provisional (parent's) species
-            int n = Math.Min(r.speciesOf.Length, speciesOf.Length);
-            Buffer.BlockCopy(r.speciesOf, 0, speciesOf, 0, n);
+            // the animals the analysis looked at (the living and the newly dead); ids born after it read the lineage keep
+            // their provisional (parent's) species
+            for (int i = 0; i < r.speciesOf.Length; i++)
+            {
+                int id = r.speciesBase + i;
+                if (r.speciesOf[i] != 255 && id >= 0 && id < speciesOf.Length) speciesOf[id] = r.speciesOf[i];
+            }
             genomes = r.genomes; genomeSamples = r.genomeSamples; genomeEvery = r.genomeEvery; popEnd = r.end;
         }
     }

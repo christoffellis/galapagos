@@ -28,7 +28,7 @@ namespace EvolutionReplay.Sim
         const int TEACH_AGE = 300, BRAIN_LOG = 500;
         const double TEACH_MARGIN = 1.1;
         readonly double[] score = new double[MAXN];
-        double[] brainBuf;
+        float[] brainBuf;
         StreamWriter brainLog;
         // this BRAIN_LOG window
         double wIntake, wIntakeH, wIntakeG; long wAnimalTicks, wTicksH, wTicksG, wBirths, wStarve, wOld, wKilled, wSyncs; double wDeathAge, wPull;
@@ -80,7 +80,7 @@ namespace EvolutionReplay.Sim
                 k.intake[i] = 0;
             }
             if (!cfg.brainSync) return;
-            if (brainBuf == null) brainBuf = new double[MAXN * NWB];
+            if (brainBuf == null) brainBuf = new float[MAXN * NWB];
             k.brain.CopyTo(brainBuf);                    // everyone learns from the brains as they were before this sync
             double maxD2 = cfg.syncBrainDist * cfg.syncBrainDist * NWB, near = cfg.syncNear;
             const int R = 2;                             // cells of CELL = 10 either side: covers syncNear 15
@@ -116,7 +116,7 @@ namespace EvolutionReplay.Sim
                 for (int q = 0; q < NWB; q++)
                 {
                     double step = cfg.syncRate * (brainBuf[bb + q] - brainBuf[ii + q]);
-                    k.brain[ii + q] = brainBuf[ii + q] + step;
+                    k.brain[ii + q] = (float)(brainBuf[ii + q] + step);
                     moved += step * step;
                 }
                 wSyncs++; wPull += math.sqrt(moved / NWB);

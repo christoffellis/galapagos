@@ -171,7 +171,7 @@ namespace EvolutionReplay
                 var n = ns[i];
                 if (n.laid > tick) break;
                 int linger = n.endWhat == NestRecord.Hatched ? 400 : 200;
-                if (tick > n.end + linger) continue;
+                if (tick > (long)n.end + linger) continue;        // (long: a standing nest's end is int.MaxValue; int overflowed and hid them all)
                 float d2 = (n.p - camPos).sqrMagnitude;
                 if (d2 > maxDist * maxDist) continue;
                 if (d2 > 1600f && Vector3.Dot(n.p.normalized, camPos) < horizon) continue;     // round the back of the globe

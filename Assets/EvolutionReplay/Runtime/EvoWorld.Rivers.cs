@@ -642,7 +642,7 @@ namespace EvolutionReplay
         /// where a river reaches, so where rivers meet, double back or run side by side there is still one surface, never
         /// two overlapping (as separate ribbons they tinted twice, folded at bends and cut each other off at junctions).
         /// Each corner carries what the shader needs, blended over the rivers near it: normal: x how far downstream (the
-        /// streaks scroll along it), y across from the nearest river's centre line;
+        /// streaks scroll along it), y across from the centre lines of the rivers near (blended like the rest);
         /// uv0: distance from the nearest open water of any river (&lt; 0 in it), that river's open radius, where the water
         /// ends (past its open water), opacity; uv1: slope, foam below a fall, slope over the stretch around, distance
         /// from a spring's head.</summary>
@@ -756,15 +756,14 @@ namespace EvolutionReplay
                 {
                     var L = lines[nr.line]; int a = nr.seg, b = a + 1; float t = nr.t;
                     float e = nr.d - nr.r;
-                    if (e < dU)
-                    {
-                        // across: signed, from the nearest river's centre line
-                        var sd = L.p[b] - L.p[a]; var cp = Vector3.Lerp(L.p[a], L.p[b], t);
-                        across = Vector3.Dot(Vector3.Cross(dir, sd.normalized), p - cp) >= 0 ? nr.d : -nr.d;
-                    }
                     dU = Mathf.Min(dU, e);
                     float w = Mathf.Exp(-Mathf.Max(0f, e) / 1.0f) + 1e-4f;
                     ws += w;
+                    // across: signed, from each river's centre line, blended like the rest (taken from the nearest river
+                    // alone it jumped where the nearest changed, at every junction: the streaks the shader lays out
+                    // across the flow broke along a seam there)
+                    var sd = L.p[b] - L.p[a]; var cp = Vector3.Lerp(L.p[a], L.p[b], t);
+                    across += w * (Vector3.Dot(Vector3.Cross(dir, sd.normalized), p - cp) >= 0 ? nr.d : -nr.d);
                     lev += w * Mathf.Lerp(L.lev[a], L.lev[b], t);
                     rr += w * nr.r;
                     sl += w * Mathf.Lerp(slope[nr.line][a], slope[nr.line][b], t);
@@ -774,7 +773,7 @@ namespace EvolutionReplay
                     down += w * Mathf.Lerp(dEnd[nr.line][a], dEnd[nr.line][b], t);
                     if (e < reach) fade = Mathf.Max(fade, Mathf.Lerp(lfade[nr.line][a], lfade[nr.line][b], t));
                 }
-                if (ws > 0f) { lev /= ws; rr /= ws; sl /= ws; sw /= ws; fo /= ws; down /= ws; }
+                if (ws > 0f) { lev /= ws; rr /= ws; sl /= ws; sw /= ws; fo /= ws; down /= ws; across /= ws; }
                 else lev = -1f;
                 flow -= dir * Vector3.Dot(flow, dir);
                 flow = flow.sqrMagnitude > 1e-8f ? flow.normalized : Vector3.Cross(dir, Vector3.right).normalized;

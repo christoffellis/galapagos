@@ -25,8 +25,10 @@ Shader "Evolution/Ring"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "EvoStyle.hlsl"
 
-            half _Opacity;
-            half4 _Inner, _Outer;
+            CBUFFER_START(UnityPerMaterial)
+                half _Opacity;
+                half4 _Inner, _Outer;
+            CBUFFER_END
 
             struct Attributes { float4 positionOS : POSITION; float2 uv : TEXCOORD0; };
             struct Varyings { float4 positionCS : SV_POSITION; float3 positionWS : TEXCOORD0; float r : TEXCOORD1; };

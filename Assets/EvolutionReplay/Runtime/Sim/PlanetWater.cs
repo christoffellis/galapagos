@@ -21,7 +21,7 @@ namespace EvolutionReplay.Sim
         public const double WRES = 2.0;
         public static readonly int NW = (int)Math.Round(SimPlanet.R * Math.PI / 2 / WRES);   // cells along a face edge (248)
         const double DS = 1.5, MEANDER_MAX = 0.25, CUT_GAP = 20.0;
-        public const int K = 3, S = 2 * K + 1, TW = S * S;
+        public const int K = 1, S = 2 * K + 1, TW = S * S;   // every use is the 8 cells round (the table is walked out to 3: see NeighbourTable)
         static readonly int[] NB8 = BuildNb8();
         static int[] BuildNb8()
         {
@@ -39,6 +39,7 @@ namespace EvolutionReplay.Sim
         public double[] C;                   // cell centres, 3 per cell
         public int[] T;                      // neighbour table, TW per cell
         NativeArray<double> nC; NativeArray<int> nT;
+        NativeArray<int> nRevStart, nRev;    // who reads each cell: the cells with it among their 8 neighbours (RelaxJob)
         public double[] E;                   // ground elevation per cell
         public double[] G;                   // uphill gradient, 3 per cell
         public double[] acc; public int[] down;
@@ -143,15 +144,21 @@ namespace EvolutionReplay.Sim
         }
 
         // ---------------------------------------------------------------- graph kernels (Burst)
+        /// <summary>Graph relaxation: forward and backward sweeps until a whole pass changes nothing. Only cells with a
+        /// neighbour that changed since they were last looked at are looked at again (a cell whose neighbours are as they
+        /// were can't change), in the same sweep order, so the result is exactly that of sweeping every cell every time
+        /// (which took ~1.6 s a field on the planet; most passes only move a thin front).</summary>
         [BurstCompile]
         struct RelaxJob : IJob
         {
             [ReadOnly] public NativeArray<bool> src; [ReadOnly] public NativeArray<double> C; [ReadOnly] public NativeArray<int> T;
+            [ReadOnly] public NativeArray<int> revStart, rev;
             public NativeArray<int> near; public NativeArray<double> d;
             public void Execute()
             {
                 int n = src.Length;
-                for (int i = 0; i < n; i++) { near[i] = src[i] ? i : -1; d[i] = src[i] ? 0.0 : 1e9; }
+                var dirty = new NativeArray<bool>(n, Allocator.Temp);
+                for (int i = 0; i < n; i++) { near[i] = src[i] ? i : -1; d[i] = src[i] ? 0.0 : 1e9; dirty[i] = true; }
                 bool changed = true;
                 while (changed)
                 {
@@ -160,6 +167,9 @@ namespace EvolutionReplay.Sim
                         for (int a = 0; a < n; a++)
                         {
                             int i = sweep == 0 ? a : n - 1 - a;
+                            if (!dirty[i]) continue;
+                            dirty[i] = false;
+                            bool mine = false;
                             for (int ox = -1; ox <= 1; ox++)
                                 for (int oy = -1; oy <= 1; oy++)
                                 {
@@ -168,10 +178,14 @@ namespace EvolutionReplay.Sim
                                     int s = near[j];
                                     double x = C[i * 3] - C[s * 3], y = C[i * 3 + 1] - C[s * 3 + 1], z = C[i * 3 + 2] - C[s * 3 + 2];
                                     double dd = math.sqrt(x * x + y * y + z * z);
-                                    if (dd < d[i] - 1e-6) { d[i] = dd; near[i] = s; changed = true; }
+                                    if (dd < d[i] - 1e-6) { d[i] = dd; near[i] = s; mine = true; }
                                 }
+                            if (!mine) continue;
+                            changed = true;
+                            for (int r = revStart[i]; r < revStart[i + 1]; r++) if (rev[r] != i) dirty[rev[r]] = true;
                         }
                 }
+                dirty.Dispose();
             }
         }
 
@@ -182,6 +196,8 @@ namespace EvolutionReplay.Sim
         /// <summary>Likewise for a job: start schedules it (main thread), finish copies its results out and frees its
         /// memory (main thread, once it's done). The main thread keeps drawing while it runs on the job workers.</summary>
         public static Action<Func<JobHandle>, Action> OnMainJob;
+        /// <summary>This planet's own hook (SimRun's water epoch, worked out on a worker thread ahead of time); before OnMainJob.</summary>
+        public Action<Func<JobHandle>, Action> jobHook;
         static void Main(Action a) { var m = OnMain; if (m != null) m(a); else a(); }
         static void RunJob(Func<JobHandle> start, Action finish)
         {
@@ -193,19 +209,38 @@ namespace EvolutionReplay.Sim
         /// <summary>Nearest source cell for every cell (graph relaxation over the 8 neighbours), and the distance.</summary>
         public void Relax(bool[] src, out int[] near, out double[] d)
         {
-            int[] nr = null; double[] dd = null;
-            NativeArray<bool> nsrc = default; NativeArray<int> nn = default; NativeArray<double> nd = default;
-            RunJob(() =>
+            var r = RelaxAll(src);
+            near = r[0].near; d = r[0].d;
+        }
+
+        /// <summary>Relax for several source sets at once: their jobs run side by side on the job workers.</summary>
+        (int[] near, double[] d)[] RelaxAll(params bool[][] srcs)
+        {
+            int m = srcs.Length;
+            var res = new (int[] near, double[] d)[m];
+            var nsrc = new NativeArray<bool>[m]; var nn = new NativeArray<int>[m]; var nd = new NativeArray<double>[m];
+            var hook = jobHook;
+            (hook ?? RunJob)(() =>
             {
-                nsrc = new NativeArray<bool>(src, Allocator.Persistent);
-                nn = new NativeArray<int>(nc, Allocator.Persistent); nd = new NativeArray<double>(nc, Allocator.Persistent);
-                return new RelaxJob { src = nsrc, C = nC, T = nT, near = nn, d = nd }.Schedule();
+                var hs = new NativeArray<JobHandle>(m, Allocator.Temp);
+                for (int q = 0; q < m; q++)
+                {
+                    nsrc[q] = new NativeArray<bool>(srcs[q], Allocator.Persistent);
+                    nn[q] = new NativeArray<int>(nc, Allocator.Persistent); nd[q] = new NativeArray<double>(nc, Allocator.Persistent);
+                    hs[q] = new RelaxJob { src = nsrc[q], C = nC, T = nT, revStart = nRevStart, rev = nRev, near = nn[q], d = nd[q] }.Schedule();
+                }
+                var all = JobHandle.CombineDependencies(hs);
+                hs.Dispose();
+                return all;
             }, () =>
             {
-                nr = nn.ToArray(); dd = nd.ToArray();
-                nsrc.Dispose(); nn.Dispose(); nd.Dispose();
+                for (int q = 0; q < m; q++)
+                {
+                    res[q] = (nn[q].ToArray(), nd[q].ToArray());
+                    nsrc[q].Dispose(); nn[q].Dispose(); nd[q].Dispose();
+                }
             });
-            near = nr; d = dd;
+            return res;
         }
 
         [BurstCompile]
@@ -380,8 +415,8 @@ namespace EvolutionReplay.Sim
             yield return "Laying out the globe";
             double R = SimPlanet.R;
             C = SimPlanet.CellCentres(NW); nc = C.Length / 3;
-            T = SimPlanet.NeighbourTable(NW, K);
-            Main(() => { nC = new NativeArray<double>(C, Allocator.Persistent); nT = new NativeArray<int>(T, Allocator.Persistent); });
+            T = SimPlanet.NeighbourTable(NW, 3, K);
+            Main(() => { nC = new NativeArray<double>(C, Allocator.Persistent); nT = new NativeArray<int>(T, Allocator.Persistent); BuildReaders(); });
             mark = new int[nc];
             var Cn = new double[nc * 3]; for (int i = 0; i < Cn.Length; i++) Cn[i] = C[i] / R;
 
@@ -606,7 +641,27 @@ namespace EvolutionReplay.Sim
             for (int k = 0; k < lakes.Count; k++) levels[k] = Level(k, 0);
         }
 
-        public void Dispose() { if (nC.IsCreated) nC.Dispose(); if (nT.IsCreated) nT.Dispose(); }
+        public void Dispose()
+        {
+            if (nC.IsCreated) nC.Dispose(); if (nT.IsCreated) nT.Dispose();
+            if (nRevStart.IsCreated) nRevStart.Dispose(); if (nRev.IsCreated) nRev.Dispose();
+        }
+
+        /// <summary>For RelaxJob: for each cell, the cells that have it among their 8 neighbours (the table needn't be
+        /// symmetric across the cube's seams), as one flat list with a start per cell.</summary>
+        void BuildReaders()
+        {
+            var count = new int[nc + 1];
+            for (int i = 0; i < nc; i++)
+                for (int ox = -1; ox <= 1; ox++)
+                    for (int oy = -1; oy <= 1; oy++) { int j = T[i * TW + (ox + K) * S + (oy + K)]; if (j >= 0) count[j + 1]++; }
+            for (int i = 0; i < nc; i++) count[i + 1] += count[i];
+            var list = new int[count[nc]]; var at = (int[])count.Clone();
+            for (int i = 0; i < nc; i++)
+                for (int ox = -1; ox <= 1; ox++)
+                    for (int oy = -1; oy <= 1; oy++) { int j = T[i * TW + (ox + K) * S + (oy + K)]; if (j >= 0) list[at[j]++] = i; }
+            nRevStart = new NativeArray<int>(count, Allocator.Persistent); nRev = new NativeArray<int>(list, Allocator.Persistent);
+        }
 
         // ---------------------------------------------------------------- state
         double Level(int k, int ep)
@@ -779,8 +834,8 @@ namespace EvolutionReplay.Sim
             Wet(out var wet, out _, false);
             var dry = new bool[nc];
             for (int i = 0; i < nc; i++) dry[i] = !wet[i];
-            Relax(wet, out _, out var dLand);
-            Relax(dry, out _, out var dWater);
+            var r = RelaxAll(wet, dry);
+            double[] dLand = r[0].d, dWater = r[1].d;
             var sd = new float[nc];
             for (int i = 0; i < nc; i++) sd[i] = (float)(wet[i] ? dWater[i] : -dLand[i]);
             return sd;
@@ -831,9 +886,8 @@ namespace EvolutionReplay.Sim
             Wet(out var wet, out var surf);
             var dry = new bool[nc]; var fresh = new bool[nc];
             for (int i = 0; i < nc; i++) { dry[i] = !wet[i]; fresh[i] = wet[i] && !ocean[i]; }
-            Relax(wet, out var nearL, out var dLand);
-            Relax(dry, out _, out var dWater);
-            Relax(fresh, out var nearF, out var dFland);
+            var r = RelaxAll(wet, dry, fresh);
+            int[] nearL = r[0].near, nearF = r[2].near; double[] dLand = r[0].d, dWater = r[1].d, dFland = r[2].d;
             wsd = new float[nc]; surfOut = new float[nc]; freshSd = new float[nc]; nearFresh = new float[nc * 3];
             int nw = 0;
             for (int i = 0; i < nc; i++)

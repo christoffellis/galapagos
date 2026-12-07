@@ -22,6 +22,14 @@ namespace EvolutionReplay
         public readonly List<float[]> rows = new List<float[]>();
         public readonly List<int> rowGroup = new List<int>();
         public readonly List<PartInfo> groups = new List<PartInfo> { new PartInfo { kind = "body" } };
+        // where a limb chain's socket (u along the spine, th belly..back) sits on the body's surface (the right side, +z),
+        // sampled on a SockU x SockT grid: sockets[iu * SockT + it]. For the den studio (pointing at the body to move a limb).
+        public const int SockU = 81, SockT = 41;
+        public UnityEngine.Vector3[] sockets;
+        // the player's line (CreatureBlueprint): the body's scale (blueprint offsets are in units of it) and where the
+        // spine's control points are (x, y, z, girth radius), as drawn
+        public float S = 1f;
+        public UnityEngine.Vector4[] spineCtl;
         public float3 spotColour;
         public float spotAmount;
         public float sceneScale;           // overall size, scales the skin pattern noise
@@ -161,7 +169,7 @@ namespace EvolutionReplay
         /// <summary>How far a tube ring reaches past its radius (its longer half-axis).</summary>
         public static float TubeStretch(float h1, float h2) => math.max(math.max(h1, 1f / h1), math.max(h2, 1f / h2));
 
-        static readonly HashSet<string> HeadParts = new HashSet<string> { "seghead", "antenna", "stalk", "ear", "trunk", "filter", "tentacle", "frill" };
+        static readonly HashSet<string> HeadParts = new HashSet<string> { "seghead", "antenna", "stalk", "ear", "trunk", "filter", "tentacle", "frill", "jaw" };
 
         /// <summary>Move the head (neck, skull, snout, mouth, eyes, horns, fangs, heat pits) out of the body into its own
         /// group turning at the base of the neck, so it can reach for food, water and prey. Parts growing from the head
@@ -220,7 +228,12 @@ namespace EvolutionReplay
                 float m = Volume(r);
                 if (m <= 0f) continue;
                 float rad = (int)r[0] == 1 ? math.max(r[7], r[8]) : r[10];
-                body.Add(new CreaturePose.Mass { p = V(r[32], r[33], r[34]), m = m, r = rad, solid = !Grounded(s.groups[s.rowGroup[i]].kind) });
+                var gp = s.groups[s.rowGroup[i]];
+                // an arm hangs near its shoulder (CreatureChains.ArmBend), so its weight counts there: counted where its
+                // rest pose held it, out ahead, it made the body rear up much further than it would
+                bool armRow = gp.kind == "segarm";
+                var at = armRow ? (float3)gp.knee : V(r[32], r[33], r[34]);
+                body.Add(new CreaturePose.Mass { p = at, m = m, r = rad, solid = !Grounded(gp.kind) && !armRow });
             }
             var xs = LegXs(c);
             var legs = new List<CreaturePose.Leg>();
@@ -255,7 +268,7 @@ namespace EvolutionReplay
                     cur = s.rowGroup[i];
                     rigid = cur != 0 && gp.hasPivot && !Grounded(gp.kind) && gp.kind != "tail";
                     // a chain's segments all move with its root, so the joints stay together
-                    if (rigid) { pv = IsSeg(gp.kind) ? (float3)gp.knee : (float3)gp.pivot; pv1 = pose.Point(pv); pa = pose.Angle(pv.x); }
+                    if (rigid) { pv = IsSeg(gp.kind) ? (float3)gp.knee : (float3)gp.pivot; pv1 = pose.Point(pv); pa = gp.kind == "segarm" ? 0f : pose.Angle(pv.x); }
                 }
                 float ay = Grounded(gp.kind) ? math.max(gp.pivot.y, 1e-3f) : 0f;
                 int t = (int)r[0];
@@ -295,11 +308,15 @@ namespace EvolutionReplay
                 var gp = s.groups[g];
                 if (gp.hasPivot && IsSeg(gp.kind))
                 {
-                    float3 rv = gp.knee, rv1 = pose.Point(rv); float ra = pose.Angle(rv.x);
+                    float3 rv = gp.knee, rv1 = pose.Point(rv); float ra = gp.kind == "segarm" ? 0f : pose.Angle(rv.x);   // an arm hangs: carried, not tipped
                     gp.pivot = (Vector3)(rv1 + CreaturePose.Rz((float3)gp.pivot - rv, ra)); gp.knee = (Vector3)rv1;
+                    gp.tip = (Vector3)(rv1 + CreaturePose.Rz((float3)gp.tip - rv, ra));      // the segment's end rides along
                 }
                 else if (gp.hasPivot) gp.pivot = (Vector3)pose.Point(gp.pivot);
             }
+            // the socket grid lies on the body's skin: it bends with the body
+            if (s.sockets != null)
+                for (int i = 0; i < s.sockets.Length; i++) s.sockets[i] = (Vector3)pose.Point(s.sockets[i]);
         }
 
         // ------------------------------------------------------------ sockets
@@ -349,10 +366,101 @@ namespace EvolutionReplay
             return ys[n - 1];
         }
 
+        /// <summary>Where a rest-space x of the generated trunk went once a custom spine moved its nodes (the same share of
+        /// the way between the same two nodes).</summary>
+        static float MapX(Ctx c, float x)
+        {
+            var x0 = c.spineX0; var sp = c.spine;
+            if (c.bp == null || x0 == null || sp == null) return x;
+            int n = x0.Length;
+            if (x <= x0[0]) return sp[0].x + (x - x0[0]);
+            for (int i = 1; i < n; i++)
+                if (x <= x0[i]) { float f = (x - x0[i - 1]) / math.max(1e-6f, x0[i] - x0[i - 1]); return math.lerp(sp[i - 1].x, sp[i].x, f); }
+            return sp[n - 1].x + (x - x0[n - 1]);
+        }
+
+        /// <summary>How far a custom spine raised the trunk at a rest-space x of the generated one.</summary>
+        static float DyAt(Ctx c, float x)
+        {
+            var x0 = c.spineX0; var y0 = c.spineY0; var sp = c.spine;
+            if (c.bp == null || x0 == null || sp == null) return 0f;
+            int n = x0.Length;
+            if (x <= x0[0]) return sp[0].y - y0[0];
+            for (int i = 1; i < n; i++)
+                if (x <= x0[i]) { float f = (x - x0[i - 1]) / math.max(1e-6f, x0[i] - x0[i - 1]); return math.lerp(sp[i - 1].y - y0[i - 1], sp[i].y - y0[i], f); }
+            return sp[n - 1].y - y0[n - 1];
+        }
+
+        /// <summary>The spine at t (0 rump .. 1 neck, by node): its centre and girth (xyz, w), and how high its top is above
+        /// the centre.</summary>
+        static (float4, float) SpineCtl(Ctx c, float t)
+        {
+            var sp = c.spine; int n = sp.Length;
+            float f = math.saturate(t) * (n - 1); int i = math.min(n - 2, (int)f); float u = f - i;
+            var p = math.lerp(sp[i], sp[i + 1], u);
+            float h = c.spineSec != null ? math.lerp(c.spineSec[i].x, c.spineSec[i + 1].x, u) : c.sy;
+            return (p, p.w * h);
+        }
+
+        static quaternion Q(Quaternion q) => new quaternion(q.x, q.y, q.z, q.w);
+
+        /// <summary>Turn a group's rows rigidly: each point p goes to to + q (p - pv) (centres, ends, axes, eye directions).</summary>
+        static void TurnRows(CreatureShape s, int g, float3 pv, quaternion q, float3 to)
+        {
+            for (int i = 0; i < s.rows.Count; i++)
+            {
+                if (s.rowGroup[i] != g) continue;
+                var r = s.rows[i];
+                int t = (int)r[0];
+                if (t == 1)
+                {
+                    var a = to + math.mul(q, V(r[1], r[2], r[3]) - pv); var b = to + math.mul(q, V(r[4], r[5], r[6]) - pv);
+                    r[1] = a.x; r[2] = a.y; r[3] = a.z; r[4] = b.x; r[5] = b.y; r[6] = b.z;
+                    var m = (a + b) * 0.5f; r[32] = m.x; r[33] = m.y; r[34] = m.z;
+                    continue;
+                }
+                var c0 = V(r[1], r[2], r[3]); var c1 = to + math.mul(q, c0 - pv);
+                if (t != 3)
+                    for (int k = 12; k <= 18; k += 3)
+                    {
+                        var ax = math.mul(q, V(r[k], r[k + 1], r[k + 2]));
+                        r[k] = ax.x; r[k + 1] = ax.y; r[k + 2] = ax.z;
+                    }
+                if (t == 2) r[31] += c1.y - c0.y;
+                if ((int)r[27] == CreatureShape.PatEye)
+                {
+                    var e = math.mul(q, V(r[28], r[29], r[30]));
+                    r[28] = e.x; r[29] = e.y; r[30] = e.z;
+                }
+                r[1] = c1.x; r[2] = c1.y; r[3] = c1.z; r[32] = c1.x; r[33] = c1.y; r[34] = c1.z;
+            }
+        }
+
+        /// <summary>The player's line, once its legs are bent: the whole body goes up or down so its lowest foot is on
+        /// the ground again (where the generated legs stood).</summary>
+        static void StandOnFeet(CreatureShape s, Ctx c)
+        {
+            float ground = 0.07f * c.S, low = 1e9f;
+            foreach (var g in s.groups) if (g.kind == "leg" && g.ik) low = math.min(low, g.foot.y);
+            if (low > 1e8f) return;
+            float dy = ground - low;
+            if (math.abs(dy) < 1e-4f) return;
+            var d = new Vector3(0, dy, 0);
+            foreach (var r in s.rows)
+            {
+                r[2] += dy; r[33] += dy;
+                if ((int)r[0] == 1) r[5] += dy;
+                if ((int)r[0] == 2) r[31] += dy;
+            }
+            foreach (var g in s.groups) { g.pivot += d; g.knee += d; g.foot += d; g.tip += d; }
+            if (s.sockets != null) for (int i = 0; i < s.sockets.Length; i++) s.sockets[i] += d;
+            if (s.spineCtl != null) for (int i = 0; i < s.spineCtl.Length; i++) s.spineCtl[i].y += dy;
+        }
+
         /// <summary>A point on the trunk's skin at a socket (side +1 / -1 mirrors it).</summary>
         static float3 Surface(Ctx c, Socket k, float side)
         {
-            float x = c.bl * (2f * k.u - 1f);
+            float x = MapX(c, c.bl * (2f * k.u - 1f));
             var yr = SpineAt(c, x);
             var sc = SecAt(c, x);
             return V(x, yr.x + yr.y * sc.x * math.cos(k.theta), side * yr.y * sc.y * math.sin(k.theta));
@@ -505,36 +613,41 @@ namespace EvolutionReplay
             public CreatureLayout lay;         // where the legs and trunk parts go, the spine's shape
             public float[] chainLegX, chainLegTh;   // limb chains (CreatureChains): each leg pair's place and thickness
             public List<ChainView> legChains;
+            public CreatureBlueprint bp;        // the player's line: a custom shape on top of the generated one
+            public float[] spineX0, spineY0;    // the spine nodes' x and y before that shape moved them
             public float Uniform(float a, float b) => a + (b - a) * (float)rng.NextDouble();
         }
 
         /// <summary>Build a creature. gene(name) returns a gene value (0 if the run doesn't have it); seed is the
         /// lineage's founder id (it fixes the random details and the lineage's taste in part designs and layout).
         /// layout: where the parts go (a player's creature); null = from the layout genes and the lineage's taste.</summary>
-        public static CreatureShape Build(Func<string, float> rawGene, int seed, CreatureLayout layout = null)
+        // The cartoon proportions, for drawing only (the sim's sizes and strengths are untouched): a big head and eyes, a
+        // shorter trunk, chunky limbs that taper little, thick-rooted tails. The world is drawn in soft, fat,
+        // rounded shapes (the trees, bushes, rocks); thin limbs and a small head on a long trunk read as a realistic
+        // animal pasted into it.
+        // (Leg length and trunk girth stay true: the den studio drags a leg's foot to where the pointer is, within the leg
+        // gene's bounds, with the feet planted. Legs drawn shorter than their genes ran out of reach sooner, and the body
+        // rising and falling with them made the foot chase the moving knee: EvoStudioCheck.)
+        const float ToonHead = 1.4f, ToonEye = 1.15f, ToonBodyLen = 0.9f;
+        const float ToonLimb = 1.5f;         // limb thickness (legs and chains)
+        const float ToonTail = 1.7f;         // a tail's thickness at its root (easing to ToonLimb at its tip)
+
+        public static CreatureShape Build(Func<string, float> rawGene, int seed, CreatureLayout layout = null, CreatureBlueprint bp = null)
         {
             Func<string, float> gene = n => { float v = rawGene(n); return v < PartShow && ShownParts.Contains(n) ? 0f : v; };
             var rng = new System.Random(seed);
             var pal = MakePalette(gene("r"), gene("g"), gene("b"));
             var B = new B();
             var lay = layout ?? CreatureLayout.FromGenes(rawGene, seed);
-            var c = new Ctx { B = B, pal = pal, rng = rng, gene = gene, d = CreatureDesigns.Choose(rawGene, seed), lay = lay };
+            var c = new Ctx { B = B, pal = pal, rng = rng, gene = gene, d = CreatureDesigns.Choose(rawGene, seed), lay = lay, bp = bp };
             float size = gene("size"); float legLen = gene("leg_len");
-            // Legs always come in pairs, and each pair grows in as the gene passes through its range: 1.5 is one pair
-            // at three-quarter size, 3.0 a full front pair and a half-size hind pair (no lone leg on one side).
-            float legsG = gene("legs");
+            float legsG = gene("legs");                   // (the sim's mirror of the chains: tells an insect)
+            // the limbs are limb chains (CreatureChains): the leg chains are the leg pairs, the rest are drawn segment by
+            // segment. (Runs from before the chains are read with chains built from their old limb genes: CreatureForge.)
+            var chains = ReadChains(rawGene, size);
+            var legChains = chains.FindAll(v => v.Leg);
             var legAmt = new List<float>();
-            if (legsG >= 0.3f)
-                for (int k = 0; k < (int)math.ceil(legsG / 2f - 1e-6f); k++)
-                {
-                    float a = math.saturate((legsG - 2f * k) / 2f);
-                    if (a >= 0.15f) legAmt.Add(a);
-                }
-            // limb chains (runs since they replaced the limb genes): leg chains are the leg pairs (CreatureChains)
-            bool chainMode = HasChainGenes(rawGene);
-            var chains = chainMode ? ReadChains(rawGene, size) : null;
-            var legChains = chainMode ? chains.FindAll(v => v.Leg) : null;
-            if (chainMode) { legAmt.Clear(); foreach (var _ in legChains) legAmt.Add(1f); }
+            foreach (var _ in legChains) legAmt.Add(1f);
             int legs = 2 * legAmt.Count;
             int eyes = (int)math.floor(gene("eyes") + 0.5f); float eyeSize = gene("eye_size"), eyeSide = gene("eye_side");
             float mouth = gene("mouth"), diet = gene("diet"), fat = gene("fat");
@@ -547,7 +660,7 @@ namespace EvolutionReplay
             float S = math.pow(math.max(size, 0.01f), 0.6f);
             bool legless = legs <= 0, insect = legsG >= 5.5f;
             // a longer trunk is slimmer: same volume
-            float bl = 0.95f * S * (legless ? 1.3f : 1f) * lay.bodyLen;
+            float bl = 0.95f * ToonBodyLen * S * (legless ? 1.3f : 1f) * lay.bodyLen;
             float br = 0.36f * S * (1f + 0.3f * fat) * (legless ? 0.85f : 1f) / math.sqrt(lay.bodyLen);
             float lh = legless ? 0f : 0.85f * legLen * math.pow(S, 0.6f);
             // Short-legged four-footers sprawl like the first land animals: elbows out, belly slung low, a flat broad
@@ -564,7 +677,7 @@ namespace EvolutionReplay
             c.S = S; c.size = size; c.bl = bl; c.br = br; c.by = by; c.lh = lh; c.sprawl = sprawl; c.flat = flat; c.fat = fat;
             c.legLen = legLen; c.main = main; c.legAmt = legAmt; c.legless = legless; c.insect = insect;
             var sec = lay.Section(); c.sy = sec.x; c.sz = sec.y;
-            if (chainMode) ChainLegs(c, legChains);
+            ChainLegs(c, legChains);
 
             // spine: tail -> body -> neck, as a row of small nodes, each an elliptical ring (its own height and width) the
             // trunk is lofted through (CreatureMesher builds it as one tube). The shape follows real animals:
@@ -618,6 +731,22 @@ namespace EvolutionReplay
                 ring[i] = new float2(rh / r, rw / r);
                 topMax = math.max(topMax, top);
             }
+            var spineX0 = new float[n]; var spineY0 = new float[n];
+            for (int i = 0; i < n; i++) { spineX0[i] = spine[i].x; spineY0[i] = spine[i].y; }
+            if (bp != null)
+            {   // the player's line: the spine where its custom shape puts it (offsets on the generated one), not the
+                // generated one; everything placed on the trunk follows (Surface, MapX)
+                for (int i = 0; i < n; i++)
+                {
+                    var o = bp.SpineAt(i / (float)(n - 1));
+                    var sp = spine[i];
+                    sp.x += o.x * S; sp.y += o.y * S; sp.w *= math.max(0.3f, 1f + o.z);
+                    if (i > 0) sp.x = math.max(sp.x, spine[i - 1].x + 0.02f * S);
+                    spine[i] = sp;
+                    topMax = math.max(topMax, sp.y + sp.w * ring[i].x);
+                }
+            }
+            c.spineX0 = spineX0; c.spineY0 = spineY0;
             // one tube (tube: true): exact joins between its own nodes, so they don't swell where they meet
             for (int i = 0; i < n - 1; i++)
             {
@@ -632,13 +761,16 @@ namespace EvolutionReplay
             }
             c.spine = spine; c.spineSec = ring;
             c.topY = topMax;
-
-            // tail (own animation group, in one of its designs)
-            if (!chainMode) Tail(c, gene("tail"), fins);
+            if (bp != null)
+                for (int k = 1; k < CreatureBlueprint.SpineK - 1; k++)
+                {   // a vertebra's bump on the back at each of the spine's control points (where the studio's handles are)
+                    var (pt, rh) = SpineCtl(c, k / (float)(CreatureBlueprint.SpineK - 1));
+                    B.Ell(V(pt.x, pt.y + rh * 0.9f, 0), V(pt.w * 0.22f, pt.w * 0.16f, pt.w * 0.2f), main, 0.05f * pt.w, 0.35f);
+                }
 
             // neck + head
             var nk = spine[n - 1];
-            float hr = 0.27f * S * (1f + 0.1f * fat) + 0.03f * mouth * S;
+            float hr = (0.27f * S * (1f + 0.1f * fat) + 0.03f * mouth * S) * ToonHead;
             // neck_len: a long neck reaches forward and up, a short one pulls the head in to the shoulders
             float nl = lay.neckLen, reach = nl >= 0f ? 1f + 0.9f * nl : 1f + 0.45f * nl;
             float3 head = V(nk.x + hr * (legless ? 0.6f : 0.9f) * reach,
@@ -650,18 +782,22 @@ namespace EvolutionReplay
             B.Ell(head, headR, main, 0.08f * S, 0.4f);
             // point on the head's surface in a direction (eyes sit on it, whatever its shape)
             float3 OnHead(float3 d, float f) => head + d * (f / math.length(d / headR));
-            // snout / jaw (broad and flat on a sprawler, like a salamander's)
+            // snout and jaw (broad and flat on a sprawler, like a salamander's). The upper snout is cut flat along the mouth
+            // line; the lower jaw is a part of its own ("jaw", hinged at the back of the mouth, riding on the head), so the
+            // mouth really opens: EvoCreatures swings it to bite, chew, lap, call, yawn and snarl. Inside, both cut faces are
+            // painted as the mouth (dark), with a tongue on the jaw; teeth hang from the upper jaw (a hunter has lower fangs too)
             float sl = hr * (0.55f + 0.35f * mouth) * (1f + 0.15f * flat);
             float3 snout = head + V(hr * 0.85f, -hr * 0.25f * (1f - 0.4f * flat), 0);
             float snh = hr * 0.42f * (0.8f + 0.3f * mouth) * (1f - 0.3f * flat), snw = hr * 0.55f * (1f + 0.3f * flat);
-            B.Ell(snout, V(sl, snh, snw), main, 0.07f * S, 0.45f);
+            float mouthLine = snout.y - 0.35f * snh;
+            B.Ell(snout, V(sl, snh, snw), main, 0.07f * S, 0.45f, cut: mouthLine);
             c.hr = hr; c.head = head; c.headR = headR; c.sl = sl; c.snout = snout; c.snh = snh; c.snw = snw;
             float mouthY = snout.y - hr * 0.08f;
+            float3 mouthCol = Pal(V(0.42f, 0.1f, 0.13f)), tongueCol = Pal(V(0.86f, 0.45f, 0.5f));
+            B.Paint(V(snout.x, mouthLine, 0), V(sl * 1.05f, hr * 0.1f, snw * 0.8f), mouthCol);                // the roof of the mouth
             if (diet > 0.55f)
             {
                 B.Ell(snout + V(sl * 0.3f, -hr * 0.08f, 0), V(sl * 0.75f, hr * 0.08f, snw * 0.9f), pal.lip, 0.02f * S, 0.1f, 0, CreatureShape.PatNone);
-                float3 jaw = snout + V(sl * 0.05f, -hr * 0.3f, 0);
-                B.Ell(jaw, V(sl * 0.85f, hr * 0.18f, hr * 0.42f), main, 0.03f * S, 0.4f);
                 int nt = 3 + (int)(mouth * 1.5f);
                 foreach (int side in new[] { -1, 1 })
                     for (int q = 0; q < nt; q++)
@@ -675,8 +811,6 @@ namespace EvolutionReplay
             }
             else
             {
-                // the mouth: a soft lip ridge that blends into the snout (a thin hard slab poked out like a beak)
-                B.Ell(snout + V(sl * 0.12f, -snh * 0.45f, 0), V(sl * 0.86f, hr * 0.055f, snw * 0.93f), pal.lip, 0.03f * S, 0.15f, 0, CreatureShape.PatNone);
                 if (diet > 0.3f)
                     foreach (int side in new[] { -1, 1 })
                     {
@@ -686,13 +820,37 @@ namespace EvolutionReplay
                 foreach (int side in new[] { -1, 1 })
                     B.Paint(snout + V(sl * 0.88f, snh * 0.45f, side * snw * 0.32f), V(0.05f * S, 0.035f * S, 0.035f * S), pal.lip);   // nostrils, painted
             }
+            {
+                // the lower jaw: from the hinge in the cheek to just short of the snout's tip, its top a little above the
+                // mouth line (inside the upper snout while shut), its bottom where the snout's underside was
+                bool hunterJaw = diet > 0.55f;
+                var hinge = V(head.x + 0.25f * hr, mouthLine + 0.04f * hr, 0);
+                float tipX = snout.x + 0.9f * sl, backX = hinge.x - 0.12f * hr;
+                float jrx = 0.5f * (tipX - backX), jry = 0.4f * snh * (hunterJaw ? 1.2f : 1f), jrz = snw * 0.88f;
+                var jc = V(backX + jrx, mouthLine - 0.6f * jry, 0);
+                B.Begin("jaw", hinge, length: tipX - hinge.x);
+                B.Ell(jc, V(jrx, jry, jrz), main, 0.05f * S, 0.45f);
+                B.Ell(V(jc.x + 0.1f * jrx, mouthLine - 0.1f * jry, 0), V(jrx * 0.92f, hr * (hunterJaw ? 0.06f : 0.05f), jrz * 1.02f), pal.lip,
+                      0.03f * S, 0.15f, 0, CreatureShape.PatNone);                                              // the lower lip
+                B.Paint(V(jc.x + 0.1f * jrx, mouthLine + 0.4f * jry, 0), V(jrx * 0.95f, jry * 0.6f, jrz * 0.75f), mouthCol);   // the floor of the mouth
+                B.Ell(V(jc.x + 0.2f * jrx, mouthLine + 0.2f * jry, 0), V(jrx * 0.62f, jry * 0.38f, jrz * 0.48f), tongueCol,
+                      0.03f * S, 0.55f, 0, CreatureShape.PatNone);                                              // the tongue
+                if (hunterJaw)
+                    foreach (int side in new[] { -1, 1 })
+                    {
+                        float tx = tipX - 0.3f * sl, tz = side * jrz * 0.55f;
+                        B.Cone(V(tx, mouthLine - 0.12f * hr, tz), V(tx + 0.02f * S, mouthLine + hr * (0.12f + 0.04f * mouth), tz * 0.95f),
+                               0.026f * S, 0.004f * S, pal.teeth, 0, 0.7f, 0, CreatureShape.PatNone);           // lower fangs
+                    }
+                B.End();
+            }
 
             // eyes: set into the skull so a dome shows (not stuck on like buttons), mostly iris with a sliver of white,
             // a natural iris colour, a pupil shaped for the way of life (a hunter's slit, a grazer's bar, else round) and a
             // hooded upper lid (lower on a hunter: a focused look)
             if (eyes > 0)
             {
-                float er = hr * (0.17f + 0.15f * eyeSize);
+                float er = hr * (0.17f + 0.15f * eyeSize) * ToonEye;
                 int nEye = 0;
                 bool hunter = diet > 0.55f;
                 float pupilStyle = hunter ? 1f : (!legless && eyeSide > 0.5f ? 2f : 0f);   // 0 round, 1 slit, 2 bar
@@ -745,21 +903,14 @@ namespace EvolutionReplay
             headRows.Add((hStart, B.s.rows.Count));
             // the parts, each in its chosen design (CreatureParts.cs)
             hStart = B.s.rows.Count;
-            if (!chainMode) Horns(c, gene("horns"));
-            else SignalSpots(c, rawGene);                   // on the head: they turn with it
+            SignalSpots(c, rawGene);                        // on the head: they turn with it
             headRows.Add((hStart, B.s.rows.Count));
-            if (chainMode) ChainLimbs(c, chains);
-            else Antennae(c, gene("antennae"), gene("glow"));
+            ChainLimbs(c, chains); SocketGrid(c);
             Shell(c, shell);                       // sets the top of the back for what grows on it
             Spikes(c, spikes);
             Leaves(c, gene("leaf"));
             Placed(c, CreatureLayout.WingsHome, lay.wings, () => Wings(c, wings));
             Fins(c, fins, shell, spikes);
-            if (!chainMode)
-            {
-                Trunk(c, gene("trunk"));
-                Placed(c, CreatureLayout.ClawsHome, lay.claws, () => Claws(c, gene("claws")));
-            }
 
             // camouflage knobs
             if (camo > 1.0f)
@@ -781,10 +932,6 @@ namespace EvolutionReplay
 
             Glow(c, gene("glow"));
             Placed(c, CreatureLayout.SacHome, lay.sac, () => Sac(c, gene("gas_sac")));
-            // digging claws sit just ahead of the front legs, wherever those are
-            if (chainMode) { }
-            else if (legs > 0) Placed(c, CreatureLayout.DigHome, new Socket(0.5f + 0.5f * LegXs(c)[0] / bl, CreatureLayout.DigHome.theta), () => Dig(c, gene("dig_claws"), true));
-            else Dig(c, gene("dig_claws"), false);
 
             // venom: swollen glands behind the jaw and a pair of long fangs
             hStart = B.s.rows.Count;
@@ -801,7 +948,6 @@ namespace EvolutionReplay
             }
 
             headRows.Add((hStart, B.s.rows.Count));
-            if (!chainMode) Tentacles(c, tent);
 
             // heat pits: rows of dark dimples along the snout with a faint warm glow
             hStart = B.s.rows.Count;
@@ -821,7 +967,6 @@ namespace EvolutionReplay
 
             headRows.Add((hStart, B.s.rows.Count));
             Ears(c, ears);
-            if (!chainMode) Placed(c, CreatureLayout.JumpHome, lay.jump, () => Jump(c, gene("jump_legs")), grounded: true);
 
             // filter mouth: a wide scoop jaw lined with baleen
             if (filt > 0.05f)
@@ -896,10 +1041,21 @@ namespace EvolutionReplay
 
             // posture: balance the body over its feet (CreaturePose), carry everything onto the curved spine, then
             // stand the legs under the posed hips
-            var pose = Posture(c);
+            // (the player's line: no posture solve; its spine is where its custom shape puts it, so moving a leg doesn't tip
+            // the whole body)
+            var pose = bp != null ? CreaturePose.Level(c.by) : Posture(c);
             c.pose = pose;
             if (!pose.IsLevel) Warp(B.s, pose);
             Legs(c);
+            B.s.S = S;
+            B.s.spineCtl = new Vector4[CreatureBlueprint.SpineK];
+            for (int k = 0; k < CreatureBlueprint.SpineK; k++)
+            {
+                var (pt, _) = SpineCtl(c, k / (float)(CreatureBlueprint.SpineK - 1));
+                var pp = pose.Point(pt.xyz);
+                B.s.spineCtl[k] = new Vector4(pp.x, pp.y, pp.z, pt.w);
+            }
+            if (bp != null && legs > 0) StandOnFeet(B.s, c);
             SplitHead(B, headRows, pose.Point(nk.xyz), pose.Point(head), hr, pose.Point(snout + V(sl * 0.9f, -snh * 0.35f, 0)));
             B.s.pitch = pose.pitch;
 

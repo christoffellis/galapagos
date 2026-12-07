@@ -10,6 +10,10 @@ Shader "Evolution/VertexLit"
         _Wrap ("Wrap lighting", Range(0, 1)) = 0.35
         _Rim ("Rim light", Range(0, 1)) = 0.25
         _GlowBoost ("Glow strength", Range(0, 10)) = 3
+        [Header(Creatures (_EVO_SKIN))]
+        _ChromaCap ("Colour intensity cap (1 = off)", Range(0.2, 1)) = 1
+        _SkinDetail ("Skin pattern strength", Range(0, 1)) = 1
+        _SkinScale ("Skin pattern scale", Range(0.3, 2)) = 1
         [Header(Imported models (_EVO_TEXTURED))]
         _BaseMap ("Texture", 2D) = "white" {}
         _BaseColor ("Colour", Color) = (1, 1, 1, 1)
@@ -21,12 +25,14 @@ Shader "Evolution/VertexLit"
     HLSLINCLUDE
     #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
     #include "EvoCurve.hlsl"
+    #include "EvoFlex.hlsl"
 
     CBUFFER_START(UnityPerMaterial)
         half _Smoothness;
         half _Wrap;
         half _Rim;
         half _GlowBoost;
+        half _ChromaCap, _SkinDetail, _SkinScale;
         float4 _BaseMap_ST;
         half4 _BaseColor;
         half4 _Tint;
@@ -43,6 +49,20 @@ Shader "Evolution/VertexLit"
         alpha = t.a;
         half lum = dot(t.rgb, half3(0.299, 0.587, 0.114));
         return lerp(t.rgb, lum * 1.9 * _Tint.rgb, _Tint.a);
+    }
+
+    // a colour (sRGB) eased into the world's range of colour intensity: chroma (max - min channel) up to 70% of cap
+    // stays, beyond that it bends softly toward cap, so a neon pink or lime turns to the palette's richer mid tones the
+    // land and plants wear while keeping its hue; greys and whites (teeth, horn, eyes) are untouched. Off at cap >= 1.
+    half3 EvoTameColour(half3 srgb, half cap)
+    {
+        if (cap >= 0.999) return srgb;
+        half mx = max(srgb.r, max(srgb.g, srgb.b)), mn = min(srgb.r, min(srgb.g, srgb.b));
+        half c = mx - mn, k = cap * 0.7;
+        if (c <= k) return srgb;
+        half c2 = k + (cap - k) * (1 - exp(-(c - k) / (cap - k)));
+        half l = dot(srgb, half3(0.2126, 0.7152, 0.0722));
+        return l + (srgb - l) * (c2 / c);
     }
     ENDHLSL
 
@@ -72,6 +92,17 @@ Shader "Evolution/VertexLit"
             #pragma multi_compile_local _ _EVO_NIGHTGLOW
             #pragma multi_compile_local _ _EVO_TEXTURED
             #pragma multi_compile_local _ _EVO_RECOLOR
+            #pragma multi_compile_local _ _EVO_FLEX
+
+            // skin, texture and ground share the vertex streams (TEXCOORD0/1), so a mesh is only ever one of them:
+            // the same priority as the Attributes/Varyings below. The player build compiles every keyword combination,
+            // and without this the unused ones (skin + textured, textured + ground...) read fields that don't exist.
+            #if defined(_EVO_SKIN)
+                #undef _EVO_TEXTURED
+                #undef _EVO_GROUND
+            #elif defined(_EVO_TEXTURED)
+                #undef _EVO_GROUND
+            #endif
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "EvoGlowLights.hlsl"
@@ -188,7 +219,9 @@ Shader "Evolution/VertexLit"
             {
                 UNITY_SETUP_INSTANCE_ID(v);
                 Varyings o;
-                float3 wp = TransformObjectToWorld(v.positionOS.xyz);
+                float3 posOS = v.positionOS.xyz, nrmOS = v.normalOS;
+                half mouthIn = EvoFlex(posOS, nrmOS, v.color.rgb);   // creatures: the trunk bends, the jaw drops
+                float3 wp = TransformObjectToWorld(posOS);
                 #if defined(_EVO_SWAY) || defined(_EVO_BREATHE)
                 // motion by height above the plant's base, in world units (any model scale works)
                 float3 root = TransformObjectToWorld(float3(0, 0, 0));
@@ -202,7 +235,7 @@ Shader "Evolution/VertexLit"
                     float k = saturate(h * 2.8); k *= k;
                     float ph = _Time.y * 1.6 + dot(root, float3(0.31, 0.17, 0.23));
                     float gust = 0.6 + 0.4 * sin(_Time.y * 0.45 + dot(root, float3(0.05, 0.03, 0.04)));
-                    wp += (t1 * sin(ph) + t2 * cos(ph * 0.83)) * 0.055 * k * gust;
+                    wp += (t1 * sin(ph) + t2 * cos(ph * 0.83)) * 0.055 * k * gust * (1.0 + max(0.0, h - 0.5) * 0.6);   // tall weed (kelp) waves wider up its length
                 }
                 #endif
                 #if defined(_EVO_BREATHE)
@@ -215,12 +248,14 @@ Shader "Evolution/VertexLit"
                 }
                 #endif
                 o.positionWS = EvoCurve(wp);     // the globe bend
-                o.normalWS = TransformObjectToWorldNormal(v.normalOS);
+                o.normalWS = TransformObjectToWorldNormal(nrmOS);
                 o.positionCS = TransformWorldToHClip(o.positionWS);
                 half3 c = v.color.rgb;
                 #if defined(_EVO_RECOLOR)
                 c = EvoRecolour(c, UNITY_ACCESS_INSTANCED_PROP(EvoRecolProps, _EvoRecol));
                 #endif
+                c = lerp(c, half3(0.30, 0.07, 0.09), mouthIn);   // an open mouth: its dark red inside (whatever its colour)
+                c = EvoTameColour(c, _ChromaCap);    // (after the recolour: its saturation scale could push past the palette)
                 #if !defined(UNITY_COLORSPACE_GAMMA)
                 c = SRGBToLinear(c);
                 #endif
@@ -271,9 +306,13 @@ Shader "Evolution/VertexLit"
                 {
                     // fade the detail out where a pixel covers several scales (no shimmer at a distance), sooner for a finer
                     // pattern (skinStyle.x)
+                    // _SkinScale / _SkinDetail: the creatures wear their skins chunky and soft, a pattern painted on clay
+                    // rather than fine realistic relief (it set them apart from the smooth, big-shaped plants and land)
+                    float4 style = i.skinStyle;
+                    if (style.x > 0) style.x *= _SkinScale;
                     float fw = length(fwidth(i.positionOS));
-                    float fade = saturate(1.8 - fw * 34 * max(1, i.skinStyle.x)) * saturate(dot(i.skin, 1) * 4);
-                    EvoSkinOut sk = EvoSkin(i.positionOS, i.skin, i.skinStyle);
+                    float fade = saturate(1.8 - fw * 34 * max(1, style.x)) * saturate(dot(i.skin, 1) * 4) * _SkinDetail;
+                    EvoSkinOut sk = EvoSkin(i.positionOS, i.skin, style);
                     if (fade > 0.001)
                     {
                         // the bump from the pattern's height a small step either way along the surface (object space), not
@@ -284,8 +323,8 @@ Shader "Evolution/VertexLit"
                         float3 t1 = normalize(cross(nO, abs(nO.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
                         float3 t2 = cross(nO, t1);
                         float e = clamp(fw * 0.75, 0.0015, 0.02);
-                        float h1 = EvoSkin(i.positionOS + t1 * e, i.skin, i.skinStyle).height;
-                        float h2 = EvoSkin(i.positionOS + t2 * e, i.skin, i.skinStyle).height;
+                        float h1 = EvoSkin(i.positionOS + t1 * e, i.skin, style).height;
+                        float h2 = EvoSkin(i.positionOS + t2 * e, i.skin, style).height;
                         float3 grad = (t1 * (h1 - sk.height) + t2 * (h2 - sk.height)) / e;
                         n = TransformObjectToWorldNormal(normalize(nO - grad * fade));
                     }
@@ -339,10 +378,10 @@ Shader "Evolution/VertexLit"
                         // a river's bed is wet and dark under its water, damp a little way up the bank: bright beach sand there
                         // showed through as pale patches wherever the water ran thin (at junctions, bends)
                         float wetR = (1 - smoothstep(-0.5, 1.2, riverD)) * (1 - rockK);
-                        float dampR = (1 - smoothstep(1.2, 3.0, riverD)) * (1 - wetR) * (1 - rockK);
+                        float dampR = (1 - smoothstep(1.2, 3.2, riverD)) * (1 - wetR) * (1 - rockK);
                         half3 riverBedC = SRGBToLinear(half3(0.40, 0.45, 0.38));   // (matched on screen to the river's water between core and shallows)
                         albedo = lerp(albedo, riverBedC, wetR * 0.9);
-                        albedo *= 1 - 0.18 * dampR;
+                        albedo *= 1 - 0.3 * dampR;                  // wet sand along the waterline (EvoRiver ends its water ~1.4..2.5 out)
                         sandK = max(sandK, beach);
                         wetK = wetS;                 // (ground.z is the river distance on the planet, not wetness)
                         rockK *= 1 - wetS;
@@ -402,7 +441,7 @@ Shader "Evolution/VertexLit"
                     albedo = lerp(albedo, half3(1, 1, 1), snow);   // snow: palette 9
                 }
                 #endif
-                if (_EvoPlanetR > 0) shadow *= 1 - 0.45 * EvoCloud(i.positionWS);       // cloud shadows drift over the land
+                shadow *= EvoCloudShadow(i.positionWS);       // cloud shadows drift over the land (and on over the water)
                 // the shared style (EvoStyle.hlsl): soft wrapped sun, cool sky fill, warm terminator, rim, saturation
                 EvoSurface s = EvoDefaultSurface(albedo, n);
                 s.wrap = _Wrap; s.rim = _Rim; s.spec = _Smoothness * lerp(1, specK, 0.5) * 0.6;   // per-hair / per-scale highlights stay subtle (no sparkle)
@@ -438,6 +477,7 @@ Shader "Evolution/VertexLit"
             #pragma fragment frag
             #pragma multi_compile_instancing
             #pragma multi_compile_local _ _EVO_TEXTURED
+            #pragma multi_compile_local _ _EVO_FLEX
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Shadows.hlsl"
 
@@ -455,8 +495,10 @@ Shader "Evolution/VertexLit"
             ShadowV vert(Attributes v)
             {
                 UNITY_SETUP_INSTANCE_ID(v);
-                float3 positionWS = EvoCurve(TransformObjectToWorld(v.positionOS.xyz));
-                float3 normalWS = TransformObjectToWorldNormal(v.normalOS);
+                float3 posOS = v.positionOS.xyz, nrmOS = v.normalOS;
+                EvoFlex(posOS, nrmOS, half3(0, 0, 0));
+                float3 positionWS = EvoCurve(TransformObjectToWorld(posOS));
+                float3 normalWS = TransformObjectToWorldNormal(nrmOS);
                 ShadowV o;
                 o.positionCS = ApplyShadowClamping(TransformWorldToHClip(ApplyShadowBias(positionWS, normalWS, _LightDirection)));
                 o.uv = TRANSFORM_TEX(v.uv, _BaseMap);
@@ -486,6 +528,7 @@ Shader "Evolution/VertexLit"
             #pragma fragment frag
             #pragma multi_compile_instancing
             #pragma multi_compile_local _ _EVO_TEXTURED
+            #pragma multi_compile_local _ _EVO_FLEX
 
             struct Attributes { float4 positionOS : POSITION; float2 uv : TEXCOORD0; UNITY_VERTEX_INPUT_INSTANCE_ID };
             struct DepthV { float4 positionCS : SV_POSITION; float2 uv : TEXCOORD0; };
@@ -494,7 +537,9 @@ Shader "Evolution/VertexLit"
             {
                 UNITY_SETUP_INSTANCE_ID(v);
                 DepthV o;
-                o.positionCS = TransformWorldToHClip(EvoCurve(TransformObjectToWorld(v.positionOS.xyz)));
+                float3 posOS = v.positionOS.xyz, nrmOS = float3(0, 1, 0);
+                EvoFlex(posOS, nrmOS, half3(0, 0, 0));
+                o.positionCS = TransformWorldToHClip(EvoCurve(TransformObjectToWorld(posOS)));
                 o.uv = TRANSFORM_TEX(v.uv, _BaseMap);
                 return o;
             }
@@ -522,6 +567,7 @@ Shader "Evolution/VertexLit"
             #pragma fragment frag
             #pragma multi_compile_instancing
             #pragma multi_compile_local _ _EVO_TEXTURED
+            #pragma multi_compile_local _ _EVO_FLEX
 
             struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; UNITY_VERTEX_INPUT_INSTANCE_ID };
             struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; float2 uv : TEXCOORD1; };
@@ -530,8 +576,10 @@ Shader "Evolution/VertexLit"
             {
                 UNITY_SETUP_INSTANCE_ID(v);
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(EvoCurve(TransformObjectToWorld(v.positionOS.xyz)));
-                o.normalWS = TransformObjectToWorldNormal(v.normalOS);
+                float3 posOS = v.positionOS.xyz, nrmOS = v.normalOS;
+                EvoFlex(posOS, nrmOS, half3(0, 0, 0));
+                o.positionCS = TransformWorldToHClip(EvoCurve(TransformObjectToWorld(posOS)));
+                o.normalWS = TransformObjectToWorldNormal(nrmOS);
                 o.uv = TRANSFORM_TEX(v.uv, _BaseMap);
                 return o;
             }

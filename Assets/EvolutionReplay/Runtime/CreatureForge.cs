@@ -83,10 +83,12 @@ namespace EvolutionReplay
         }
 
         /// <summary>Start building a creature. cells = detail: edges are about (creature size / cells) long.</summary>
-        public void Request(int species, int lod, float[] genes, int seed, int cells, Dictionary<string, int> geneIndex, string name)
+        public void Request(int species, int lod, float[] genes, int seed, int cells, Dictionary<string, int> geneIndex, string name, CreatureBlueprint custom = null)
         {
             var g = (float[])genes.Clone();
-            var shape = CreatureBuilder.Build(n => geneIndex.TryGetValue(n, out int i) && i < g.Length ? g[i] : (n == "coat" ? -1f : 0f), seed);   // coat -1: the run has no coat gene
+            Func<string, float> raw = n => geneIndex.TryGetValue(n, out int i) && i < g.Length ? g[i] : (n == "coat" ? -1f : 0f);   // coat -1: the run has no coat gene
+            if (!geneIndex.ContainsKey(Sim.LimbChains.NameOf(0, Sim.LimbChains.N))) raw = CreatureBuilder.WithChains(raw);   // a run from before the limb chains
+            var shape = CreatureBuilder.Build(raw, seed, null, custom);
             designs[species] = shape.design;
             // grid step from the whole creature's size, like mesh.py
             float3 cmin = new float3(1e9f), cmax = new float3(-1e9f); float rmax = 0;

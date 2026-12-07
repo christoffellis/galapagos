@@ -29,10 +29,24 @@ namespace EvolutionReplay.Sim
             // the mating signal (SimKernel.FindMate): a glow of hue sig_hue at brightness sig_amp (costs upkeep, so only a
             // fit animal can afford to shine), and what its owner looks for in a mate: a hue (pref_hue) and how fussy it is
             // (pref_width: the mismatch at which a mate is ~60% as welcome; founders start picky, 0.1, so the founding kinds rarely cross). Mating chance falls off smoothly with mismatch.
-            "sig_hue", "sig_amp", "pref_hue", "pref_width" }).ToArray();
+            "sig_hue", "sig_amp", "pref_hue", "pref_width",
+            // mate choice by body plan (SimKernel.ShapeMatch): like prefers like, and shape_width is how much unlikeness it
+            // puts up with (the body-plan distance at which a mate is ~60% as welcome; wide = indifferent). Its own gene,
+            // so selection sets it: where crosses between body plans do badly, the fussy leave more young and the plans
+            // stop blending.
+            "shape_width",
+            // a carrion gut (0..1): more from a carcass (CARRION_GAIN) and rotten meat tolerated, but less from the bites of
+            // live prey (CARRION_HUNT). The hunter / scavenger trade-off (SimKernel: eat, attack)
+            "carrion",
+            // hoarding (0..1): a fed animal eating fruit carries this share of what it takes home (its site: where it nests,
+            // or its kind's home) and leaves it in a store there that its look-alikes eat from when hungry (SimKernel: stores)
+            "hoard" }).ToArray();
         public static readonly Dictionary<string, int> G = Index(GENES);
-        public const int NG = 182;
-        public const int G_SIG_HUE = LimbChains.END, G_SIG_AMP = G_SIG_HUE + 1, G_PREF_HUE = G_SIG_HUE + 2, G_PREF_W = G_SIG_HUE + 3;
+        public const int NG = 185;
+        public const int G_SIG_HUE = LimbChains.END, G_SIG_AMP = G_SIG_HUE + 1, G_PREF_HUE = G_SIG_HUE + 2, G_PREF_W = G_SIG_HUE + 3,
+                         G_SHAPE_W = G_SIG_HUE + 4, G_CARRION = G_SIG_HUE + 5, G_HOARD = G_SIG_HUE + 6;
+        // the genes the body plan is read from (SimKernel.ShapeMatch); fixed indices for Burst, checked below
+        public const int G_SIZE = 0, G_LEGS = 1, G_LEG_LEN = 2, G_WINGS = 9, G_NECK_LEN = 41, G_BODY_DEPTH = 47;
         // Limb genes the chains replaced (LimbChains): no longer inherited or mutated. SimKernel.Derived writes into them
         // what the chains add up to in the old terms (leg count, leg length, "claws", "trunk"...), so names, labels and
         // the journal keep working. tail_len (layout) is one too.
@@ -67,9 +81,12 @@ namespace EvolutionReplay.Sim
                 ("learn", 0.0, 1.0, 0.2), ("social", 0.0, 1.0, 0.05), ("window", 0.0, 1.0, 0.3), ("model", 0.0, 1.0, 0.5) })
             { LO[G[n]] = lo; HI[G[n]] = hi; START[G[n]] = st; }
             if (G["body_len"] != G_BODY_LEN) throw new InvalidOperationException("SimTables: body_len index moved");
-            if (GENES.Length != NG || G["c0_n"] != LimbChains.BASE || G["sig_hue"] != G_SIG_HUE) throw new InvalidOperationException("SimTables: gene count or chain block moved");
+            if (GENES.Length != NG || G["c0_n"] != LimbChains.BASE || G["sig_hue"] != G_SIG_HUE || G["shape_width"] != G_SHAPE_W || G["carrion"] != G_CARRION || G["hoard"] != G_HOARD) throw new InvalidOperationException("SimTables: gene count or chain block moved");
+            if (G["size"] != G_SIZE || G["legs"] != G_LEGS || G["leg_len"] != G_LEG_LEN || G["wings"] != G_WINGS || G["neck_len"] != G_NECK_LEN
+                || G["body_depth"] != G_BODY_DEPTH) throw new InvalidOperationException("SimTables: body plan genes moved");
             for (int q = LimbChains.BASE; q < LimbChains.END; q++) { IS_CHAIN[q] = 1; LimbChains.Range(q - LimbChains.BASE, out LO[q], out HI[q]); }
-            foreach (var (n, lo, hi, st) in new[] { ("sig_hue", 0.0, 1.0, 0.5), ("sig_amp", 0.0, 1.0, 0.3), ("pref_hue", 0.0, 1.0, 0.5), ("pref_width", 0.05, 0.5, 0.1) })
+            foreach (var (n, lo, hi, st) in new[] { ("sig_hue", 0.0, 1.0, 0.5), ("sig_amp", 0.0, 1.0, 0.3), ("pref_hue", 0.0, 1.0, 0.5), ("pref_width", 0.05, 0.5, 0.1),
+                                                     ("shape_width", 0.4, 8.0, 2.0), ("carrion", 0.0, 1.0, 0.0), ("hoard", 0.0, 1.0, 0.05) })
             { LO[G[n]] = lo; HI[G[n]] = hi; START[G[n]] = st; }
             foreach (var n in MIRRORS) IS_MIRROR[G[n]] = 1;
             foreach (var p in PARTS) IS_PART[G[p.name]] = 1;

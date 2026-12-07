@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Hands: a lined raised hand (four fingers, thumb out; round ends and joins), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <g fill="none" stroke="#cd683d" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M20.5 37 C20.5 46 25.5 50.5 32 50.5 C38.5 50.5 43.5 46 43.5 38 L46 25"/>
+    <path d="M20.5 37 L20.5 22"/>
+    <path d="M27.5 33 L27.5 16"/>
+    <path d="M35 33 L35.5 16.5"/>
+    <path d="M20.5 41 L13.5 34"/>
+  </g>
+</svg>

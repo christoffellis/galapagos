@@ -11,12 +11,12 @@ namespace EvolutionReplay
     /// The game is a bloodline (EvoLineage): when you die you live on as one of your young nearby, or (none near) as
     /// another of your kind. Bodies change only by the sim's random mutation and by whom you breed with; the field
     /// journal (EvoJournal) keeps the road toward a kind that could settle.
-    /// Keys: W walk (Shift: run) · A / D turn · F eat (from the plant in front, while it has fruit) · Space bite (beside a nest that isn't yours: smash an egg) · R fly / land · X alarm call · B breed (or, not fed enough,
+    /// Keys: W walk (Shift: run) · A / D turn · click the ground: go there (Shift or double click: run) · F eat (from the plant in front, while it has fruit) · Space bite (beside a nest that isn't yours: smash an egg) · R fly / land · X alarm call · B breed (or, not fed enough,
     /// switch breeding between on its own and by hand; near a willing partner B mates with it) · Q rally call (hold, standing
     /// still: make a home here) · Tab back the next of your young nearby (hold: become it, once grown) · Enter or Esc let go.
     /// While it's taken over the world is drawn from the sim's present (Sample), not from replay snapshots, so the keys
     /// show on the very next tick.</summary>
-    public sealed class EvoPossession
+    public sealed partial class EvoPossession
     {
         public int id = -1;
         int slot = -1;
@@ -27,6 +27,18 @@ namespace EvolutionReplay
 
         public readonly EvoLineage line = new EvoLineage();
         public readonly EvoJournal journal = new EvoJournal();
+        public readonly EvoQuests quests = new EvoQuests();                 // the first steps, to the den and the creator
+        public readonly EvoLimbLevels levels = new EvoLimbLevels();         // what use has taught each limb (the bloodline's)
+        public readonly EvoCreatorDesign design = new EvoCreatorDesign();   // your design for your young (the den creator)
+        SimRun hooked;                                                       // the run whose births we watch
+        // custom shapes (looks only, CreatureBlueprint) by animal id: your young get your design's in full; after that each
+        // young blends its parents' (your line weighing more) and drifts a little. Animals not listed have none.
+        public readonly Dictionary<long, CreatureBlueprint> shapes = new Dictionary<long, CreatureBlueprint>();
+        public CreatureBlueprint showShape;                                  // the den studio: draw you with this shape
+        float shapesAt;
+        readonly Dictionary<int, CreatureBlueprint> speciesShape = new Dictionary<int, CreatureBlueprint>();
+        public CreatureBlueprint ShapeOf(long animalId) => shapes.TryGetValue(animalId, out var b) ? b : null;
+        float levelsAt;
         public int species = -1;                  // the host's species (heirs are found among it)
         public string gameOver;                    // set when your kind is gone
         public int backedId = -1;                  // the young one you've picked out with Tab (favoured as heir)
@@ -53,6 +65,8 @@ namespace EvolutionReplay
         /// <summary>Become the animal in this slot (an heir, a grown young one, or the first you take over).</summary>
         void TakeSlot(SimRun run, ReplayData data, int s)
         {
+            DropHeld(run);                            // a new body: what the old one held falls where it was
+            EndMove();
             ref var k = ref run.k;
             bool manual = k.ctrlBreedManual;          // the breeding mode carries over to the heir
             id = (int)k.ids[s]; slot = s; wantFly = k.flying[s];
@@ -64,18 +78,68 @@ namespace EvolutionReplay
             if (backedId == id) backedId = -1;
             prevPreg = k.preg[s] > 0; prevNest = k.nestOf[s] >= 0;
             Remember(k);
+            // a new body: the design starts over from it (an unborn design was never paid for)
+            if (design.HasBase && design.parentId != id && design.AnyChange && design.born == 0) notice = "Your design for your young went unused: its points are kept";
+            if (design.parentId != id) design.Reset(ref k, s, ShapeOf(id));
+            hooked = run; run.onBirth = OnBirth;
         }
+
+        /// <summary>A birth in the sim (mother: her slot, -1 for a hatchling): young of the design's maker get the design (and
+        /// the first one pays for it); every young gets its custom shape from its parents'.</summary>
+        void OnBirth(int s, int mother)
+        {
+            if (hooked == null) return;
+            ref var k = ref hooked.k;
+            long cid = k.ids[s], mid = k.parent[s], fid = mother >= 0 ? k.pregMateId[mother] : -1;
+            bool designed = design.HasBase && mid == design.parentId && design.AnyChange;
+            var sh = designed ? (design.ShapeChanged ? design.shape.Clone() : ShapeOf(mid)?.Clone())
+                              : CreatureBlueprint.Inherit(ShapeOf(mid), fid >= 0 ? ShapeOf(fid) : null, new System.Random((int)(cid * 7919 + 17)));
+            if (sh != null) { sh.line = sh.line || designed; shapes[cid] = sh; }
+            if (!designed) return;
+            int first = design.born;
+            int[] owed = new int[LimbChains.MAXC];
+            for (int c = 0; c < LimbChains.MAXC; c++) owed[c] = design.Owed(c);
+            int spineOwed = design.SpineOwed;
+            if (!design.ApplyTo(ref k, s)) return;
+            hooked.DerivedManaged(s);
+            int total = 0;
+            for (int c = 0; c < LimbChains.MAXC; c++) { levels.spent[c] += owed[c]; design.paid[c] += owed[c]; total += owed[c]; }
+            // the spine is paid from whichever limbs have points to spare, the richest first
+            for (int q = 0; q < spineOwed; q++)
+            {
+                int best = -1, most = 0;
+                for (int c = 0; c < LimbChains.MAXC; c++) { int f = levels.Points(c); if (f > most) { most = f; best = c; } }
+                if (best < 0) break;
+                levels.spent[best]++; design.paidSpine++; total++;
+            }
+            if (first == 0 || total > 0) notice = "A young one is born with your design";
+            quests.Done("design", levels);
+        }
+
+        /// <summary>How far you are from your kind's den (the journal's current home), or -1 if there is none.</summary>
+        public double DenDistance(SimRun run)
+        {
+            var h = journal.current;
+            if (run == null || h == null || !run.k.homeOn || !AliveIn(run)) return -1;
+            ref var k = ref run.k;
+            double dx = k.pos[slot * 3] - h.x, dy = k.pos[slot * 3 + 1] - h.y, dz = k.pos[slot * 3 + 2] - h.z;
+            return System.Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        public bool AtDen(SimRun run) { double d = DenDistance(run); return d >= 0 && d <= EvoJournal.HomeRadius; }
 
         public void Release(SimRun run)
         {
-            if (run != null) { run.k.ctrlOn = false; run.k.ctrlBreedNow = false; run.k.ctrlMateOn = false; run.k.ctrlEatOn = false; }
-            id = -1; slot = -1; wantFly = false; curTurn = curSpeed = 0; breedPending = false; eatTicks = 0; EatPlant = -1;
+            DropHeld(run);
+            if (run != null) { run.k.ctrlOn = false; run.k.ctrlBreedNow = false; run.k.ctrlMateOn = false; run.k.ctrlEatOn = false; run.k.ctrlStore = false; run.onBirth = null; }
+            hooked = null;
+            EndMove();
+            id = -1; slot = -1; wantFly = false; curTurn = curSpeed = 0; breedPending = false; eatT = -1f; eatFood = false; EatPlant = -1;
             choosing = false;                         // a chooser left open would block taking over again
         }
 
         static void Neutral(ref SimKernel k)
         {
-            k.ctrlTurn = 0; k.ctrlSpeed = 0; k.ctrlBite = -1; k.ctrlFly = -1; k.ctrlCall = -1; k.ctrlEatOn = false;
+            k.ctrlTurn = 0; k.ctrlSpeed = 0; k.ctrlBite = -1; k.ctrlFly = -1; k.ctrlCall = -1; k.ctrlEatOn = false; k.ctrlStore = false;
         }
 
         void Remember(in SimKernel k)
@@ -115,6 +179,13 @@ namespace EvolutionReplay
             if (wantFly && !CanFly(k)) wantFly = false;
             // flying: flight speed is 0..1 of full as the output runs -1..1, so no key hovers, W cruises, Shift races
             double speed = wantFly ? (fwd ? (run_ ? 1.0 : 0.3) : -1.0) : fwd ? (run_ ? Run : Walk) : 0.0;
+            // a clicked spot steers until a key does (EvoPossession.Move); Shift on the way breaks into a run
+            if (fwd || turn != 0 || kb.sKey.isPressed || kb.downArrowKey.isPressed) EndMove();
+            else if (SteerToTarget(k, dt, out double mt, out double ms))
+            {
+                turn = mt;
+                speed = run_ && !moveRun && !wantFly ? ms / Walk * Run : ms;
+            }
             curTurn = Toward(curTurn, turn, TurnRate * dt);
             curSpeed = Toward(curSpeed, speed, SpeedRate * dt);
             k.ctrlTurn = curTurn;
@@ -124,21 +195,37 @@ namespace EvolutionReplay
             k.ctrlCall = kb.xKey.isPressed ? 1.0 : -1.0;
             if (kb.xKey.wasPressedThisFrame && k.soc[slot * SimKernel.NSOC + 6] >= 3) journal.Done("alarm");
 
-            EatKey(run, kb);
+            EatKey(run, kb, dt);
+            HandsKey(run, kb);
             if (kb.bKey.wasPressedThisFrame) Breed(run, data);
             RallyKey(run, data, kb, dt);
             TabKey(run, data, kb, dt);
         }
 
         // ------------------------------------------------------------ eating
-        // the player eats on purpose: F starts a bout of EatBout sim ticks at the plant in front (holding F keeps it
-        // going), the sim takes bites only then and only from that plant (SimKernel.ctrlEatOn), and the bout ends early
-        // when the plant is picked clean. Eating and EatPlant are there for animations to key off.
-        int eatTicks;
+        // the player eats on purpose, one fruit at a time: F starts a bout at the plant in front that lasts as long as
+        // the animation of eating one fruit (EatSeconds of play: reach, pluck or grasp, bite, chew, swallow; holding F
+        // goes on to the next fruit). The sim takes its bites through every tick of the bout, and only from that plant
+        // (SimKernel.ctrlEatOn), so what the bout is worth is whatever the animation's time is worth at the game speed.
+        // When the plant is picked clean the bites stop, but the last fruit is still finished. Eating, EatPlant, EatT01
+        // and EatSerial are for the animation (EvoCreatures.playerEat) to key off.
+        float eatT = -1f;
+        bool eatFood, storing;
+        /// <summary>Full enough that what it picks goes into its load (for the stores at its den), as the sim's hoarders do.</summary>
+        static bool FedFor(in SimKernel k, int s) => k.energy[s] >= 0.75 * k.stats[s * SimKernel.NS + 3];
+        bool Fed(in SimKernel k) => FedFor(k, slot);
+        /// <summary>The fruit (energy) you carry home, and how much a load holds.</summary>
+        public double Carrying(SimRun run) => AliveIn(run) ? run.k.carry[slot] : 0.0;
         long eatUid;
-        const int EatBout = 40;
+        public const float EatSeconds = 2.6f;
+        /// <summary>Paused: the bout's clock stands still (set by the director before ApplyInput).</summary>
+        public bool paused;
         /// <summary>Is it eating right now (a bout running)?</summary>
-        public bool Eating => eatTicks > 0;
+        public bool Eating => eatT >= 0f;
+        /// <summary>How far through eating this fruit (0..1; -1: not eating).</summary>
+        public float EatT01 => eatT < 0f ? -1f : Mathf.Clamp01(eatT / EatSeconds);
+        /// <summary>Counts fruit: a new value is a new fruit to go for.</summary>
+        public int EatSerial { get; private set; }
         /// <summary>The plant slot it's eating from (-1: none).</summary>
         public int EatPlant { get; private set; } = -1;
 
@@ -175,24 +262,36 @@ namespace EvolutionReplay
             return true;
         }
 
-        void EatKey(SimRun run, Keyboard kb)
+        void EatKey(SimRun run, Keyboard kb, float dt)
         {
             ref var k = ref run.k;
             bool press = kb.fKey.wasPressedThisFrame, hold = kb.fKey.isPressed;
-            if (press || (hold && eatTicks <= 0 && EatPlant >= 0))
+            // the fruit being eaten: its clock runs with play; at the end, held F goes on to the next one
+            bool next = false;
+            if (eatT >= 0f)
+            {
+                if (!paused) eatT += dt;
+                if (eatT >= EatSeconds) { eatT = -1f; eatFood = false; next = hold && EatPlant >= 0; if (!next) EatPlant = -1; }
+            }
+            if (eatT < 0f && (press || next))
             {
                 if (!EatTarget(run, out int p, out _, out int st))
-                { if (press) notice = "Nothing to eat here"; }
+                { if (press) notice = "Nothing to eat here"; EatPlant = -1; }
                 else if (st == 0)
                 {
-                    if (EatPlant != p && press) notice = "Eating";
-                    EatPlant = p; eatUid = k.buid[p]; eatTicks = EatBout;
+                    storing = Fed(k);
+                    if (EatPlant != p && press) notice = storing ? "You're full: you carry this fruit home to your stores" : "Eating";
+                    EatPlant = p; eatUid = k.buid[p]; eatT = 0f; eatFood = true; EatSerial++;
                 }
-                else if (press) notice = st == 1 ? "Too far: get closer to the fruit" : st == 2 ? "No fruit left on this one" : "This body can't eat plants";
+                else
+                {
+                    if (press) notice = st == 1 ? "Too far: get closer to the fruit" : st == 2 ? "No fruit left on this one" : "This body can't eat plants";
+                    EatPlant = -1;
+                }
             }
-            if (hold && eatTicks > 0) eatTicks = System.Math.Max(eatTicks, EatBout / 2);  // held: keep eating
-            bool on = eatTicks > 0 && EatPlant >= 0;
+            bool on = eatT >= 0f && eatFood && EatPlant >= 0;
             k.ctrlEatOn = on;
+            k.ctrlStore = on && storing;
             k.ctrlEatPlant = on ? EatPlant : -1;
             k.ctrlEatUid = on ? eatUid : -1;
         }
@@ -284,14 +383,13 @@ namespace EvolutionReplay
             }
             breedPending = false;
             k.ctrlBreedNow = false; k.ctrlMateOn = false;
-            // an eating bout runs in sim ticks, and ends when the plant is picked clean (or gone)
-            if (eatTicks > 0)
+            // the bites stop when the plant is picked clean (or gone); the fruit in hand is still finished
+            if (eatFood)
             {
-                eatTicks--;
                 int p = EatPlant;
-                if (p < 0 || k.bfallow[p] != 0 || k.buid[p] != eatUid) { eatTicks = 0; }
-                else if (k.berries[p] / SimRun.BERRY_MAX < 0.01) { eatTicks = 0; notice = "Picked clean"; }
-                if (eatTicks <= 0) { EatPlant = -1; k.ctrlEatOn = false; }
+                if (p < 0 || k.bfallow[p] != 0 || k.buid[p] != eatUid) eatFood = false;
+                else if (k.berries[p] / SimRun.BERRY_MAX < 0.01) { eatFood = false; notice = "Picked clean"; }
+                if (!eatFood) { k.ctrlEatOn = false; k.ctrlStore = false; }
             }
         }
 
@@ -366,6 +464,7 @@ namespace EvolutionReplay
                 n++;
             }
             journal.Rallied(n);
+            quests.Answered(n, levels);
             if (home)
             {
                 k.homeOn = true; k.homeX = px; k.homeY = py; k.homeZ = pz;
@@ -396,6 +495,7 @@ namespace EvolutionReplay
                     int at = nearby.IndexOf(selected);
                     selected = nearby[(at + 1) % nearby.Count];
                     backedId = (int)k.ids[selected];
+                    quests.Done("back", levels);
                 }
                 tabHeld = 0f; tabSwapped = false;
             }
@@ -409,6 +509,7 @@ namespace EvolutionReplay
             TakeSlot(run, data, selected);
             selected = -1;
             notice = $"You are now this one of your line (gen {g}); your old self lives on";
+            quests.Done("become", levels);
         }
 
         // ------------------------------------------------------------ each frame, after the sim stepped
@@ -424,11 +525,20 @@ namespace EvolutionReplay
             line.news.Clear();
             foreach (var s in journal.news) notice = s;
             journal.news.Clear();
+            if (alive) quests.Update(run, slot, EatSerial, journal, levels, line, Holding);
+            foreach (var s in quests.news) notice = s;
+            quests.news.Clear();
             if (choosing) return;
             if (alive)
             {
                 Remember(k);
                 StickySpecies(data);
+                if (Time.realtimeSinceStartup - levelsAt > 0.25f)
+                {
+                    levelsAt = Time.realtimeSinceStartup;
+                    var lv = levels.Update(ref k, slot);
+                    if (lv != null) notice = lv;
+                }
                 bool p = k.preg[slot] > 0, n = k.nestOf[slot] >= 0;
                 if (p && !prevPreg) notice = "You're expecting young";
                 if (n && !prevNest) notice = "You laid a clutch";
@@ -591,6 +701,8 @@ namespace EvolutionReplay
                 case "eye_size": return up ? "bigger eyes" : "smaller eyes";
                 case "mouth": return up ? "wider mouth" : "smaller mouth";
                 case "diet": return up ? "more of a meat eater" : "more of a plant eater";
+                case "carrion": return up ? "more of a carrion eater" : "more of a hunter's gut";
+                case "hoard": return up ? "stores more food" : "stores less food";
                 case "fat": return up ? "fatter" : "leaner";
                 case "coat": return up ? "thicker coat" : "thinner coat";
                 case "neck_len": return up ? "longer neck" : "shorter neck";
@@ -636,6 +748,8 @@ namespace EvolutionReplay
 
         // ------------------------------------------------------------ personal bodies
         int[] geneMap; float[] bodyBuf;
+        /// <summary>The den studio: draw you as this genome (SimTables order: the design) instead of your own.</summary>
+        public double[] showAs;
 
         /// <summary>You (and, while choosing, each candidate) are drawn in your own bodies, not the species' average:
         /// fills id -> personal slot (EvoCreatures.SetPersonal).</summary>
@@ -652,10 +766,12 @@ namespace EvolutionReplay
             {
                 var k = run.k;                      // (a local function can't use the ref local)
                 int gi = s * SimKernel.NG;
-                for (int i = 0; i < geneMap.Length; i++) bodyBuf[i] = geneMap[i] >= 0 ? (float)k.genes[gi + geneMap[i]] : 0f;
                 int aid = (int)k.ids[s];
+                bool asDesign = aid == id && showAs != null;
+                for (int i = 0; i < geneMap.Length; i++)
+                    bodyBuf[i] = geneMap[i] < 0 ? 0f : asDesign ? (float)showAs[geneMap[i]] : (float)k.genes[gi + geneMap[i]];
                 int sp = data.SpeciesOf(aid);
-                cr.SetPersonal(p, aid, bodyBuf, aid == id ? species : sp);
+                cr.SetPersonal(p, aid, bodyBuf, aid == id ? species : sp, asDesign && showShape != null ? showShape : ShapeOf(aid));
                 map[aid] = p;
             }
             if (AliveIn(run)) Set(0, slot);
@@ -663,6 +779,60 @@ namespace EvolutionReplay
             if (choosing)
                 for (int c = 0; c < choices.Count && c + 1 < EvoCreatures.PersonalSlots; c++)
                     if (k.alive[choices[c]] && k.ids[choices[c]] == choiceIds[c]) Set(c + 1, choices[c]);
+            else if (AliveIn(run) && shapes.Count > 0)
+            {   // the rest: the nearest of your line who carry a shape, drawn in their own bodies
+                int p = 1;
+                foreach (int s in NearestShaped(run, EvoCreatures.PersonalSlots - 1)) Set(p++, s);
+            }
+            if (Time.realtimeSinceStartup - shapesAt > 3f) { shapesAt = Time.realtimeSinceStartup; ShapesTidy(run, data, cr); }
+        }
+
+        readonly List<(double d, int s)> nearTmp = new List<(double, int)>();
+        IEnumerable<int> NearestShaped(SimRun run, int max)
+        {
+            ref var k = ref run.k;
+            nearTmp.Clear();
+            for (int i = 0; i < SimKernel.MAXN; i++)
+            {
+                if (!k.alive[i] || i == slot || !shapes.ContainsKey(k.ids[i])) continue;
+                double dx = k.pos[i * 3] - k.pos[slot * 3], dy = k.pos[i * 3 + 1] - k.pos[slot * 3 + 1], dz = k.pos[i * 3 + 2] - k.pos[slot * 3 + 2];
+                double d = dx * dx + dy * dy + dz * dz;
+                if (d < 60.0 * 60.0) nearTmp.Add((d, i));
+            }
+            nearTmp.Sort((a, b) => a.d.CompareTo(b.d));
+            var o = new List<int>();
+            for (int q = 0; q < nearTmp.Count && q < max; q++) o.Add(nearTmp[q].s);
+            return o;
+        }
+
+        /// <summary>Every few seconds: forget the shapes of the dead, and give each species the average shape of its living
+        /// members (those without one count as plain), so bodies drawn as their species' show how far a shape has spread.</summary>
+        void ShapesTidy(SimRun run, ReplayData data, EvoCreatures cr)
+        {
+            ref var k = ref run.k;
+            var alive = new HashSet<long>();
+            var bySp = new Dictionary<int, List<CreatureBlueprint>>(); var count = new Dictionary<int, int>();
+            for (int i = 0; i < SimKernel.MAXN; i++)
+            {
+                if (!k.alive[i]) continue;
+                long aid = k.ids[i]; alive.Add(aid);
+                int sp = data.SpeciesOf((int)aid);
+                if (sp < 0) continue;
+                count[sp] = count.TryGetValue(sp, out int n) ? n + 1 : 1;
+                if (shapes.TryGetValue(aid, out var b)) { if (!bySp.TryGetValue(sp, out var l)) bySp[sp] = l = new List<CreatureBlueprint>(); l.Add(b); }
+            }
+            var dead = new List<long>();
+            foreach (var kv in shapes) if (!alive.Contains(kv.Key) && kv.Key != id) dead.Add(kv.Key);
+            foreach (var d in dead) shapes.Remove(d);
+            var spKeys = new HashSet<int>(speciesShape.Keys); spKeys.UnionWith(bySp.Keys);
+            foreach (int sp in spKeys)
+            {
+                var mean = bySp.TryGetValue(sp, out var l) ? CreatureBlueprint.Mean(l, count.TryGetValue(sp, out int n) ? n : l.Count) : null;
+                speciesShape.TryGetValue(sp, out var had);
+                if (CreatureBlueprint.Distance(had, mean) < 3f) continue;      // not enough to rebuild the species' body for
+                if (mean == null) speciesShape.Remove(sp); else speciesShape[sp] = mean;
+                cr.SetSpeciesShape(sp, mean);
+            }
         }
 
         // ------------------------------------------------------------ the world drawn from the sim's present
@@ -716,7 +886,7 @@ namespace EvolutionReplay
                     act = (byte)((act & 255) > 0 ? (act >> 8) & 7 : 0),
                     energy = Mathf.Clamp01((float)(k.energy[i] / k.stats[i * SimKernel.NS + 3])),
                 };
-                if (i == slot && aid == id) chaseDir = hU;
+                if (i == slot && aid == id) { chaseDir = hU; st.steered = System.Math.Abs(k.ctrlTurn) > 0.03; }
                 output.Add(st);
             }
         }
@@ -778,7 +948,7 @@ namespace EvolutionReplay
                 h.biteState = bs;
             }
             string fly = CanFly(k) ? (wantFly ? " · R land" : " · R fly") : "";
-            h.keys = "W walk · Shift run · A/D turn · F eat · Space bite (beside a nest: smash) · X alarm · B breed · Q rally (hold: home) · Tab your young · J journal" + fly;
+            h.keys = "W walk · Shift run · A/D turn · click: go there · F eat · Space bite (beside a nest: smash) · X alarm · B breed · Q rally (hold: home) · Tab your young · J journal" + fly;
             // food: the plant F would eat from
             if (!EatTarget(run, out _, out float ff, out int es)) { h.food = "No fruit nearby"; h.foodState = -1; }
             else
@@ -794,6 +964,9 @@ namespace EvolutionReplay
             h.breedManual = k.ctrlBreedManual;
             h.breedReady = BreedReady(k);
             h.expecting = k.preg[slot] > 0 || k.nestOf[slot] >= 0;
+            // how far along: a pregnancy counts down from the gestation; a clutch incubates from 0 to 1
+            h.expectT = k.preg[slot] > 0 ? 1f - (float)k.preg[slot] / Mathf.Max(1f, k.gestTicks)
+                      : k.nestOf[slot] >= 0 ? Mathf.Clamp01((float)k.ntime[(int)k.nestOf[slot]]) : 0f;
             for (int p = 0; p < EvoJournal.PillarCount; p++) h.pillars[p] = journal.Fill((EvoJournal.Pillar)p);
             return true;
         }

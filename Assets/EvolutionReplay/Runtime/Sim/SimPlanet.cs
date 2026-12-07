@@ -197,17 +197,22 @@ namespace EvolutionReplay.Sim
 
         /// <summary>For every cell, the cells of the (2K+1)^2 block around it, carried across face edges
         /// (each listed once; -1 where there is nothing new). Row-major [cell, (ox+K)*(2K+1) + oy+K].</summary>
-        public static int[] NeighbourTable(int N, int K)
+        public static int[] NeighbourTable(int N, int K) => NeighbourTable(N, K, K);
+
+        /// <summary>The table walked out to K but keeping only the offsets within keep (same entries, same duplicate
+        /// marks, as the K table's: a cell near a cube corner can see the same neighbour twice), (2 keep + 1)^2 a cell.</summary>
+        public static int[] NeighbourTable(int N, int K, int keep)
         {
-            int nc = 6 * N * N, S = 2 * K + 1, W = S * S;
-            var T = new int[nc * W];
+            int nc = 6 * N * N, S = 2 * K + 1, W = S * S, SK = 2 * keep + 1, WK = SK * SK;
+            var T = new int[nc * WK];
             System.Threading.Tasks.Parallel.For(0, 6 * N, fi =>
             {
                 int f = fi / N, i = fi % N;
+                var row = new int[W];
                 for (int j = 0; j < N; j++)
                 {
-                    int c = f * N * N + i * N + j, o = c * W, m = 0;
-                    for (int q = 0; q < W; q++) T[o + q] = -1;
+                    int c = f * N * N + i * N + j, m = 0;
+                    for (int q = 0; q < W; q++) row[q] = -1;
                     for (int ox = -K; ox <= K; ox++)
                         for (int oy = -K; oy <= K; oy++)
                         {
@@ -221,10 +226,13 @@ namespace EvolutionReplay.Sim
                                 cc = CellOf(x, y, z, N);
                             }
                             bool dup = false;
-                            for (int q = 0; q < m; q++) if (T[o + q] == cc) { dup = true; break; }
-                            T[o + m] = dup ? -1 : cc;
+                            for (int q = 0; q < m; q++) if (row[q] == cc) { dup = true; break; }
+                            row[m] = dup ? -1 : cc;
                             m++;
                         }
+                    for (int ox = -keep; ox <= keep; ox++)
+                        for (int oy = -keep; oy <= keep; oy++)
+                            T[c * WK + (ox + keep) * SK + (oy + keep)] = row[(ox + K) * S + (oy + K)];
                 }
             });
             return T;
