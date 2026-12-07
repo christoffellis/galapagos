@@ -607,6 +607,7 @@ namespace EvolutionReplay
 
         void Update()
         {
+            EvoDisplay.Tick();                          // F11: fullscreen / window
             SettleLive();
             if (logMemory && Time.realtimeSinceStartup >= nextMemLog) { nextMemLog = Time.realtimeSinceStartup + 60f; LogMemory(); }
             if (data == null || !ready) return;
@@ -635,7 +636,7 @@ namespace EvolutionReplay
                 if (!ctl && kb.cKey.wasPressedThisFrame) { rig.cinematic = !rig.cinematic; if (rig.cinematic) story.Stop(); }
                 if (!ctl && kb.vKey.wasPressedThisFrame) ToggleStory();
                 if (!ctl) SpeciesTimelineKeys(kb);
-                if (!choosing && !creatorOpen && (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)) { if (ctl) LetGo("You let go"); else TakeOver(); }
+                if (!choosing && !creatorOpen && !EvoDisplay.AltHeld && (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)) { if (ctl) LetGo("You let go"); else TakeOver(); }
                 bool typing = journalOpen && nameEditing;                    // keys go to the name field
                 if (ctl && !choosing && !typing && !creatorKey && !creatorOpen && kb.escapeKey.wasPressedThisFrame) { if (journalOpen) ToggleJournal(); else LetGo("You let go"); }
                 if (ctl && !choosing && !typing && !creatorOpen && kb.jKey.wasPressedThisFrame) ToggleJournal();
@@ -1231,6 +1232,7 @@ namespace EvolutionReplay
             ("P  ·  [ ]", "pause / play  ·  game speed"),
             ("Enter / Esc", "let go of the animal"),
             ("mouse", "drag to look around  ·  scroll to zoom"),
+            ("F11", "fullscreen / window"),
         };
 
         /// <summary>Play mode, paused (P): the controls, and what the markers mean.</summary>

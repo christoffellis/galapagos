@@ -38,6 +38,7 @@ namespace EvolutionReplay
 #if !UNITY_EDITOR
             live = true; startAsCreature = true; skipHomepage = false;
 #endif
+            EvoDisplay.ApplySaved();                 // the build: fullscreen or windowed, as it was left
         }
 
         bool ShowMenu => live && !skipHomepage && !Application.isBatchMode;
@@ -227,6 +228,8 @@ namespace EvolutionReplay
 
 #if !UNITY_EDITOR
             if (MenuButton(new Rect(W - 130 * u, 28 * u, 100 * u, 44 * u), "Quit", new Color(1, 1, 1, 0.08f), EvoUI.Paper, u)) Application.Quit();
+            if (MenuButton(new Rect(W - 300 * u, 28 * u, 160 * u, 44 * u), EvoDisplay.Fullscreen ? "Windowed" : "Fullscreen", new Color(1, 1, 1, 0.08f), EvoUI.Paper, u)) EvoDisplay.Toggle();
+            GUI.Label(new Rect(W - 300 * u, 74 * u, 160 * u, 24 * u), "F11", mHint);
 #endif
             GUI.color = prev;
         }
