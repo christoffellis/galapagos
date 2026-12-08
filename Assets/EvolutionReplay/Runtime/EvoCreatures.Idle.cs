@@ -446,6 +446,7 @@ namespace EvolutionReplay
                 case IdGrowl:   pose.idleDur = R(2f, 4f); pose.idleOther = nearPrev[stranger].id; break;
                 case IdGroom:   pose.idleDur = R(2f, 3.5f); break;
             }
+            if (pose.idle != IdNone) IdleVoice(a, pose, tr, O, pose.idle, light);
         }
 
         static float Sq(float x) => x * x;

@@ -423,6 +423,7 @@ namespace EvolutionReplay
             float now = Time.realtimeSinceStartup;
             if (procedural) UpdateShapes(tick);
             BeginIdleFrame();
+            BeginVoices(cam, tick, dtTicks, submit);
             Array.Clear(visibleCounts, 0, visibleCounts.Length);
             Array.Clear(speciesCounts, 0, speciesCounts.Length);
             Array.Clear(nearCounts, 0, nearCounts.Length);
@@ -507,7 +508,12 @@ namespace EvolutionReplay
                 OwnBuild(a.id, builtGenes != null ? builtGenes[a.species][1] ?? builtGenes[a.species][0] : null, out float ownSize, out var trunkScale);
                 birthScale *= ownSize;
                 // alarm call: a ring of light spreads out from the caller
-                if (a.calling && !pose.callSeen) Spawn(FxCall, world.At(spot, spot.ground + 0.6f * tr.S), tr.S, spot.q);
+                if (a.calling && !pose.callSeen)
+                {
+                    var callAt = world.At(spot, spot.ground + 0.6f * tr.S);
+                    Spawn(FxCall, callAt, tr.S, spot.q);
+                    AlarmVoice(a, callAt, tr.S);
+                }
                 pose.callSeen = a.calling;
 
                 // face the way it's walking; standing animals keep their facing instead of spinning (except the one
@@ -969,6 +975,7 @@ namespace EvolutionReplay
         public void Dispose()
         {
             forge?.Dispose();
+            DisposeVoices();
         }
 
         public float limbMotion = 1f;          // scales the idle sway of tails, trunks, tentacles, antennae, claws, fins
@@ -1452,6 +1459,7 @@ namespace EvolutionReplay
             spGenes = new float[total][];
             traits = new Traits[total];
             for (int i = 0; i < total; i++) spGenes[i] = new float[data.geneNames.Count];
+            InitVoiceGenes(total);
             data.geneIndex.TryGetValue("size", out iSize); data.geneIndex.TryGetValue("gas_sac", out iGas);
             data.geneIndex.TryGetValue("wings", out iWings); data.geneIndex.TryGetValue("jump_legs", out iJump);
             if (!data.geneIndex.TryGetValue("glow", out iGlow)) iGlow = -1;
@@ -1483,6 +1491,7 @@ namespace EvolutionReplay
                 diet = Mathf.Clamp01(G(iDiet)),
                 social = Mathf.Clamp01(G(iSocial)),
             };
+            VoiceTraits(s, g);
         }
 
         // ------------------------------------------------------------ effects: burrow mounds and ink clouds

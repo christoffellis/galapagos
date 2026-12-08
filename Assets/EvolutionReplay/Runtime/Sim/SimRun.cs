@@ -200,10 +200,12 @@ namespace EvolutionReplay.Sim
 
         /// <summary>The planet for a run, step by step (step gets each step's name before it runs): everything but the
         /// plants and animals. Safe on a worker thread while PlanetWater.OnMain hands its jobs to the main thread.</summary>
-        public static (SimRng rng, PlanetWater water) MakeWorld(SimConfig c, Action<string> step)
+        /// <remarks>made gets the planet before it's built, so a viewer can watch its sketch (PlanetWater.sketch) as it forms.</remarks>
+        public static (SimRng rng, PlanetWater water) MakeWorld(SimConfig c, Action<string> step, Action<PlanetWater> made = null)
         {
             var r = new SimRng(c.seed);
             var w = PlanetWater.Unbuilt();
+            made?.Invoke(w);
             foreach (var s in w.Build(r)) step(s);
             step("Mapping shores and water depth");
             w.PrimeField();

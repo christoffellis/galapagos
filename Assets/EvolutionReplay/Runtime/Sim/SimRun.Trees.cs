@@ -65,13 +65,21 @@ namespace EvolutionReplay.Sim
             bsize = new double[NB];
             for (int b = 0; b < NB; b++) bsize[b] = 1.0;                      // founders stand grown
             treeF = new BinaryWriter(Out(Path.Combine(cfg.outDir, "tree_genomes.bin")));
+            // the genomes in slot order (the trees' dice as before), then grown side by side (each tree on its own; the
+            // growing keeps its scratch per thread), then the rest in slot order again: the same founders, ~8x sooner
+            var gs = new TreeGenome[NB];
             for (int b = 0; b < NB; b++)
             {
                 if (!HasGenome(k.bkind[b])) continue;
                 var g = BaseGenome(b);
                 g.Mutate(trng, 1, tmodel.decayMax, tmodel.steps);
-                g = g.Quantized();
-                trees[b] = new TreeForest.Grown(g, tmodel);
+                gs[b] = g.Quantized();
+            }
+            System.Threading.Tasks.Parallel.For(0, NB, b => { if (gs[b] != null) trees[b] = new TreeForest.Grown(gs[b], tmodel); });
+            for (int b = 0; b < NB; b++)
+            {
+                var g = gs[b];
+                if (g == null) continue;
                 var g12 = new double[NPG];
                 ApplyTree(b, g12);
                 k.bpg[b * NPG + PG_H] = g12[PG_H]; k.bpg[b * NPG + PG_TH] = g12[PG_TH]; k.bpg[b * NPG + PG_WI] = g12[PG_WI];
