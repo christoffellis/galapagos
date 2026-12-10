@@ -226,14 +226,12 @@ namespace EvolutionReplay
         static readonly int ShoreTexId = Shader.PropertyToID("_EvoShoreSd"), ShoreOnId = Shader.PropertyToID("_EvoShoreOn");
 
         /// <summary>The standing water's signed distance field for the water shader (one slice per cube face, filtered),
-        /// so the surf lines and the waterline follow a smooth shore per pixel instead of the water grid's 3.2-unit facets.</summary>
-        void UploadShore(float[] sd, RiverIndex rivers)
+        /// so the surf lines and the waterline follow a smooth shore per pixel instead of the water grid's 3.2-unit facets.
+        /// Its pixels: RGBA halves, 6 faces of N x N in a row (null: no shore to draw). Any thread; UploadShore puts them up.</summary>
+        ushort[] ShorePixels(float[] sd, RiverIndex rivers)
         {
             int N = data.waterNW;
-            if (sd == null || N <= 0 || sd.Length < 6 * N * N) { Shader.SetGlobalFloat(ShoreOnId, 0f); return; }
-            if (shoreTex == null || shoreTex.width != N)
-                shoreTex = new Texture2DArray(N, N, 6, TextureFormat.RGBAHalf, false, true)
-                { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, name = "Evo Shore SD" };
+            if (sd == null || N <= 0 || sd.Length < 6 * N * N) return null;
             // r: the shore's signed distance; g: distance from the nearest river's edge, in and by the water only (the
             // waves rolling out from a river's mouth, EvoWater)
             // only the river's last stretch at its mouth into still water counts (all of it, a river running along a
@@ -269,33 +267,46 @@ namespace EvolutionReplay
                 }
                 if (jl.Count > 0) joins = new RiverIndex(jl, 20f);
             }
-            var px = new ushort[N * N * 4];
+            var all = new ushort[6 * N * N * 4];
             ushort far = Mathf.FloatToHalf(20f);
-            for (int f = 0; f < 6; f++)
+            System.Threading.Tasks.Parallel.For(0, 6, f =>
             {
+                int o = f * N * N * 4;
                 for (int k = 0; k < N * N; k++)
                 {
                     float v = sd[f * N * N + k];
-                    px[4 * k] = Mathf.FloatToHalf(Mathf.Clamp(v, -30f, 30f));
-                    px[4 * k + 1] = far; px[4 * k + 2] = far; px[4 * k + 3] = far;
+                    var px = all; int q = o + 4 * k;
+                    px[q] = Mathf.FloatToHalf(Mathf.Clamp(v, -30f, 30f));
+                    px[q + 1] = far; px[q + 2] = far; px[q + 3] = far;
                     if (rivers != null)          // a: distance from the open water of any river (every strip shades by it)
                     {
                         var dirA = EvoPlanet.ToUnity(EvoPlanet.FaceDir(f, k / N + 0.5f, k % N + 0.5f, N));
-                        px[4 * k + 3] = Mathf.FloatToHalf(Mathf.Clamp(rivers.EdgeDistance(dirA * BaseR, 20f), -8f, 20f));
+                        px[q + 3] = Mathf.FloatToHalf(Mathf.Clamp(rivers.EdgeDistance(dirA * BaseR, 20f), -8f, 20f));
                     }
                     if (joins != null)
                     {
                         var dirJ = EvoPlanet.ToUnity(EvoPlanet.FaceDir(f, k / N + 0.5f, k % N + 0.5f, N));
-                        px[4 * k + 2] = Mathf.FloatToHalf(Mathf.Clamp(joins.EdgeDistance(dirJ * BaseR, 20f), -5f, 20f));
+                        px[q + 2] = Mathf.FloatToHalf(Mathf.Clamp(joins.EdgeDistance(dirJ * BaseR, 20f), -5f, 20f));
                     }
                     if (tails != null && v > -4f)
                     {
                         var dirU = EvoPlanet.ToUnity(EvoPlanet.FaceDir(f, k / N + 0.5f, k % N + 0.5f, N));
-                        px[4 * k + 1] = Mathf.FloatToHalf(Mathf.Clamp(tails.EdgeDistance(dirU * BaseR, 20f), -5f, 20f));
+                        px[q + 1] = Mathf.FloatToHalf(Mathf.Clamp(tails.EdgeDistance(dirU * BaseR, 20f), -5f, 20f));
                     }
                 }
-                shoreTex.SetPixelData(px, 0, f);
-            }
+            });
+            return all;
+        }
+
+        /// <summary>Upload ShorePixels to the water shader (main thread).</summary>
+        void UploadShore(ushort[] all)
+        {
+            int N = data.waterNW;
+            if (all == null) { Shader.SetGlobalFloat(ShoreOnId, 0f); return; }
+            if (shoreTex == null || shoreTex.width != N)
+                shoreTex = new Texture2DArray(N, N, 6, TextureFormat.RGBAHalf, false, true)
+                { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, name = "Evo Shore SD" };
+            for (int f = 0; f < 6; f++) shoreTex.SetPixelData(all, 0, f, f * N * N * 4);
             shoreTex.Apply(false, false);
             Shader.SetGlobalTexture(ShoreTexId, shoreTex);
             Shader.SetGlobalFloat(ShoreOnId, 1f);

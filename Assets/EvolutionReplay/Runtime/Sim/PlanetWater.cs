@@ -409,6 +409,54 @@ namespace EvolutionReplay.Sim
         /// <summary>A planet to build step by step (Build), so a viewer can draw between the steps.</summary>
         public static PlanetWater Unbuilt() => new PlanetWater();
 
+        /// <summary>What a viewer can show of the planet while it's being built (the loader's EvoProtoplanet). Build
+        /// publishes a fresh one at each stage (sketch); none is changed once published, so the main thread can read
+        /// one while the worker carries on. Copies only: no randomness is drawn, the planet is the same with or without.</summary>
+        public sealed class Sketch
+        {
+            public const int Plates = 1, Relief = 2, Seas = 3, Done = 4;
+            public int stage;
+            public int nw, nPlates;
+            public float[] warp;          // per cell, 3: the noise that bends the plate borders (Build's owner)
+            public float[] centres, vel;  // per plate, 3: centre (unit sphere) and drift
+            public bool[] oceanic;
+            public float[] pair;          // nPlates x nPlates: > 0 the two push together, < 0 pull apart (about -1..1)
+            public float[] height;        // per cell, from Relief on
+            public bool[] sea;            // per cell, from Seas on
+            public float[][] riverPts;    // Done: per river, its line from spring to mouth (unit sphere, 3 per point)
+            public float[][] riverWidth;  // Done: per river, its width at each point (world units)
+            public float[] lakeLevel;     // Done: per cell, the water level of the lake it's in (NaN: none)
+
+            /// <summary>The plate a point is on, with the plates' centres pulled back along their drift by `back`
+            /// (0 = where they end up, Build's own owner); margin: how far it is from the nearest border (0 = on it).</summary>
+            public int Owner(float px, float py, float pz, int cell, float back, out int second, out float margin)
+            {
+                float wx = px + 0.55f * (warp[cell * 3] - 0.5f), wy = py + 0.55f * (warp[cell * 3 + 1] - 0.5f), wz = pz + 0.55f * (warp[cell * 3 + 2] - 0.5f);
+                int best = 0; second = 0; float bv = float.MinValue, sv = float.MinValue;
+                for (int k = 0; k < nPlates; k++)
+                {
+                    float cx = centres[k * 3] - back * vel[k * 3], cy = centres[k * 3 + 1] - back * vel[k * 3 + 1], cz = centres[k * 3 + 2] - back * vel[k * 3 + 2];
+                    float l = (float)Math.Sqrt(cx * cx + cy * cy + cz * cz);
+                    float v = (wx * cx + wy * cy + wz * cz) / l;
+                    if (v > bv) { sv = bv; second = best; bv = v; best = k; }
+                    else if (v > sv) { sv = v; second = k; }
+                }
+                margin = bv - sv;
+                return best;
+            }
+
+            internal Sketch With(int st, double[] h = null, bool[] s = null)
+            {
+                var o = (Sketch)MemberwiseClone();
+                o.stage = st;
+                if (h != null) { o.height = new float[h.Length]; for (int i = 0; i < h.Length; i++) o.height[i] = (float)h[i]; }
+                if (s != null) o.sea = (bool[])s.Clone();
+                return o;
+            }
+        }
+        /// <summary>The latest stage of the build a viewer can show (null before the plates are decided).</summary>
+        public volatile Sketch sketch;
+
         /// <summary>Build the planet, yielding the name of each step before it runs (the same planet as the constructor).</summary>
         public IEnumerable<string> Build(SimRng rng, int nPlates = 16, double oceanShare = 0.38)
         {
@@ -459,6 +507,14 @@ namespace EvolutionReplay.Sim
                 }
             double pnorm = Math.Max(1e-6, Percentile(nz, 85));
             for (int a = 0; a < nPlates; a++) for (int b = 0; b < nPlates; b++) pair[a, b] /= pnorm;
+            {
+                var sk = new Sketch { stage = Sketch.Plates, nw = NW, nPlates = nPlates, warp = new float[nc * 3], centres = new float[nPlates * 3],
+                                      vel = new float[nPlates * 3], oceanic = (bool[])oceanic.Clone(), pair = new float[nPlates * nPlates] };
+                for (int i = 0; i < nc; i++) for (int a = 0; a < 3; a++) sk.warp[i * 3 + a] = (float)warp[a][i];
+                for (int k = 0; k < nPlates; k++) for (int a = 0; a < 3; a++) { sk.centres[k * 3 + a] = (float)centres[k][a]; sk.vel[k * 3 + a] = (float)vel[k][a]; }
+                for (int a = 0; a < nPlates; a++) for (int b = 0; b < nPlates; b++) sk.pair[a * nPlates + b] = (float)pair[a, b];
+                sketch = sk;
+            }
             var boundary = new bool[nc]; var conv = new double[nc]; var other = new int[nc];
             foreach (int k in NB8)
                 for (int i = 0; i < nc; i++)
@@ -493,6 +549,7 @@ namespace EvolutionReplay.Sim
                 if (ocMe && ocYou) E_[i] += pull * 4.0 * Math.Exp(-(d / 10.0) * (d / 10.0));                    // mid-ocean ridge
                 E_[i] += (hills[i] - 0.5) * 6.0 + (bumps[i] - 0.5) * 1.6;
             }
+            sketch = sketch.With(Sketch.Relief, E_);
 
             // ---- the great caldera and its island (on land)
             yield return "Opening the great caldera";
@@ -534,6 +591,7 @@ namespace EvolutionReplay.Sim
             ocean = new bool[nc];
             var lowMask = new bool[nc]; for (int i = 0; i < nc; i++) lowMask[i] = E_[i] < 0;
             foreach (var g in Components(lowMask)) if (g.Length > 0.01 * nc) foreach (int c in g) ocean[c] = true;
+            sketch = sketch.With(Sketch.Seas, E_, ocean);              // (with the caldera opened)
 
             // ---- hydrology: fill basins draining to the sea; small hollows filled in, big inland basins hold lakes
             yield return "Draining basins into lakes";
@@ -637,6 +695,26 @@ namespace EvolutionReplay.Sim
             for (int k = 0; k < lakes.Count; k++)
                 lakeCycle[k] = k == 0 ? new[] { 0.05, rng.Uniform(80, 140), rng.Uniform(0, 2 * Math.PI), 0.97 }
                                       : new[] { rng.Uniform(0.25, 0.55), rng.Uniform(50, 130), rng.Uniform(0.15, 0.85) * Math.PI, rng.Uniform(0.7, 0.9) };
+            {   // the finished planet for the viewer: the valleys carved, the rivers and lakes
+                var sk = sketch.With(Sketch.Done, E);
+                sk.riverPts = new float[rivers.Count][]; sk.riverWidth = new float[rivers.Count][];
+                for (int q = 0; q < rivers.Count; q++)
+                {
+                    var P = rivers[q].pts; int m = P.Length / 3;
+                    var u = new float[m * 3]; var w = new float[m];
+                    for (int i = 0; i < m; i++)
+                    {
+                        double l = Math.Sqrt(P[i * 3] * P[i * 3] + P[i * 3 + 1] * P[i * 3 + 1] + P[i * 3 + 2] * P[i * 3 + 2]);
+                        for (int a = 0; a < 3; a++) u[i * 3 + a] = (float)(P[i * 3 + a] / l);
+                        w[i] = (float)(0.7 + 0.55 * Math.Log(1 + acc[CellOfPt(P, i)] / 140.0));   // as RiverProfile
+                    }
+                    sk.riverPts[q] = u; sk.riverWidth[q] = w;
+                }
+                sk.lakeLevel = new float[nc];
+                for (int i = 0; i < nc; i++) sk.lakeLevel[i] = float.NaN;
+                foreach (var l in lakes) foreach (int c in l.cells) sk.lakeLevel[c] = (float)l.spill;
+                sketch = sk;
+            }
             levels = new double[lakes.Count];
             for (int k = 0; k < lakes.Count; k++) levels[k] = Level(k, 0);
         }

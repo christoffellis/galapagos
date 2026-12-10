@@ -94,6 +94,13 @@ namespace EvolutionReplay
         public bool drawMorphs = true;
         [Tooltip("Idle life: animals not busy eating or running sniff about, scratch, groom, rest, greet herd-mates and eye or growl at strangers. Visual only.")]
         public bool idleLife = true;
+        [Tooltip("Animal calls: songs, greetings, growls and alarms, each species' voice made from its genes (EvoVoices)")]
+        public bool creatureVoices = true;
+        [Range(0f, 1f)] public float creatureVoiceVolume = 0.8f;
+        [Tooltip("The sound of the place: wind always, crickets on warm nights, insects buzzing on warm days (EvoSoundscape)")]
+        public bool ambientSound = true;
+        [Range(0f, 1f)] public float ambientVolume = 0.7f;
+        EvoSoundscape soundscape;
         readonly EvoMorphs morphs = new EvoMorphs();
         [Tooltip("Show what drawing the creatures costs: frame time, creature pose + draw time, bodies built and their mesh memory, morphs")]
         public bool perfReadout = false;
@@ -145,7 +152,28 @@ namespace EvolutionReplay
         string loadPhase;
         float loadStart, phaseStart;
         readonly List<(string text, float secs)> loadLog = new List<(string, float)>();
+        // the longest the main thread was held at once in each step (a frame the loader couldn't draw), seconds
+        readonly Dictionary<string, float> loadHitch = new Dictionary<string, float>();
+
+        /// <summary>One step of the loading on this thread, timed: a long one is a frame the loader couldn't draw.</summary>
+        bool StepTimed(System.Collections.IEnumerator steps)
+        {
+            float t0 = Time.realtimeSinceStartup;
+            string at = loadPhase ?? "";
+            bool more = steps.MoveNext();
+            float held = Time.realtimeSinceStartup - t0;
+            if (!loadHitch.TryGetValue(at, out float h) || held > h) loadHitch[at] = held;
+            return more;
+        }
         const int LiveSteps = 18, ReplaySteps = 5;          // how many steps a start takes (for the progress bar)
+        [Header("Loading")]
+        [Tooltip("Live: while the world is made, the loader shows it forming: a lava world whose crust cracks into the run's own tectonic plates, which drift and settle; then mountains rise and the seas fill.")]
+        public bool showPlanetForming = true;
+        [Tooltip("Hold the loader until the planet has finished forming on screen (any key or click skips).")]
+        public bool waitForPlanetForming = true;
+        public Shader protoplanetShader;
+        EvoProtoplanet proto;
+        volatile PlanetWater forming;                       // the planet being built (its sketch feeds proto)
 
         void Phase(string text)
         {
@@ -162,7 +190,7 @@ namespace EvolutionReplay
                 while (menuOpen) yield return null;
             }
             var steps = InitSteps();
-            while (steps.MoveNext()) yield return null;      // a frame between steps: the loader stays alive
+            while (StepTimed(steps)) yield return null;      // a frame between steps: the loader stays alive
             playing = playOnStart && ready;
             if (ready) EnterAsCreature();                    // the world is populated: into a body of the chosen kind
         }
@@ -171,14 +199,14 @@ namespace EvolutionReplay
         public bool Init()
         {
             var steps = InitSteps();
-            while (steps.MoveNext()) { }
+            while (StepTimed(steps)) { }
             return ready;
         }
 
         System.Collections.IEnumerator InitSteps()
         {
             loading = true; ready = false;
-            loadStart = phaseStart = Time.realtimeSinceStartup; loadLog.Clear(); loadPhase = null;
+            loadStart = phaseStart = Time.realtimeSinceStartup; loadLog.Clear(); loadPhase = null; loadHitch.Clear();
             if (live)
             {
                 var e = StartLiveSteps();
@@ -235,7 +263,12 @@ namespace EvolutionReplay
             world = new EvoWorld(data, 1234);
             if (data.IsPlanet) { groundMat.EnableKeyword("_EVO_SNOW"); plantMat.EnableKeyword("_EVO_SNOW"); }
             groundMat.EnableKeyword("_EVO_GROUND");                       // bumpy, mottled ground up close
-            world.Build(groundMat, plantMat, waterMat, tick, riverMat);
+            // the ground, water and rivers worked out on a worker (seconds), so the loader keeps drawing
+            var w0 = world; float t0 = tick;
+            var prep = System.Threading.Tasks.Task.Run(() => w0.Prepare(t0));
+            while (!prep.IsCompleted) yield return null;
+            if (prep.IsFaulted) { Fail(prep.Exception.InnerException ?? prep.Exception); yield break; }
+            world.Build(groundMat, plantMat, waterMat, tick, riverMat, prep.Result);
             Phase("Clouds, stars and aurora");
             yield return null;
             if (data.IsPlanet) { BuildClouds(); BuildRing(); }
@@ -273,6 +306,11 @@ namespace EvolutionReplay
             loading = false; ready = true;
             revealStart = Time.realtimeSinceStartup;
             Debug.Log($"[EvolutionReplay] ready in {Time.realtimeSinceStartup - loadStart:0.0}s");
+            var steps = new System.Text.StringBuilder("[EvolutionReplay] load steps:");
+            steps.Append("  (time, then the longest single frame the main thread was held)");
+            foreach (var (text, secs) in loadLog)
+                steps.Append($"\n  {secs,6:0.00}s {(loadHitch.TryGetValue(text, out float h) ? h * 1000f : 0f),6:0}ms  {text}");
+            Debug.Log(steps.ToString());
         }
 
         void Fail(System.Exception e)
@@ -292,7 +330,7 @@ namespace EvolutionReplay
 
         void OnDestroy()
         {
-            try { creatures?.Dispose(); tilt?.Dispose(); paper?.Dispose(); }
+            try { soundscape?.Dispose(); soundscape = null; creatures?.Dispose(); tilt?.Dispose(); paper?.Dispose(); proto?.Dispose(); proto = null; }
             catch (System.Exception e) { Debug.LogException(e); }
             finally
             {
@@ -366,10 +404,16 @@ namespace EvolutionReplay
                 if (item.Item4[0] != null) throw item.Item4[0];
             };
             string workerStep = null, shown = null;
-            var build = System.Threading.Tasks.Task.Run(() => SimRun.MakeWorld(cfg, st => workerStep = st));
-            try
+            if (showPlanetForming && Application.isPlaying && !Application.isBatchMode && proto == null)
             {
-                while (!build.IsCompleted)
+                if (protoplanetShader == null) protoplanetShader = Shader.Find("Hidden/Evolution/Protoplanet");
+                if (protoplanetShader != null) proto = new EvoProtoplanet(protoplanetShader);
+            }
+            // the main thread's side of a worker's task: run what it hands over (OnMain), start and finish its jobs
+            // (OnMainJob), show its steps; a frame between each look, so the loader keeps drawing
+            System.Collections.IEnumerator Pump(System.Threading.Tasks.Task t)
+            {
+                while (!t.IsCompleted)
                 {
                     while (jobs.TryDequeue(out var job))
                     {
@@ -393,16 +437,32 @@ namespace EvolutionReplay
                     if (ws != null && ws != shown) { shown = ws; Phase(ws); }
                     yield return null;
                 }
+                if (t.IsFaulted) throw t.Exception.InnerException ?? t.Exception;
+            }
+            try
+            {
+                var build = System.Threading.Tasks.Task.Run(() => SimRun.MakeWorld(cfg, st => workerStep = st, w => forming = w));
+                for (var e = Pump(build); e.MoveNext();) yield return e.Current;
+                // plants and animals on a worker too (growing the founder trees is most of it): the planet keeps forming meanwhile
+                var world = build.Result;
+                workerStep = "Sowing plants and placing the first animals";
+                var sow = System.Threading.Tasks.Task.Run(() => SimRun.FromWorld(cfg, world.rng, world.water));
+                for (var e = Pump(sow); e.MoveNext();) yield return e.Current;
+                liveRun = sow.Result;
             }
             finally
             {
                 PlanetWater.OnMain = null; PlanetWater.OnMainJob = null;
                 foreach (var rj in running) { rj.h.Complete(); rj.done.Set(); }    // never leave a job (or the worker) hanging
             }
-            if (build.IsFaulted) throw build.Exception.InnerException ?? build.Exception;
-            Phase("Sowing plants and placing the first animals");
-            yield return null;
-            liveRun = SimRun.FromWorld(cfg, build.Result.rng, build.Result.water);
+            if (proto != null && waitForPlanetForming && !proto.Formed)
+            {   // let the planet finish forming on screen (the rest of the loading runs on this thread and would stall it)
+                Phase("The world takes shape");
+                float giveUp = Time.realtimeSinceStartup + 30f;
+                yield return null;                                                   // (the key that began it isn't a skip)
+                while (!proto.Formed && Time.realtimeSinceStartup < giveUp && !SkipPressed()) yield return null;
+            }
+            forming = null;
             Phase("Letting the first animals move");
             yield return null;
             while (liveRun.tick < 3 * liveRun.cfg.replayEvery) liveRun.Tick();      // a few snapshots to start from
@@ -605,9 +665,28 @@ namespace EvolutionReplay
             }
         }
 
+        static bool SkipPressed()
+        {
+            var kb = Keyboard.current; var ms = Mouse.current;
+            return (kb != null && kb.anyKey.wasPressedThisFrame) || (ms != null && ms.leftButton.wasPressedThisFrame);
+        }
+
+        /// <summary>The loader's planet (centre and radius in GUI pixels; the same in LoaderGUI and the tick).</summary>
+        static void ProtoLayout(out float cx, out float cy, out float r)
+        {
+            float W = Screen.width, H = Screen.height;
+            r = Mathf.Min(H * 0.27f, W * 0.27f); cx = W * 0.5f; cy = H * 0.4f;
+        }
+
         void Update()
         {
+            EvoDisplay.Tick();                          // F11: fullscreen / window
             SettleLive();
+            if (proto != null)
+            {
+                if (loading || revealStart >= 0f) { ProtoLayout(out _, out _, out float pr); proto.Tick(forming?.sketch, pr * 1.25f); }
+                else { proto.Dispose(); proto = null; }               // the world is in: the loader's planet is done with
+            }
             if (logMemory && Time.realtimeSinceStartup >= nextMemLog) { nextMemLog = Time.realtimeSinceStartup + 60f; LogMemory(); }
             if (data == null || !ready) return;
             var kb = Keyboard.current;
@@ -635,7 +714,7 @@ namespace EvolutionReplay
                 if (!ctl && kb.cKey.wasPressedThisFrame) { rig.cinematic = !rig.cinematic; if (rig.cinematic) story.Stop(); }
                 if (!ctl && kb.vKey.wasPressedThisFrame) ToggleStory();
                 if (!ctl) SpeciesTimelineKeys(kb);
-                if (!choosing && !creatorOpen && (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)) { if (ctl) LetGo("You let go"); else TakeOver(); }
+                if (!choosing && !creatorOpen && !EvoDisplay.AltHeld && (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)) { if (ctl) LetGo("You let go"); else TakeOver(); }
                 bool typing = journalOpen && nameEditing;                    // keys go to the name field
                 if (ctl && !choosing && !typing && !creatorKey && !creatorOpen && kb.escapeKey.wasPressedThisFrame) { if (journalOpen) ToggleJournal(); else LetGo("You let go"); }
                 if (ctl && !choosing && !typing && !creatorOpen && kb.jKey.wasPressedThisFrame) ToggleJournal();
@@ -763,6 +842,13 @@ namespace EvolutionReplay
             }
             if (draw) world.nests?.Draw(tick, cam.transform.position);
             ambient?.Draw(rig.target, Vector3.Distance(cam.transform.position, rig.target), tick, draw);
+            if (ambientSound && Application.isPlaying && !Application.isBatchMode)
+            {
+                soundscape ??= new EvoSoundscape();
+                soundscape.volume = ambientVolume;
+                soundscape.Update(data, world, rig.target, cam.transform.position, tick, dt);
+            }
+            else if (soundscape != null) { soundscape.Dispose(); soundscape = null; }
             if (draw && markerMat != null) possess.DrawMarker(markerMat, cam.transform.position, dt);
             tilt.FocusOn(rig.target);
             lighting.nightBrightness = nightBrightness;
@@ -779,6 +865,7 @@ namespace EvolutionReplay
                 ? new EvoCreatures.PlayerEat { id = possess.id, plant = possess.EatPlant, serial = possess.EatSerial, t = possess.Eating ? possess.EatT01 : -1f }
                 : new EvoCreatures.PlayerEat { id = -1, plant = -1, t = -1f };
             creatures.idleLife = idleLife;
+            creatures.voices = creatureVoices; creatures.voiceVolume = creatureVoiceVolume;
             creatureWatch.Restart();
             creatures.Draw(animals, rig.target, tick, dTicks, dt, cam, draw);
             creatureWatch.Stop();
@@ -1231,6 +1318,7 @@ namespace EvolutionReplay
             ("P  ·  [ ]", "pause / play  ·  game speed"),
             ("Enter / Esc", "let go of the animal"),
             ("mouse", "drag to look around  ·  scroll to zoom"),
+            ("F11", "fullscreen / window"),
         };
 
         /// <summary>Play mode, paused (P): the controls, and what the markers mean.</summary>
@@ -1431,6 +1519,8 @@ namespace EvolutionReplay
             float W = Screen.width, H = Screen.height, now = Time.realtimeSinceStartup;
             var back = new Color(0.04f, 0.05f, 0.08f, 1f);
             float r = Mathf.Min(H * 0.13f, 110f), cx = W * 0.5f, cy = H * 0.4f;
+            bool planet = proto != null && proto.Texture != null;
+            if (planet) ProtoLayout(out cx, out cy, out r);
             if (reveal > 0f)
             {
                 float pop = reveal < 0.25f ? Mathf.Sin(reveal / 0.25f * Mathf.PI) * 0.18f : 0f;          // the springy swell
@@ -1441,7 +1531,8 @@ namespace EvolutionReplay
                 if (Event.current.type == EventType.Repaint)
                 {
                     DrawIris(cx, cy, hole, diag + 10f, back);
-                    DrawGlobe(cx, cy, r * (1f + pop) * (1f + 2.5f * open), now * 0.5f, 1f - open);
+                    if (planet) proto.DrawGUI(cx, cy, r * (1f + pop) * (1f + 2.5f * open), 1f - open);
+                    else DrawGlobe(cx, cy, r * (1f + pop) * (1f + 2.5f * open), now * 0.5f, 1f - open);
                 }
                 GUI.color = new Color(1, 1, 1, 1f - Mathf.Clamp01(reveal / 0.2f));
                 var tStyle = new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = EvoUI.Paper } };
@@ -1453,10 +1544,11 @@ namespace EvolutionReplay
             if (Event.current.type == EventType.Repaint)
             {
                 DrawStarfield(W, H, Mathf.Clamp(H / 1080f, 0.6f, 2.5f), now, 0.8f);         // the menu's stars carry on behind the loader
-                DrawGlobe(cx, cy, r, now * 0.5f);
+                if (planet) proto.DrawGUI(cx, cy, r);                                     // the world itself, forming
+                else DrawGlobe(cx, cy, r, now * 0.5f);
             }
             var title = new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = EvoUI.Paper } };
-            GUI.Label(new Rect(0, cy + r + 22, W, 32), live ? "Making a new world" : "Opening the run", title);
+            GUI.Label(new Rect(0, cy + r + 22, W, 32), planet ? proto.Caption : live ? "Making a new world" : "Opening the run", title);
             // progress: steps done of about how many a start takes
             int total = live ? LiveSteps : ReplaySteps;
             float frac = Mathf.Clamp01(loadLog.Count / (float)total);
@@ -1470,7 +1562,7 @@ namespace EvolutionReplay
             GUI.Label(new Rect(0, cy + r + 100, W, 18), $"{now - phaseStart:0.0}s  ·  {now - loadStart:0}s in all", small);
             // the steps before, newest first, fading
             float y = cy + r + 130;
-            for (int q = loadLog.Count - 1, k = 0; q >= 0 && k < 6; q--, k++)
+            for (int q = loadLog.Count - 1, k = 0; q >= 0 && k < (planet ? 3 : 6); q--, k++)
             {
                 var st = new GUIStyle(small) { normal = { textColor = new Color(1, 1, 1, 0.45f - 0.06f * k) } };
                 GUI.Label(new Rect(0, y, W, 18), $"{loadLog[q].text}  ·  {loadLog[q].secs:0.0}s", st);

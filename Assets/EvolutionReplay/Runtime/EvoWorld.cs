@@ -114,26 +114,54 @@ namespace EvolutionReplay
         public EvoNests nests;                  // nests and eggs (planet runs with nests.bin)
         public EvoParts parts;                  // authored parts (Resources/EvoModels) the plants and ground cover are built from
 
-        public void Build(Material ground, Material plantMat, Material water, float tick = 0, Material river = null)
+        /// <summary>The slow part of Build, safe on a worker thread (no Unity objects): the ground, water and river
+        /// arrays and the shore's pixels for the water as it is at this tick. Hand the result to Build.</summary>
+        public WaterBuild Prepare(float tick)
         {
             gn = Mathf.Max(8, Mathf.RoundToInt(W / TargetFacet));
             gstep = W / gn;
-            builtFrame = data.WaterFrameAt(tick);
-            builtSd = data.WaterFrame(builtFrame);
-            builtSurf = Planet ? data.WaterSurfFrame(builtFrame) : null;
-            builtStill = Planet ? data.StillFrame(builtFrame) : null;
-            builtRivers = Planet ? MakeRiverIndex(builtFrame) : null;
+            return MakeWaterBuild(data.WaterFrameAt(tick));
+        }
+
+        WaterBuild MakeWaterBuild(int frame)
+        {
+            var b = new WaterBuild { frame = frame, sd = data.WaterFrame(frame) };
+            if (Planet)
+            {
+                b.surf = data.WaterSurfFrame(frame);
+                b.still = data.StillFrame(frame);
+                b.rivers = MakeRiverIndex(frame);
+                b.shore = ShorePixels(b.still ?? b.sd, b.rivers);
+                b.grid = BuildGridP(b.sd, b.surf, b.still, b.rivers);
+                b.terrain = TerrainArraysP(b.grid, b.still, b.rivers);
+                b.water = WaterArraysP(b.sd, b.surf, b.still, b.rivers, b.grid);
+                b.riverArrays = b.rivers != null ? RiverArraysP(b.rivers, b.still) : null;
+            }
+            else
+            {
+                b.grid = BuildGrid(b.sd);
+                b.terrain = TerrainArrays(b.grid);
+                b.water = WaterArrays(b.sd);
+            }
+            return b;
+        }
+
+        /// <summary>Make the world's meshes and objects (main thread). prepared: from Prepare (on a worker, so this is
+        /// quick); null works it out here.</summary>
+        public void Build(Material ground, Material plantMat, Material water, float tick = 0, Material river = null, WaterBuild prepared = null)
+        {
+            var r = prepared ?? Prepare(tick);
+            builtFrame = r.frame; builtSd = r.sd; builtSurf = r.surf; builtStill = r.still; builtRivers = r.rivers; grid = r.grid;
             data.waterSd = builtSd; data.waterFrame = builtFrame;
-            if (Planet) UploadShore(builtStill ?? builtSd, builtRivers);
-            grid = Planet ? BuildGridP(builtSd, builtSurf, builtStill, builtRivers) : BuildGrid(builtSd);
+            if (Planet) UploadShore(r.shore);
             terrainMesh = new Mesh { name = "Evo Terrain (low poly)", indexFormat = IndexFormat.UInt32 };
             waterMesh = new Mesh { name = "Evo Water", indexFormat = IndexFormat.UInt32 };
-            (Planet ? TerrainArraysP(grid, builtStill, builtRivers) : TerrainArrays(grid)).Apply(terrainMesh, true);
-            (Planet ? WaterArraysP(builtSd, builtSurf, builtStill, builtRivers, grid) : WaterArrays(builtSd)).Apply(waterMesh, false);
+            r.terrain.Apply(terrainMesh, true);
+            r.water.Apply(waterMesh, false);
             if (builtRivers != null)
             {
                 riverMesh = new Mesh { name = "Evo Rivers", indexFormat = IndexFormat.UInt32 };
-                RiverArraysP(builtRivers, builtStill).Apply(riverMesh, true);
+                r.riverArrays.Apply(riverMesh, true);
                 if (river == null)
                 {
                     var rs = Shader.Find("Evolution/River");
@@ -168,10 +196,11 @@ namespace EvolutionReplay
         }
 
         // ------------------------------------------------------------ moving water
-        sealed class WaterBuild
+        public sealed class WaterBuild
         {
             public int frame;
             public float[] sd, surf, still, grid;
+            public ushort[] shore;
             public RiverIndex rivers;
             public MeshArrays terrain, water, riverArrays;
         }
@@ -188,7 +217,7 @@ namespace EvolutionReplay
                 grid = r.grid; builtSd = r.sd; builtSurf = r.surf; builtFrame = r.frame;
                 builtStill = r.still; builtRivers = r.rivers;
                 data.waterSd = r.sd; data.waterFrame = r.frame;
-                if (Planet) UploadShore(builtStill ?? builtSd, builtRivers);
+                if (Planet) UploadShore(r.shore);
                 r.terrain.Apply(terrainMesh, true);
                 r.water.Apply(waterMesh, false);
                 if (riverMesh != null && r.riverArrays != null) r.riverArrays.Apply(riverMesh, true);
@@ -196,27 +225,7 @@ namespace EvolutionReplay
             int want = data.WaterFrameAt(tick);
             if (want != builtFrame && pending == null)
             {
-                pending = System.Threading.Tasks.Task.Run(() =>
-                {
-                    var b = new WaterBuild { frame = want, sd = data.WaterFrame(want) };
-                    if (Planet)
-                    {
-                        b.surf = data.WaterSurfFrame(want);
-                        b.still = data.StillFrame(want);
-                        b.rivers = MakeRiverIndex(want);
-                        b.grid = BuildGridP(b.sd, b.surf, b.still, b.rivers);
-                        b.terrain = TerrainArraysP(b.grid, b.still, b.rivers);
-                        b.water = WaterArraysP(b.sd, b.surf, b.still, b.rivers, b.grid);
-                        b.riverArrays = b.rivers != null ? RiverArraysP(b.rivers, b.still) : null;
-                    }
-                    else
-                    {
-                        b.grid = BuildGrid(b.sd);
-                        b.terrain = TerrainArrays(b.grid);
-                        b.water = WaterArrays(b.sd);
-                    }
-                    return b;
-                });
+                pending = System.Threading.Tasks.Task.Run(() => MakeWaterBuild(want));      // (the shore's pixels too: only its upload waits for the swap)
                 if (wait) UpdateWater(tick, true);
             }
         }

@@ -723,7 +723,7 @@ namespace EvolutionReplay
             if (kb.digit2Key.wasPressedThisFrame && choices.Count > 1) choice = 1;
             if (kb.digit3Key.wasPressedThisFrame && choices.Count > 2) choice = 2;
             if (kb.escapeKey.wasPressedThisFrame && chooseAlive) { choosing = false; notice = "You stay as you are"; return; }
-            if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame) Choose(run, data, choice);
+            if (!EvoDisplay.AltHeld && (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame)) Choose(run, data, choice);
         }
 
         /// <summary>Become the chosen one (from the chooser's cards or the keys).</summary>
