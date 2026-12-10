@@ -9,13 +9,15 @@ namespace EvolutionReplay
     public sealed partial class EvoReplayDirector
     {
         const int SurvWindow = 2000, SurvWindows = 15;
-        static readonly string[] CauseNames = { "", "starved", "old age", "killed", "thirst", "heat / cold", "poison" };
+        // (SimRun's CAUSE_*: 7 is a body remade in the den, not a death, and isn't shown)
+        static readonly string[] CauseNames = { "", "starved", "old age", "killed", "thirst", "heat / cold", "poison", "", "fire" };
         static readonly Color[] CauseCols =
         {
             Color.clear, new Color(0.85f, 0.62f, 0.25f), new Color(0.55f, 0.78f, 0.55f), new Color(0.86f, 0.28f, 0.25f),
             new Color(0.35f, 0.62f, 0.9f), new Color(0.75f, 0.6f, 0.9f), new Color(0.62f, 0.4f, 0.75f),
+            Color.clear, EvoPalette.Get(16),
         };
-        const int NCause = 7;
+        const int NCause = 9;
 
         int journalTab;                 // 0 pillars, 1 survival, 2 species (the timeline)
         float survAt = -1f; int survSp = -2;
@@ -64,7 +66,7 @@ namespace EvolutionReplay
                 int w = SurvWindows - 1 - (end - t) / SurvWindow;
                 if (w < 0 || w >= SurvWindows) continue;
                 int c = data.cause != null && id < data.cause.Length ? data.cause[id] : 0;
-                if (c <= 0 || c >= NCause) continue;
+                if (c <= 0 || c >= NCause || CauseNames[c].Length == 0) continue;
                 bool mine = data.SpeciesOf(id) == sp;
                 survWorld[w, c]++;
                 if (mine) survMine[w, c]++;
@@ -121,6 +123,7 @@ namespace EvolutionReplay
             float colW = (w - 150) / SurvWindows, rowH = 22;
             for (int c = 1; c < NCause; c++)
             {
+                if (CauseNames[c].Length == 0) continue;
                 EvoUI.Round(new Rect(x0, y + 5, 10, 10), CauseCols[c], 5f);
                 GUI.Label(new Rect(x0 + 16, y, 130, rowH), CauseNames[c], body);
                 for (int q = 0; q < SurvWindows; q++)

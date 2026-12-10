@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Lifespan: a lined hourglass with the sand run down into its lower bulb (no disc: the HUD draws the badge behind it) -->
+  <path d="M25 44 L32 36 L39 44 Z" fill="#e6904e" stroke="#e6904e" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M19 13 H45 M19 51 H45 M23 13 C23 25 31 28 31 32 C31 36 23 39 23 51 M41 13 C41 25 33 28 33 32 C33 36 41 39 41 51" fill="none" stroke="#625565" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

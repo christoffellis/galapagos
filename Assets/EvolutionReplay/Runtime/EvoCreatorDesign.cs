@@ -4,23 +4,23 @@ using UnityEngine;
 
 namespace EvolutionReplay
 {
-    /// <summary>Live play: the player's design for their young, made in the den's creator (EvoReplayDirector.Creator).
-    /// It never changes the living body: it is a set of changes to the limb chains of whoever you are now (the base), and
-    /// every young you have from then on is born with those changes added to its own inherited (and mutated) chains, so the
-    /// sim's random variation still runs on top. Each limb pays for its changes from its own level (EvoLimbLevels), by how
-    /// far it moves from the base: a little longer is cheap, a new kind of tip or a limb moved across the body is dear.
-    /// Points are only spent once a young is born with the change; a design whose maker dies first costs nothing.</summary>
+    /// <summary>Live play: the player's design, made in the den's creator (EvoReplayDirector.Creator): a set of changes to
+    /// the limb chains of whoever you are now (the base). When the creator closes on a changed design it is paid for and
+    /// you are remade in it at once (EvoPossession.Remake): the old body dies, a new one built to the design takes its
+    /// place, and the design starts over from that body, whose young inherit it (with the sim's random variation on top).
+    /// Each limb pays for its changes from its own level (EvoLimbLevels), by how far its stats move from the base: a little
+    /// longer is cheap, a new kind of tip is dear. Only what changes what the body can do costs: the shape (bends, the
+    /// spine: CreatureBlueprint) is free, and moving a limb's root costs only as far as it changes the limb's role (a leg
+    /// becoming more of an arm, a forelimb that can dig), never for where on the body it sits.
+    /// (ApplyTo: the older path, a design handed to the maker's newborns and paid at the first, for a design left unmade.)</summary>
     public sealed class EvoCreatorDesign
     {
         // ---- pricing (points), one place for tuning
         public const double P_LEN = 6.0;    // per LEN_MAX of total segment length changed
         public const double P_RAD = 6.0;    // per RAD_MAX of total segment radius changed
-        public const double P_MOVE = 3.0;   // per unit of u (rump..head) or th (belly..back) moved
+        public const double P_MOVE = 3.0;   // per unit of role weight a moved root shifts (RoleShift: leg/tail/head/arm, the digging forelimb)
         public const double P_TIP = 4.0;    // per unit of tip values changed (sum over the five)
         public const double P_SEG = 2.0;    // per segment added or taken away
-        public const double P_BEND = 1.5;   // per radian a segment is turned (looks only: CreatureBlueprint)
-        public const double P_SPINE = 3.0;  // per unit (body scale) the spine's control points move, summed (over the falloff: SpineCost)
-        public const double P_GIRTH = 3.0;  // per unit of girth change at the spine's control points, summed
         public const double MIN_MUL = 0.5, MAX_MUL = 1.6;      // how far one design can scale a limb
 
         /// <summary>One limb's change: segments added (+) or dropped (-), length and thickness scale (whole limb, and each
@@ -126,30 +126,17 @@ namespace EvolutionReplay
 
         readonly double[] tmp = new double[SimKernel.NG];
 
-        /// <summary>The price of limb c's edit and its turns in the shape sh (points, rounded up; 0 if nothing changed).</summary>
-        public int Cost(int c, in Edit e, CreatureBlueprint sh)
+        /// <summary>The price of limb c's edit (points, rounded up; 0 if nothing changed). Only its genes' effect on what
+        /// it can do: the shape sh (its bends) is free, creativity costs nothing.</summary>
+        public int Cost(int c, in Edit e, CreatureBlueprint sh = null)
         {
             if (!Present(c)) return 0;
             double p = GenePrice(c, e);
-            if (sh != null)
-                for (int s = 0; s < LimbChains.MAXS; s++)
-                    p += P_BEND * Quaternion.Angle(sh.bend[CreatureBlueprint.I(c, s)], baseShape.bend[CreatureBlueprint.I(c, s)]) * Mathf.Deg2Rad;
             return p < 0.02 ? 0 : (int)Math.Ceiling(p - 1e-6);
         }
 
-        /// <summary>The price of a spine shape (points: shared by all the limbs' spare points).</summary>
-        public int SpineCost(CreatureBlueprint sh)
-        {
-            if (sh == null) return 0;
-            double p = 0;
-            for (int k = 0; k < CreatureBlueprint.SpineK; k++)
-            {
-                Vector3 a = sh.spine[k], b = baseShape.spine[k];
-                p += P_SPINE * new Vector2(a.x - b.x, a.y - b.y).magnitude + P_GIRTH * Math.Abs(a.z - b.z);
-            }
-            p /= CreatureBlueprint.SpineSpreadSum;     // a drag carries its neighbours along: it costs what one point's move did
-            return p < 0.05 ? 0 : (int)Math.Ceiling(p - 1e-6);
-        }
+        /// <summary>The price of a spine shape: nothing (looks only). Kept so a design paid for before still settles.</summary>
+        public int SpineCost(CreatureBlueprint sh) => 0;
 
         public int SpineOwed => Math.Max(0, SpineCost(shape) - paidSpine);
 
@@ -166,10 +153,31 @@ namespace EvolutionReplay
                 p += P_LEN * Math.Abs(tmp[o + LimbChains.LEN + s] - baseRow[o + LimbChains.LEN + s]) / LimbChains.LEN_MAX;
                 p += P_RAD * Math.Abs(tmp[o + LimbChains.RAD + s] - baseRow[o + LimbChains.RAD + s]) / LimbChains.RAD_MAX;
             }
-            p += P_MOVE * (Math.Abs(tmp[o + LimbChains.U] - baseRow[o + LimbChains.U]) + Math.Abs(tmp[o + LimbChains.TH] - baseRow[o + LimbChains.TH]));
+            p += P_MOVE * RoleShift(c, tmp);
             for (int t = 0; t < 5; t++) p += P_TIP * Math.Abs(tmp[o + LimbChains.GRIP + t] - baseRow[o + LimbChains.GRIP + t]);
             p += P_SEG * Math.Abs(tmp[o + LimbChains.N] - baseRow[o + LimbChains.N]);
             return p;
+        }
+
+        /// <summary>How far a moved root changes what the limb is for, as the sim reads it (LimbChains.Measure): its role
+        /// weights (leg, tail, head, arm) and the forelimb's digging and reach band (SimKernel derived stats: u past 0.6).
+        /// A root slid anywhere within its role costs nothing. Measured with the moved limb's own lengths, against the
+        /// same lengths at the old socket, so a longer leg isn't charged twice.</summary>
+        unsafe double RoleShift(int c, double[] row)
+        {
+            int o = LimbChains.Off(c);
+            double u0 = baseRow[o + LimbChains.U], th0 = baseRow[o + LimbChains.TH];
+            if (Math.Abs(row[o + LimbChains.U] - u0) < 1e-6 && Math.Abs(row[o + LimbChains.TH] - th0) < 1e-6) return 0;
+            double size = SimTables.G.TryGetValue("size", out int si) ? row[si] : 1.0;
+            LimbChains.Geom a, b;
+            fixed (double* p = row) a = LimbChains.Measure(p + o, size);
+            double u1 = row[o + LimbChains.U], th1 = row[o + LimbChains.TH];
+            row[o + LimbChains.U] = u0; row[o + LimbChains.TH] = th0;
+            fixed (double* p = row) b = LimbChains.Measure(p + o, size);
+            row[o + LimbChains.U] = u1; row[o + LimbChains.TH] = th1;
+            static double Dig(in LimbChains.Geom g) => Clamp((g.u - 0.6) / 0.15, 0, 1);
+            return Math.Abs(a.legW - b.legW) + Math.Abs(a.tailW - b.tailW) + Math.Abs(a.headW - b.headW) + Math.Abs(a.armW - b.armW)
+                 + Math.Abs(Dig(a) - Dig(b));
         }
 
         /// <summary>What limb c's current edit still owes (beyond what was already paid for this design).</summary>
@@ -182,9 +190,9 @@ namespace EvolutionReplay
 
         /// <summary>A newborn (slot) of the design's maker: add the design's changes to its own chains. Returns true if
         /// it changed anything (the caller pays what's owed on the first one).</summary>
-        public bool ApplyTo(ref SimKernel k, int slot)
+        public bool ApplyTo(ref SimKernel k, int slot, bool parentChecked = false)
         {
-            if (parentId < 0 || k.parent[slot] != parentId || !AnyChange) return false;
+            if (parentId < 0 || (!parentChecked && k.parent[slot] != parentId) || !AnyChange) return false;
             if (ShapeChanged) { born++; ApplyGenes(ref k, slot); return true; }
             bool any = ApplyGenes(ref k, slot);
             if (any) born++;

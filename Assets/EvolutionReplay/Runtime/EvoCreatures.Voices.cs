@@ -51,7 +51,9 @@ namespace EvolutionReplay
         {
             voiceTick = tick;
             voicesLive = voices && submit && dtTicks > 0f && Application.isPlaying && !Application.isBatchMode && spVoice != null;
-            if (!voicesLive) return;
+            // the den studio: the world is paused (no idle calls) but the animal on the paper still answers your hand (Call)
+            bool studio = studioLife != null && voices && submit && Application.isPlaying && !Application.isBatchMode && spVoice != null;
+            if (!voicesLive && !studio) return;
             voice ??= new EvoVoices();
             voice.volume = voiceVolume;
             voice.Frame(cam);
@@ -91,6 +93,23 @@ namespace EvolutionReplay
             if (Rnd(pose) >= p * voiceChatter) return;
             var up = data.IsPlanet ? O.normalized : Vector3.up;
             voice.Say(a.id, g, ck, O + up * (0.5f * tr.S), tr.S, Young(a.id), Rnd(pose));
+        }
+
+        /// <summary>The den studio: the watched animal calls now (its own voice, from where it stands), even with the world
+        /// paused. False if its voice isn't made yet (Prewarm), it called too recently, or voices are off.</summary>
+        public bool Call(CallKind kind, float rnd01)
+        {
+            if (voice == null || spVoice == null || watchSlot < 0 || watchSlot >= spVoice.Length || watchFrame < Time.frameCount - 2) return false;
+            var pos = watchBody.MultiplyPoint3x4(new Vector3(0f, 0.5f, 0f));
+            return voice.Say(watchId, spVoice[watchSlot], kind, pos, watchS, Young(watchId), rnd01);
+        }
+
+        /// <summary>The den studio: start making the watched animal's calls (a few at a time), so its first answers aren't lost.</summary>
+        public void PrewarmCalls()
+        {
+            if (voice == null || spVoice == null || watchSlot < 0 || watchSlot >= spVoice.Length) return;
+            var g = spVoice[watchSlot];
+            voice.Prewarm(g, CallKind.Greet); voice.Prewarm(g, CallKind.Threat); voice.Prewarm(g, CallKind.Rest); voice.Prewarm(g, CallKind.Song);
         }
 
         void DisposeVoices()

@@ -624,7 +624,7 @@ namespace EvolutionReplay
             public NativeList<int> outOwn, outTris;
             public NativeList<float> joinW;
             public NativeList<Color32> colours;
-            public NativeList<float4> skinUV;
+            public NativeList<float4> skinUV, surfUV;
 
             public void Execute()
             {
@@ -646,6 +646,7 @@ namespace EvolutionReplay
                 joinN.Resize(verts.Length, NativeArrayOptions.ClearMemory);
                 joinW.Resize(verts.Length, NativeArrayOptions.ClearMemory);
                 skinUV.Resize(verts.Length, NativeArrayOptions.ClearMemory);
+                surfUV.Resize(verts.Length, NativeArrayOptions.ClearMemory);
                 remap.Dispose();
             }
         }
@@ -818,9 +819,9 @@ namespace EvolutionReplay
         /// <summary>Linear colour (xyz) and glow (w) of the surface at p, with the same patterns as mesh.py.
         /// ownIdx: the primitive the vertex belongs to (-1 if unknown), so skin beside an eye stays skin.</summary>
         static float4 Surface(in NativeArray<float> P, int nPrim, float3 p, float3 n, int ownIdx, float sc, float spotAmt, float3 spotCol, float seed)
-            => Surface(P, nPrim, p, n, ownIdx, sc, spotAmt, spotCol, seed, out _);
+            => Surface(P, nPrim, p, n, ownIdx, sc, spotAmt, spotCol, seed, out _, out _);
 
-        static float4 Surface(in NativeArray<float> P, int nPrim, float3 p, float3 n, int ownIdx, float sc, float spotAmt, float3 spotCol, float seed, out int patOut)
+        static float4 Surface(in NativeArray<float> P, int nPrim, float3 p, float3 n, int ownIdx, float sc, float spotAmt, float3 spotCol, float seed, out int patOut, out float specOut)
         {
             MapMat(P, nPrim, p, out float3 c, out float emit, out int pat, out int dom);
             if (ownIdx >= 0 && ownIdx < nPrim)
@@ -874,13 +875,14 @@ namespace EvolutionReplay
                 float sx = style > 0.5f && style < 1.5f ? 0.3f : style > 1.5f ? 1.45f : 1f;     // across
                 float sy = style > 0.5f && style < 1.5f ? 1.2f : style > 1.5f ? 0.38f : 1f;     // up and down
                 float pr = math.sqrt((pv / sx) * (pv / sx) + (pu / sy) * (pu / sy));
-                float iris = math.saturate((cs - 0.5f) * 45f);
-                float pupil = math.saturate((0.48f - pr) * 30f) * iris;
-                float limbal = math.saturate(1f - math.abs(cs - 0.53f) * 22f) * 0.55f;
+                // (the CG look: a clear ring of white round a smaller iris, so the eye reads at a distance)
+                float iris = math.saturate((cs - 0.7f) * 45f);
+                float pupil = math.saturate((0.36f - pr) * 30f) * iris;
+                float limbal = math.saturate(1f - math.abs(cs - 0.725f) * 22f) * 0.6f;
                 float3 irisCol = new float3(P[o + 22], P[o + 23], P[o + 24]);
                 float fib = 0.88f + 0.12f * math.sin(math.atan2(pu, pv) * 15f);
-                float3 irisC = math.lerp(irisCol * 1.12f, irisCol * 0.62f, math.saturate((cs - 0.62f) / 0.3f)) * fib;
-                c = math.lerp(new float3(0.86f, 0.84f, 0.78f), irisC, iris) * (1 - limbal);
+                float3 irisC = math.lerp(irisCol * 1.15f, irisCol * 0.6f, math.saturate((cs - 0.78f) / 0.2f)) * fib;
+                c = math.lerp(new float3(0.9f, 0.88f, 0.83f), irisC, iris) * (1 - limbal);
                 c = math.lerp(c, new float3(0.012f, 0.012f, 0.018f), pupil);
             }
             else if (pat == CreatureShape.PatLeaf)
@@ -896,6 +898,7 @@ namespace EvolutionReplay
                 c *= 1 - 0.35f * vein;
             }
             patOut = pat;
+            specOut = P[dom * Np + 25];
             return new float4(c, emit);
         }
 
@@ -915,6 +918,12 @@ namespace EvolutionReplay
             public int snapIters;
             public float4 skin;                              // skin texture mix (scales, fur, feathers, lizard)
             [NativeDisableParallelForRestriction] public NativeArray<float4> skinUV;
+            // the CG skin (Inspo/STYLE.md 11): x cavity (SDF ambient occlusion: 0 deep in a crease .. 1 open), y the
+            // primitive's spec (teeth, horn and claws are high), z its pattern; the spots are painted per pixel from
+            // the body's spot colour (UV3) instead of baked into the vertex colour here
+            [NativeDisableParallelForRestriction] public NativeArray<float4> surfUV;
+            public bool pixelSpots;
+            public int cavitySteps;
 
             public void Execute(int v)
             {
@@ -929,7 +938,24 @@ namespace EvolutionReplay
                 float w = v < joinW.Length ? joinW[v] : 0f;
                 float3 n = w > 0f ? joinN[v] : Normal(P, nPrim, p, h * 0.5f);
                 normals[v] = n;
-                float4 a = Surface(P, nPrim, p, n, v < own.Length ? own[v] : -1, sc, spotAmt, spotCol, seed, out int pat);
+                float sa = pixelSpots ? 0f : spotAmt;
+                float4 a = Surface(P, nPrim, p, n, v < own.Length ? own[v] : -1, sc, sa, spotCol, seed, out int pat, out float spec);
+                if (v < surfUV.Length)
+                {
+                    // cavity: how far the field closes in along the normal over a few steps out (soft creases where the
+                    // head meets the neck, legs meet the body, round the eyes and under the jaw); the neighbour group
+                    // (ctx) counts too, so the seams between groups darken as well
+                    float aoR = 0.32f * sc, occ = 0f;
+                    for (int k = 1; k <= cavitySteps; k++)
+                    {
+                        float hh = aoR * k / cavitySteps;
+                        float3 q = p + n * hh;
+                        float d = MapD(P, nPrim, q);
+                        if (nCtx > 0) d = math.min(d, MapD(ctx, nCtx, q));
+                        occ += math.max(0f, hh - d) / aoR / k * (5f / cavitySteps);
+                    }
+                    surfUV[v] = new float4(math.saturate(1f - 2.6f * occ), spec, pat, 0f);
+                }
                 // only skin gets the skin texture (not eyes, horns, teeth, shell, membranes or leaves)
                 if (v < skinUV.Length) skinUV[v] = pat == CreatureShape.PatSkin || pat == CreatureShape.PatWarn ? skin : float4.zero;
                 // linear -> sRGB for the vertex colour; alpha carries glow
@@ -937,7 +963,7 @@ namespace EvolutionReplay
                 float emit = a.w;
                 if (w > 0f && nCtx > 0)
                 {
-                    float4 b = Surface(ctx, nCtx, p, n, -1, sc, spotAmt, spotCol, seed);
+                    float4 b = Surface(ctx, nCtx, p, n, -1, sc, sa, spotCol, seed);
                     srgb = math.lerp(srgb, math.pow(math.saturate(b.xyz), 1f / 2.2f), w);
                 }
                 colours[v] = new Color32((byte)(srgb.x * 255f), (byte)(srgb.y * 255f), (byte)(srgb.z * 255f), (byte)(math.saturate(emit / 3f) * 255f));

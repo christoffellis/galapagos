@@ -60,6 +60,16 @@ namespace EvolutionReplay
             GL.End();
         }
 
+        /// <summary>A soft bead of light (a node on the body): a wide faint halo, a brighter middle, a hot core.</summary>
+        public static void Glow(Vector2 c, float r, Color col, float a = 1f)
+        {
+            if (a <= 0.003f) return;
+            Disc(c, r * 2.6f, new Color(col.r, col.g, col.b, 0.07f * a));
+            Disc(c, r * 1.7f, new Color(col.r, col.g, col.b, 0.16f * a));
+            Disc(c, r, new Color(col.r, col.g, col.b, 0.55f * a));
+            Disc(c, r * 0.55f, new Color(1f, 1f, 1f, 0.9f * a));
+        }
+
         /// <summary>A band of a circle from a0 to a1 degrees (counter-clockwise from +x), thickness th.</summary>
         public static void Arc(Vector2 c, float r, float th, float a0, float a1, Color col)
         {

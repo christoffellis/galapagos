@@ -42,6 +42,10 @@ namespace EvolutionReplay.Sim
         NativeArray<int> nRevStart, nRev;    // who reads each cell: the cells with it among their 8 neighbours (RelaxJob)
         public double[] E;                   // ground elevation per cell
         public double[] G;                   // uphill gradient, 3 per cell
+        // the volcanoes built into the land (SimRun.ShapeVolcanoes, once a planet): their vents, crater floors and rims
+        public int[] volcanoVents; public int[][] volcanoCrater, volcanoRim;
+        /// <summary>The gradient again, after E has been reshaped.</summary>
+        public void Regrade() => G = Gradient(E);
         public double[] acc; public int[] down;
         public bool[] ocean, island;
         public readonly List<Lake> lakes = new List<Lake>();

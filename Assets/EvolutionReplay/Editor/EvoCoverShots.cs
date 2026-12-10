@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -58,7 +58,7 @@ namespace EvolutionReplay.Editor
                 EvoCull.enabled = false;                    // the camera is placed after the rig: draw everything near
                 if (cfg.ContainsKey("fullSun")) dir.lighting.fullSun = S("fullSun", "1") == "1";
                 if (S("mode", "") == "candid") dir.tiltShift = S("tilt", "1") == "1";
-                var it = S("mode", "cover") == "scout" ? Scout(dir) : S("mode", "") == "candid" ? Candid(dir) : Cover(dir, shots);
+                var it = S("mode", "cover") == "scout" ? Scout(dir) : S("mode", "") == "candid" ? Candid(dir) : S("mode", "") == "grass" ? Grass(dir) : S("mode", "") == "items" ? Items(dir) : S("mode", "") == "trees" ? Trees(dir) : Cover(dir, shots);
                 void Tick()
                 {
                     try { if (it.MoveNext()) return; Debug.Log("[Cover] done"); }
@@ -76,7 +76,8 @@ namespace EvolutionReplay.Editor
         // ------------------------------------------------------------------ shared
         static void Render(Camera cam, int w, int h, string file)
         {
-            var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32) { antiAliasing = 8 };
+            // msaa=1: as the live view draws (the pipeline's MSAA setting), to judge aliasing; default 8 for finals
+            var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32) { antiAliasing = cfg != null ? (int)Fl("msaa", 8) : 8 };
             cam.targetTexture = rt; cam.aspect = w / (float)h;
             var req = new RenderPipeline.StandardRequest { destination = rt };
             if (RenderPipeline.SupportsRenderRequest(cam, req)) RenderPipeline.SubmitRenderRequest(cam, req);
@@ -204,6 +205,292 @@ namespace EvolutionReplay.Editor
                     yield return null;
                 }
             }
+        }
+
+        // ------------------------------------------------------------------ grass: the same ground, before and after a look change
+        /// <summary>mode=grass: four kinds of ground picked from the run (lush by water, open meadow, the dry belt, a wood's
+        /// edge; the same each time for the same run and tick) or given as spots=name@x,y,z;..., each shot from a few views
+        /// (views=label:sunYaw:sunEl:dist:camH:lookH:fov;...) under a set sun, so look changes compare like for like.</summary>
+        static System.Collections.IEnumerator Grass(EvoReplayDirector d)
+        {
+            var pl = d.data.planet; var cam = Camera.main;
+            float t = Fl("tick", 13500f);
+            d.tick = t; d.rig.LookAt(Vector3.forward * pl.R, 20f); d.Step(1f / 30f, 0f, false, false);
+            var spots = new List<(string name, Vector3 p, Vector3 look)>();
+            if (cfg.ContainsKey("spots"))
+                foreach (var sp in S("spots", "").Split(';'))
+                {
+                    var q = sp.Split('@'); var p = V3(q[1]).normalized * pl.R;
+                    EvoPlanet.Frame(p, out var east, out _, out _);
+                    spots.Add((q[0], p, east));
+                }
+            else spots = PickGrassSpots(d, t);
+            foreach (var s in spots) Debug.Log($"[Cover] grass spot {s.name}: {s.p.x.ToString(Inv)},{s.p.y.ToString(Inv)},{s.p.z.ToString(Inv)}");
+            string views = S("views", "eye_back:30:16:9:0.7:0.35:55;eye_side:115:34:9:0.7:0.35:55;play:140:42:16:7:0:50");
+            int w = (int)Fl("w", 1280), h = (int)Fl("h", 720);
+            string tag = S("tag", "");
+            Shader.SetGlobalFloat("_EvoGrassDebug", S("dbgWood", "0") == "1" ? 1f : 0f);
+            var plantClear = new List<(Vector3 p, float r2)>();
+            d.afterSample = animals => d.world.plants.clearings.AddRange(plantClear);
+            foreach (var s in spots)
+            {
+                // daytime there (the sky and its fill; the sun itself is set per view): the highest sun over the next day
+                float st = t, bestE = -2f;
+                for (float tt = t; tt < t + pl.day; tt += 1f) { float e = Vector3.Dot(s.p.normalized, pl.SunDir(tt)); if (e > bestE) { bestE = e; st = tt; } }
+                Debug.Log($"[Cover] grass spot {s.name}: noon tick {st:0} sun elev {bestE:0.00}");
+                foreach (var v in views.Split(';'))
+                {
+                    var q = v.Split(':');
+                    string label = q[0];
+                    float sunYaw = float.Parse(q[1], Inv), sunEl = float.Parse(q[2], Inv), dist = float.Parse(q[3], Inv);
+                    float camH = float.Parse(q[4], Inv), lookH = float.Parse(q[5], Inv), fov = float.Parse(q[6], Inv);
+                    var up = s.p.normalized;
+                    var look = Vector3.ProjectOnPlane(s.look, up).normalized;
+                    var F0 = Ground(d, s.p);
+                    var camPos = Ground(d, F0 - look * dist, camH);
+                    var lookAt = Ground(d, F0, lookH);
+                    var cover = d.world.cover;
+                    if (cover != null) { cover.sites.Clear(); cover.sites.Add((camPos, Fl("camClear", 0.5f))); cover.Invalidate(); }
+                    plantClear.Clear(); plantClear.Add((camPos, 2.5f * 2.5f));
+                    if (cover != null)
+                    {   // push=1: a path pressed through the grass in front of the camera (a curve of pushers, as something passing)
+                        cover.extraPushers.Clear();
+                        if (S("push", "0") == "1")
+                        {
+                            var right = Vector3.Cross(up, look).normalized;
+                            for (int k = 0; k < 7; k++)
+                            {
+                                float u = k / 6f;
+                                var pp = Ground(d, F0 - look * (dist * 0.55f) + look * (u * dist * 0.9f) + right * Mathf.Sin(u * 3f) * 1.6f);
+                                var travel = look * (dist * 0.9f) + right * Mathf.Cos(u * 3f) * 3f * 1.6f;   // the curve's tangent
+                                cover.extraPushers.Add((new Vector4(pp.x, pp.y, pp.z, k == 6 ? 1.1f : 0.8f), travel.normalized));
+                            }
+                        }
+                    }
+                    var sh = new Dictionary<string, string>(cfg) { ["sunYaw"] = q[1], ["sunEl"] = q[2] };
+                    for (int f = 0; f < 3; f++)
+                    {
+                        bool last = f == 2;
+                        d.tick = st + f * 0.1f;
+                        d.rig.LookAt(lookAt, dist); d.rig.followId = -1; d.rig.cinematic = false;
+                        d.Step(1f / 30f, 0.1f, false, last);
+                        Relight(d, look, up, sh);
+                        cam.fieldOfView = fov;
+                        cam.transform.SetPositionAndRotation(camPos, Quaternion.LookRotation(lookAt - camPos, up));
+                        d.lighting.dof.active = false;
+                        if (last)
+                        {
+                            Render(cam, w, h, Path.Combine(S("out", ""), $"{s.name}_{label}{tag}.png"));
+                            if (cover != null) Debug.Log($"[Cover] {s.name}_{label}: cover instances {cover.drawnInstances}, grass clumps near {cover.drawnGrassNear}, far {cover.drawnGrassFar}");
+                        }
+                        yield return null;
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ trees: a few of the tall plants near a spot, each framed
+        /// <summary>mode=trees: from above a spot (spot=x,y,z, default the lush test spot), the tall plants drawn round it;
+        /// up to n of them (spread over their heights, at least minH tall) are each shot whole from views
+        /// (label:sunYaw:sunEl:distK:camHk, the distance and camera height as shares of the plant's height; sunYaw is
+        /// measured from the view direction: 0 puts the sun behind the tree, 180 behind the camera). Logs "[Cover] tree file h r".</summary>
+        static System.Collections.IEnumerator Trees(EvoReplayDirector d)
+        {
+            var pl = d.data.planet; var cam = Camera.main; var plants = d.world.plants;
+            float t = Fl("tick", 13500f);
+            var P0 = Ground(d, V3(S("spot", "-118.4097,207.497,206.7514")).normalized * pl.R);
+            var up0 = P0.normalized;
+            float st = t, bestE = -2f;
+            for (float tt = t; tt < t + pl.day; tt += 1f) { float e = Vector3.Dot(up0, pl.SunDir(tt)); if (e > bestE) { bestE = e; st = tt; } }
+            d.tick = st; d.rig.LookAt(P0, 30f); d.rig.followId = -1;
+            for (int f = 0; f < 4; f++) { d.Step(1f / 30f, 0.1f, false, false); cam.transform.SetPositionAndRotation(P0 + up0 * 25f, Quaternion.LookRotation(-up0, Vector3.Cross(up0, Vector3.right))); yield return null; }
+            var all = new List<EvoPlants.FruitSpot>(plants.crowns);
+            all.RemoveAll(c => c.h < Fl("minH", 1.5f));
+            all.Sort((a, b) => a.h.CompareTo(b.h));
+            int n = Mathf.Min((int)Fl("n", 4), all.Count);
+            Debug.Log($"[Cover] trees: {all.Count} tall plants near the spot");
+            var pick = new List<EvoPlants.FruitSpot>();
+            for (int i = 0; i < n; i++) pick.Add(all[n <= 1 ? all.Count - 1 : Mathf.RoundToInt(i * (all.Count - 1f) / (n - 1f))]);
+            string views = S("views", "lit:200:35:2.2:0.35;backlit:15:16:2.2:0.3");
+            int w = (int)Fl("w", 1280), h = (int)Fl("h", 720);
+            var plantClear = new List<(Vector3 p, float r2)>();
+            d.afterSample = animals => d.world.plants.clearings.AddRange(plantClear);
+            for (int i = 0; i < pick.Count; i++)
+            {
+                var tr = pick[i]; var up = tr.up.normalized;
+                EvoPlanet.Frame(tr.p, out var east, out _, out _);
+                var look = Vector3.ProjectOnPlane(Quaternion.AngleAxis(i * 70f, up) * east, up).normalized;
+                foreach (var v in views.Split(';'))
+                {
+                    var q = v.Split(':');
+                    float dk = float.Parse(q[3], Inv), hk = float.Parse(q[4], Inv);
+                    float dist = Mathf.Max(4f, tr.h * dk);
+                    var camPos = Ground(d, tr.p - look * dist, tr.h * hk);
+                    var lookAt = tr.p + up * tr.h * 0.55f;
+                    var cover = d.world.cover;
+                    if (cover != null) { cover.sites.Clear(); cover.sites.Add((camPos, 0.6f)); cover.Invalidate(); }
+                    plantClear.Clear(); plantClear.Add((camPos, 2f * 2f));
+                    var sh = new Dictionary<string, string>(cfg) { ["sunYaw"] = q[1], ["sunEl"] = q[2] };
+                    for (int f = 0; f < 4; f++)
+                    {
+                        bool last = f == 3;
+                        d.tick = st + f * 0.1f;
+                        d.rig.LookAt(lookAt, dist); d.rig.followId = -1; d.rig.cinematic = false;
+                        d.Step(1f / 30f, 0.1f, false, last);
+                        Relight(d, look, up, sh);
+                        cam.fieldOfView = Fl("fov", 50f);
+                        cam.transform.SetPositionAndRotation(camPos, Quaternion.LookRotation(lookAt - camPos, up));
+                        d.lighting.dof.active = false;
+                        if (last)
+                        {
+                            string file = $"tree_{i:00}_{q[0]}{S("tag", "")}.png";
+                            Render(cam, w, h, Path.Combine(S("out", ""), file));
+                            Debug.Log($"[Cover] tree {file} h {tr.h:0.0} r {tr.r:0.0}");
+                        }
+                        yield return null;
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ items: every ground cover kind, in a row, in context
+        /// <summary>mode=items: every kind of ground cover (both variants where there are two) laid out in rows of `per` on
+        /// the ground at a spot (spot=x,y,z, default the lush test spot), each row shot from eye height in the lawn.
+        /// Logs each item's name and screen x ("[Cover] item ...") for labelling.</summary>
+        static System.Collections.IEnumerator Items(EvoReplayDirector d)
+        {
+            var pl = d.data.planet; var cam = Camera.main; var cover = d.world.cover;
+            float t = Fl("tick", 13500f);
+            d.tick = t; d.rig.LookAt(Vector3.forward * pl.R, 20f); d.Step(1f / 30f, 0f, false, false);
+            var P0 = V3(S("spot", "-118.4097,207.497,206.7514")).normalized * pl.R;
+            float st = t, bestE = -2f;
+            for (float tt = t; tt < t + pl.day; tt += 1f) { float e = Vector3.Dot(P0.normalized, pl.SunDir(tt)); if (e > bestE) { bestE = e; st = tt; } }
+            var items = new List<(int k, string name)>();
+            for (int k = 0; k < EvoGroundCover.KindNames.Length - 1; k++)
+            {
+                if (!cover.Showable(k)) continue;
+                if (cfg.ContainsKey("kinds") && System.Array.IndexOf(S("kinds", "").Split(','), EvoGroundCover.KindNames[k]) < 0) continue;
+                items.Add((k * 2, EvoGroundCover.KindNames[k]));
+                if (cover.HasVariant(k)) items.Add((k * 2 + 1, EvoGroundCover.KindNames[k] + " B"));
+            }
+            int per = (int)Fl("per", 6), w = (int)Fl("w", 1280), h = (int)Fl("h", 720);
+            float spacing = Fl("spacing", 0.9f), dist = Fl("dist", 2.6f), camH = Fl("camH", 0.75f);
+            EvoPlanet.Frame(P0, out var east, out _, out _);
+            var up = P0.normalized; var look = Vector3.ProjectOnPlane(east, up).normalized; var right = Vector3.Cross(up, look).normalized;
+            var sh = new Dictionary<string, string>(cfg) { ["sunYaw"] = S("sunYaw", "40"), ["sunEl"] = S("sunEl", "35") };
+            for (int r = 0; r * per < items.Count; r++)
+            {
+                var F0 = Ground(d, P0 + look * (r * 6f));
+                var camPos = Ground(d, F0 - look * dist, camH);
+                var lookAt = Ground(d, F0, 0.15f);
+                cover.sites.Clear(); cover.sites.Add((camPos, 0.4f));
+                if (Fl("stage", 0f) > 0f) cover.sites.Add((F0, Fl("stage", 0f)));   // stage=r: a bare patch round the row (nothing grows on it)
+                cover.Invalidate();
+                cover.showcase.Clear();
+                var row = new List<(Vector3 at, string name)>();
+                for (int i = 0; i < per && r * per + i < items.Count; i++)
+                {
+                    var it = items[r * per + i];
+                    var at = Ground(d, F0 + right * ((i - (per - 1) * 0.5f) * spacing), -0.02f);
+                    var q = EvoPlanet.FrameRotation(at) * Quaternion.Euler(0, 30f + 50f * i, 0);
+                    cover.showcase.Add((it.k, Matrix4x4.TRS(at, q, Vector3.one * Fl("size", 1f))));
+                    row.Add((at, it.name));
+                }
+                int nf = (int)Fl("frames", 3);                                  // more frames: let the cover rebuild round a stage
+                for (int f = 0; f < nf; f++)
+                {
+                    bool last = f == nf - 1;
+                    d.tick = st + f * 0.1f;
+                    d.rig.LookAt(lookAt, dist); d.rig.followId = -1; d.rig.cinematic = false;
+                    d.Step(1f / 30f, 0.1f, false, last);
+                    Relight(d, look, up, sh);
+                    cam.fieldOfView = Fl("fov", 50f);
+                    cam.transform.SetPositionAndRotation(camPos, Quaternion.LookRotation(lookAt - camPos, up));
+                    d.lighting.dof.active = false;
+                    if (last)
+                    {
+                        string file = Path.Combine(S("out", ""), $"items_{r:00}.png");
+                        Render(cam, w, h, file);
+                        foreach (var (at, name) in row)
+                        {
+                            var sp = cam.WorldToViewportPoint(at);
+                            Debug.Log($"[Cover] item items_{r:00}.png {(sp.x * w).ToString("0", Inv)} {name}");
+                        }
+                    }
+                    yield return null;
+                }
+            }
+            cover.showcase.Clear();
+        }
+
+        /// <summary>One spot of each kind of grassy ground, searched over the planet from a fixed seed (the same spots for
+        /// the same run and tick): lush (by water), meadow (open, far from water), dry (the hot belt), forest (a wood's
+        /// edge, looking in at the trees).</summary>
+        static List<(string, Vector3, Vector3)> PickGrassSpots(EvoReplayDirector d, float tick)
+        {
+            var data = d.data; var world = d.world; float R = world.BaseR;
+            var trees = new List<Vector3>();
+            for (int b = 0; b < data.bushes.Count; b++)
+            {
+                int kind = data.HasPlantGenes ? data.PlantAt(b, tick).kind : (int)data.bushes[b].z;
+                string kn = kind >= 0 && kind < data.bushKinds.Count ? data.bushKinds[kind] : "";
+                if (kn != "tree" && kn != "nut") continue;
+                data.BushAt(b, tick, out _, out _, out _, out bool dead, out _);
+                if (!dead) trees.Add(data.BushPosP(b, tick).normalized * R);
+            }
+            var best = new Dictionary<string, (float score, Vector3 p, Vector3 look)>();
+            var rng = new System.Random(7);
+            for (int k = 0; k < 40000; k++)
+            {
+                var dir = new Vector3((float)rng.NextDouble() * 2 - 1, (float)rng.NextDouble() * 2 - 1, (float)rng.NextDouble() * 2 - 1);
+                if (dir.sqrMagnitude > 1f || dir.sqrMagnitude < 0.01f) continue;
+                bool top = dir.normalized.y >= Fl("minUpY", 0.6f);          // the skybox is world-Y up: only near the top does it read as day
+                var p = dir.normalized * R;
+                var sp = world.SpotAt(p);
+                if (sp.wet || world.UnderRiver(p)) continue;
+                float T = EvoPlanet.MeanTemperature(p, sp.terrain);
+                world.GroundFields(p, out float dirt, out float sand, out float wd);
+                if (sand > 0.2f || sp.terrain > 8f) continue;
+                // the ground must be fairly level over the view (the camera stands 9..16 m back), with no river or water in
+                // it, and the same kind of ground all round (not one green cell in a patch of bare earth)
+                EvoPlanet.Frame(p, out var east, out var north, out _);
+                float rough = 0f, ringDirt = dirt; bool water = false, waterFar = false; var toWater = Vector3.zero;
+                for (int a = 0; a < 8; a++)
+                    foreach (float rr in new[] { 6f, 14f })
+                    {
+                        float ang = a * Mathf.PI / 4f;
+                        var q = (p + (east * Mathf.Cos(ang) + north * Mathf.Sin(ang)) * rr).normalized * R;
+                        var sq = world.SpotAt(q);
+                        if (sq.wet || world.UnderRiver(q)) { if (rr < 10f) water = true; else { waterFar = true; toWater += q - p; } continue; }
+                        if (rr < 10f) rough += Mathf.Abs(sq.terrain - sp.terrain) * 0.5f;
+                        world.GroundFields(q, out float qd, out float qs, out _);
+                        ringDirt = Mathf.Max(ringDirt, Mathf.Max(qd, qs) * (rr < 10f ? 1f : 0.6f));
+                    }
+                if (water || rough > 3f) continue;
+                dirt = ringDirt;
+                float nearT = 1e9f; Vector3 nearP = p; int wood = 0;
+                foreach (var tp in trees)
+                {
+                    float dd = (tp - p).sqrMagnitude;
+                    if (dd < nearT) { nearT = dd; nearP = tp; }
+                    if (dd < 18f * 18f) wood++;
+                }
+                nearT = Mathf.Sqrt(nearT);
+                var toTree = Vector3.ProjectOnPlane(nearP - p, p.normalized);
+                void Try(string name, float score, Vector3 look) { if (score > 0f && (!best.TryGetValue(name, out var b) || score > b.score)) best[name] = (score, p, look); }
+                float temperate = Mathf.Clamp01(1f - Mathf.Abs(T - 0.6f) / 0.25f), flat = 1f - rough / 3f;
+                // lush: by the water, looking out over the grass to it (the camera stands back from it, on land)
+                if (!top) { Try("dry", Mathf.Clamp01((T - 0.88f) * 8f) * (1 - dirt) * (nearT > 12f ? 1f : 0f) * flat * (waterFar ? 0f : 1f), east); continue; }
+                if (waterFar) { Try("lush", temperate * (1 - dirt) * (wd > -9f && wd < -6.5f ? 1f : 0f) * (nearT > 12f ? 1f : 0f) * flat, toWater.normalized); continue; }
+                Try("meadow", temperate * (1 - dirt) * (wd < -18f ? 1f : 0f) * (nearT > 14f ? 1f : 0f) * flat, east);
+                Try("dry", Mathf.Clamp01((T - 0.88f) * 8f) * (1 - dirt) * (nearT > 12f ? 1f : 0f) * flat, east);
+                Try("forest", temperate * (1 - dirt) * (nearT > 5f && nearT < 9f ? 1f : 0f) * Mathf.Min(1f, wood / 4f) * flat, toTree.normalized);
+            }
+            var list = new List<(string, Vector3, Vector3)>();
+            foreach (var n in new[] { "lush", "meadow", "dry", "forest" })
+                if (best.TryGetValue(n, out var b)) list.Add((n, b.p, b.look));
+                else Debug.LogWarning("[Cover] no " + n + " spot found");
+            return list;
         }
 
         // ------------------------------------------------------------------ candid: the run's own moments, the game's camera
@@ -665,7 +952,7 @@ namespace EvolutionReplay.Editor
             foreach (var fl in flockArr)
             {
                 var T = fl.GetType();
-                if ((bool)T.GetField("sea").GetValue(fl)) continue;
+                if ((bool)T.GetProperty("Sea").GetValue(fl)) continue;   // fish / jellies: only the gliders go in the sky
                 var p = (Vector3[])T.GetField("p").GetValue(fl); var v = (Vector3[])T.GetField("v").GetValue(fl);
                 var vis = (float[])T.GetField("vis").GetValue(fl); var ph = (float[])T.GetField("ph").GetValue(fl);
                 int n = Mathf.Min(count, p.Length);

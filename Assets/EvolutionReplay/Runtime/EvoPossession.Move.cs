@@ -22,15 +22,35 @@ namespace EvolutionReplay
         public void PreviewMarker(Vector3 groundU, float age) { markerAt = groundU; markerT = age; markerGone = -1f; previewing = true; }
         bool previewing;
 
-        public void MoveTo(Vector3 groundU, bool run)
+        public void MoveTo(Vector3 groundU, bool run, bool marker = true)
         {
             if (!Active) return;
             moveTo = groundU; moveRun = run;
             moveBest = float.MaxValue; moveStuckT = 0f;
-            markerAt = groundU; markerT = 0f; markerGone = -1f;
+            if (marker) { markerAt = groundU; markerT = 0f; markerGone = -1f; }
+            else { markerT = -1f; markerGone = -1f; }
         }
 
-        void EndMove() { if (moveTo.HasValue) markerGone = 0f; moveTo = null; }
+        void EndMove() { if (moveTo.HasValue && markerT >= 0f) markerGone = 0f; moveTo = null; }
+        public void CancelMove() => EndMove();
+
+        /// <summary>Put the animal you control at this point of the sim's sphere, heading toward `toward` (both sim space).
+        /// Call only between ticks.</summary>
+        public void Place(SimRun run, Vector3 at, Vector3 toward)
+        {
+            if (!AliveIn(run)) return;
+            ref var k = ref run.k;
+            int o = slot * 3;
+            double R = System.Math.Sqrt(k.pos[o] * k.pos[o] + k.pos[o + 1] * k.pos[o + 1] + k.pos[o + 2] * k.pos[o + 2]);
+            var n = at.normalized;
+            k.pos[o] = n.x * R; k.pos[o + 1] = n.y * R; k.pos[o + 2] = n.z * R;
+            var f = Vector3.ProjectOnPlane(toward - at, n).normalized;
+            k.hdir[o] = f.x; k.hdir[o + 1] = f.y; k.hdir[o + 2] = f.z;
+            k.last_spd[slot] = 0.0;
+            curTurn = curSpeed = 0;
+            BeforeTick(run);                         // drawn from here, not slid over from where it was
+        }
+
 
         /// <summary>The click target as steering: turn toward it, walk (or run), slow to turn and near the end. False when
         /// there's nowhere to go (then the keys are read as usual).</summary>

@@ -22,6 +22,8 @@ namespace EvolutionReplay
         public bool fullSun;
         /// <summary>Planet: how bright nights are (moonlight and the night sky's ambient). 1 = the default.</summary>
         public float nightBrightness = 1f;
+        /// <summary>Planet, with fullSun (shot tools): the sun straight under where we look instead (midnight).</summary>
+        public bool forceNight;
         public Light moon;
         /// <summary>How visible the stars should be (night, or out in space), and the sky's spin: set by ApplyPlanet.</summary>
         public float starVisibility, skySpin;
@@ -155,6 +157,7 @@ namespace EvolutionReplay
                 var toCam = Vector3.ProjectOnPlane(camPos - focusPoint, up);
                 var side = toCam.sqrMagnitude > 1e-6f ? toCam.normalized : Vector3.ProjectOnPlane(Vector3.forward, up).normalized;
                 sunDir = (up * 0.85f + side * 0.35f + Vector3.Cross(up, side) * 0.3f).normalized;
+                if (forceNight) sunDir = -sunDir;
             }
             float elev = Vector3.Dot(up, sunDir);                 // the sun's height in the sky where we look (-1..1)
             float light = Mathf.Max(0f, elev);
@@ -167,19 +170,20 @@ namespace EvolutionReplay
             // a thick atmosphere: the sky only gives way to space well above the cloud deck
             float space = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(planet.R * 0.3f, planet.R * 2.2f, altitude));
 
-            // nights: a brighter blue night sky and a moon opposite the sun
+            // nights: a blue night sky and a moon opposite the sun; dark (2026-12-08: about 60% darker than before), so
+            // night reads as night and the glowing fruit, luminous trees, fireflies and aurora carry it
             float nb = Mathf.Max(0f, nightBrightness);
-            Color skyDay = EvoPalette.Light(43, 0.82f), skyNight = EvoPalette.Light(45, 0.64f) * nb, skyDusk = EvoPalette.Light(62, 0.96f);
+            Color skyDay = EvoPalette.Light(43, 0.82f), skyNight = EvoPalette.Light(45, 0.27f) * nb, skyDusk = EvoPalette.Light(62, 0.96f);
             bool day = elev > -0.05f;
             moon.transform.rotation = Quaternion.LookRotation(sunDir);
-            moon.intensity = fullSun ? 0f : 0.5f * nb;
+            moon.intensity = fullSun && !forceNight ? 0f : 0.2f * nb;
             float night = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.12f, -0.12f, elev));
             float duskAmt = day ? (1f - Mathf.Clamp01(elev * 3f)) * 0.6f : 0f;
             Color skyCol = Color.Lerp(Color.Lerp(skyNight, skyDay, Mathf.Clamp01(light * 1.4f)), skyDusk, duskAmt);
             Color spaceAmb = EvoPalette.Light(44, 0.63f);
             skyCol = Color.Lerp(skyCol, spaceAmb, space);
-            Color groundCol = Color.Lerp(EvoPalette.Light(1, 0.50f) * nb, EvoPalette.Light(4, 0.64f), Mathf.Clamp01(light * 1.4f) * (1f - space));
-            starVisibility = fullSun ? space : Mathf.Max(night, space);
+            Color groundCol = Color.Lerp(EvoPalette.Light(1, 0.21f) * nb, EvoPalette.Light(4, 0.64f), Mathf.Clamp01(light * 1.4f) * (1f - space));
+            starVisibility = fullSun && !forceNight ? space : Mathf.Max(night, space);
             Shader.SetGlobalColor(SkyAmbient, skyCol * 0.75f);
             Shader.SetGlobalColor(GroundAmbient, groundCol * 0.6f);
             RenderSettings.ambientLight = skyCol * 0.5f;
@@ -189,7 +193,7 @@ namespace EvolutionReplay
             RenderSettings.fogColor = Color.Lerp(skyCol, Color.white, 0.12f) * (0.6f + 0.4f * light) * (1f - space);
             if (sky != null)
             {
-                sky.SetFloat("_Exposure", Mathf.Lerp(Mathf.Lerp(0.18f, 1.25f, Mathf.Clamp01(light * 1.3f)), 0.02f, space));
+                sky.SetFloat("_Exposure", Mathf.Lerp(Mathf.Lerp(0.07f, 1.25f, Mathf.Clamp01(light * 1.3f)), 0.02f, space));
                 sky.SetColor("_SkyTint", Color.Lerp(Color.Lerp(EvoPalette.Light(40, 1.01f), EvoPalette.Light(41, 1.08f), light), Color.black, space));   // a teal alien sky
                 sky.SetColor("_GroundColor", Color.Lerp(RenderSettings.fogColor, Color.black, space));
             }

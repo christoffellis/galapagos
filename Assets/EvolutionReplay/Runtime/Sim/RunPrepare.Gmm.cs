@@ -1,9 +1,12 @@
 // Species from genome clusters (runs with the mating signal): every GmmEvery ticks ("every few generations") each
 // species' living members are clustered (SpeciesGmm: normalised genomes -> top principal components -> Gaussian
-// mixtures of 1, 2 and 3 clusters, the best by BIC). A species splits in two only when
-//   - more than one cluster has won GmmPersist checks in a row (the same two clusters: their centres match up),
-//   - both halves are big enough (GmmMinFrac of the species and GmmMinSize animals), and
-//   - the two rarely mate: under GmmMaxCross of the matings among its members since the last check cross between them.
+// mixtures of 1, 2 and 3 clusters, the best by BIC). When more than one cluster wins, each cluster of the 2- and
+// 3-cluster fits against the rest is a possible split, and the one whose sides mate across least is the candidate
+// (clusters often follow variation the species still mates across freely). A species splits in two only when
+//   - the same candidate has stood GmmPersist checks in a row (its sides' centres match up),
+//   - both sides are big enough (GmmMinFrac of the species and GmmMinSize animals), and
+//   - the two rarely mate: the matings across since the last check are under GmmMaxCross of what random mating
+//     would give (2pq of the matings among its members).
 // The smaller half becomes a new species (its earliest-born member stands as its founder); everyone born afterwards
 // takes its parent's species. The starting animals form one root species per founding kind (their signal hue and diet).
 // A plant eater turned hunter (SimRun.Revive, converts.bin) founds a new species at once, branching from its old one;
@@ -21,7 +24,9 @@ namespace EvolutionReplay.Sim
     public static partial class RunPrepare
     {
         public const int GmmEvery = 2000, GmmPersist = 3, GmmMinSize = 40, GmmDims = 10, GmmMaxPoints = 2000, GmmMinMatings = 20;
-        public const double GmmMinFrac = 0.15, GmmMaxCross = 0.10, RootHue = 0.1;
+        // GmmMaxCross: the most matings across a split, as a share of what random mating would give; GmmMinExpect: the
+        // fewest matings across that random mating would give for the split to be judged at all
+        public const double GmmMinFrac = 0.15, GmmMaxCross = 0.30, GmmMinExpect = 8, RootHue = 0.1;
 
         internal sealed class Cand { public double[] a, b; public int streak; }
 
@@ -39,6 +44,9 @@ namespace EvolutionReplay.Sim
             public readonly Dictionary<int, Cand> cand = new Dictionary<int, Cand>();
             public readonly List<string> log = new List<string>();
         }
+
+        /// <summary>Debugging: told each species check that got as far as a candidate split (null: off).</summary>
+        public static Action<string> GmmTrace;
 
         static readonly Dictionary<string, GmmState> gmmCache = new Dictionary<string, GmmState>();
         static int[] usable;
@@ -222,51 +230,83 @@ namespace EvolutionReplay.Sim
                 var Z = SpeciesGmm.Pca(X, GmmDims, rng);
                 var best = SpeciesGmm.Best(Z, 3, rng, out var all);
                 if (best.k == 1) { st.cand.Remove(lab); continue; }
-                // the two-cluster fit is the candidate split: its halves' centres in genome space
-                var two = all[1];
-                int D = usable.Length;
-                var A = new double[D]; var B = new double[D]; int na = 0, nb = 0;
-                for (int i = 0; i < pts.Count; i++)
+                int n = ids.Count, D = usable.Length;
+                var V = new double[n][];
+                var at = new Dictionary<int, int>(n);
+                for (int i = 0; i < n; i++) { V[i] = Vec(L, L.Row(ids[i])); at[ids[i]] = i; }
+                // the matings since the last check between two members
+                var pa = new List<int>(); var pb = new List<int>();
+                for (int m = m0; m < m1; m++)
+                    if (at.TryGetValue(mat[m * 3 + 1], out int ia) && at.TryGetValue(mat[m * 3 + 2], out int ib)) { pa.Add(ia); pb.Add(ib); }
+                int tot = pa.Count;
+                // the candidate splits: each cluster of the 2- and 3-cluster fits against the rest of the species (members
+                // go to the nearest cluster centre in genome space). Clusters often follow some variation the species
+                // still mates across freely, so the candidate is the one whose sides mate across least, measured
+                // against random mating (which would give 2pq of the matings across). One that carries on last check's
+                // candidate (its sides' centres match up, either way round) and is still apart comes first, so two
+                // splits that are both real don't keep resetting each other's streak.
+                st.cand.TryGetValue(lab, out var prev);
+                int[] side = null; int nA = 0, nB = 0, cross = 0, fromK = 0; double ratio = double.MaxValue, sep = 0;
+                double[] A = null, B = null; bool cont = false;
+                for (int k = 2; k <= 3; k++)
                 {
-                    var t = two.label[i] == 0 ? A : B;
-                    for (int j = 0; j < D; j++) t[j] += X[i][j];
-                    if (two.label[i] == 0) na++; else nb++;
+                    var f = all[k - 1];
+                    var cen = new double[k][]; var cnt = new int[k];
+                    for (int q = 0; q < k; q++) cen[q] = new double[D];
+                    for (int i = 0; i < pts.Count; i++) { cnt[f.label[i]]++; for (int j = 0; j < D; j++) cen[f.label[i]][j] += X[i][j]; }
+                    if (Array.IndexOf(cnt, 0) >= 0) continue;
+                    for (int q = 0; q < k; q++) for (int j = 0; j < D; j++) cen[q][j] /= cnt[q];
+                    var near = new int[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        double bd = double.MaxValue;
+                        for (int q = 0; q < k; q++) { double d = Dist(V[i], cen[q]); if (d < bd) { bd = d; near[i] = q; } }
+                    }
+                    for (int g = 0; g < (k == 2 ? 1 : k); g++)
+                    {
+                        int a = 0; foreach (int q in near) if (q == g) a++;
+                        int sm = Math.Min(a, n - a);
+                        if (sm < GmmMinSize || sm < GmmMinFrac * n) continue;
+                        int x = 0; for (int m = 0; m < tot; m++) if ((near[pa[m]] == g) != (near[pb[m]] == g)) x++;
+                        double p = a / (double)n, expect = 2 * p * (1 - p) * tot;
+                        if (expect < GmmMinExpect) continue;                 // too few matings to tell
+                        double r = x / expect;
+                        // its sides' centres in genome space; does it carry on last check's candidate?
+                        var ca = new double[D]; var cb = new double[D];
+                        for (int i = 0; i < n; i++) { var t = near[i] == g ? ca : cb; for (int j = 0; j < D; j++) t[j] += V[i][j]; }
+                        for (int j = 0; j < D; j++) { ca[j] /= a; cb[j] /= n - a; }
+                        double s = Dist(ca, cb); bool cn = false;
+                        if (prev != null)
+                        {
+                            double same = Dist(ca, prev.a) + Dist(cb, prev.b), swap = Dist(ca, prev.b) + Dist(cb, prev.a);
+                            if (swap < same) { var tmp = ca; ca = cb; cb = tmp; same = swap; }
+                            cn = same < s && r < GmmMaxCross;
+                        }
+                        if (side != null && (cont && !cn || cont == cn && r >= ratio)) continue;
+                        ratio = r; cross = x; nA = a; nB = n - a; fromK = k; A = ca; B = cb; sep = s; cont = cn;
+                        side = new int[n]; for (int i = 0; i < n; i++) side[i] = near[i] == g ? 0 : 1;
+                    }
                 }
-                if (na == 0 || nb == 0) { st.cand.Remove(lab); continue; }
-                for (int j = 0; j < D; j++) { A[j] /= na; B[j] /= nb; }
-                // the same two clusters as last time? (match centres, either way round)
-                double sep = Dist(A, B);
-                if (st.cand.TryGetValue(lab, out var c))
+                if (side == null) { st.cand.Remove(lab); continue; }
+                // the same split as last time? (A and B are already matched to its sides)
+                var c = prev;
+                if (c != null)
                 {
-                    double same = Dist(A, c.a) + Dist(B, c.b), swap = Dist(A, c.b) + Dist(B, c.a);
-                    if (swap < same) { var tmp = A; A = B; B = tmp; same = swap; }
-                    c.streak = same < sep ? c.streak + 1 : 1;
+                    c.streak = Dist(A, c.a) + Dist(B, c.b) < sep ? c.streak + 1 : 1;
                     c.a = A; c.b = B;
                 }
                 else st.cand[lab] = c = new Cand { a = A, b = B, streak = 1 };
-                // every member to the nearer centre; sizes and cross-matings
-                var side = new Dictionary<int, int>(ids.Count);
-                int nA = 0, nB = 0;
-                foreach (int id in ids)
-                {
-                    var v = Vec(L, L.Row(id));
-                    int s = Dist(v, A) <= Dist(v, B) ? 0 : 1;
-                    side[id] = s; if (s == 0) nA++; else nB++;
-                }
-                int tot = 0, cross = 0;
-                for (int m = m0; m < m1; m++)
-                    if (side.TryGetValue(mat[m * 3 + 1], out int sa) && side.TryGetValue(mat[m * 3 + 2], out int sb)) { tot++; if (sa != sb) cross++; }
                 int small = Math.Min(nA, nB);
-                bool big = small >= GmmMinSize && small >= GmmMinFrac * ids.Count;
-                bool apart = tot >= GmmMinMatings && cross < GmmMaxCross * tot;
-                if (c.streak < GmmPersist || !big || !apart) continue;
-                // split: the smaller half is a new species
+                bool apart = ratio < GmmMaxCross;
+                GmmTrace?.Invoke($"t={T} sp {lab}: n {n} k {best.k} (split from k={fromK}) streak {c.streak} sides {nA}/{nB} sep {sep:0.000} cross {cross}/{tot} = {ratio:0.00} of random");
+                if (c.streak < GmmPersist || !apart) continue;
+                // split: the smaller side is a new species
                 int newSide = nA <= nB ? 0 : 1, first = int.MaxValue;
-                foreach (var kv2 in side) if (kv2.Value == newSide) first = Math.Min(first, kv2.Key);
+                for (int i = 0; i < n; i++) if (side[i] == newSide) first = Math.Min(first, ids[i]);
                 int newLab = NewLabel(st, first, lab, L, L.Row(first));
-                foreach (var kv2 in side) if (kv2.Value == newSide) { st.labelOf[kv2.Key] = newLab; st.members[lab]--; st.members[newLab]++; }
+                for (int i = 0; i < n; i++) if (side[i] == newSide) { st.labelOf[ids[i]] = newLab; st.members[lab]--; st.members[newLab]++; }
                 st.cand.Remove(lab);
-                st.log.Add($"t={T}: species {lab} split ({ids.Count} alive: {small} became species {newLab}; k={best.k} by BIC, {GmmPersist}+ checks, {cross}/{tot} matings across)");
+                st.log.Add($"t={T}: species {lab} split ({n} alive: {small} became species {newLab}; k={fromK} fit, {GmmPersist}+ checks, {cross}/{tot} matings across = {ratio:0.00} of random)");
             }
         }
     }

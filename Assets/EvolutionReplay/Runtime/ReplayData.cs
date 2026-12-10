@@ -84,6 +84,10 @@ namespace EvolutionReplay
         public const int Kill = 4, Ink = 5, Alarm = 6, Confused = 7, Pack = 8, Ambush = 9, Litter = 10;
         // nests: Hatch a = one of the hatchlings, b = nest type, extra = how many; Raid a = the raider, b = the parent, extra = nest type
         public const int Hatch = 15, Raid = 16;
+        // fire: Wildfire = a wildfire that took hold (p: its front, extra: cells burning); Eruption = a volcano erupts (p: its crater, extra: lava flows)
+        public const int Wildfire = 17, Eruption = 18;
+        /// <summary>A moment that happens at a place, with no animal to follow (plants, fire).</summary>
+        public bool IsPlace => IsPlant || type == Wildfire || type == Eruption;
         // plant moments: a = the plant's slot, b = how its seed got there, extra = latitude x 1000 / distance
         public const int PlantFrontier = 11, RiverSeed = 12, FarSeed = 13, PlantForm = 14;
         public bool IsPlant => type >= PlantFrontier && type <= PlantForm;
@@ -375,6 +379,7 @@ namespace EvolutionReplay
             }
             if (r.plantLives != null) r.LoadTrees(runDir);
             if (r.planet != null) r.LoadNests(runDir);
+            if (r.planet != null) r.fire = FireTrack.Load(runDir);
             var storyO = Get(world, "story");
             if (storyO != null)
             {

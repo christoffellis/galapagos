@@ -22,6 +22,8 @@ namespace EvolutionReplay
         int slot = -1;
         bool wantFly;
         public bool Active => id >= 0;
+        /// <summary>The keys do nothing (the game's opening is playing).</summary>
+        public bool frozen;
         public readonly List<string> notices = new List<string>();      // banners for the director (it drains them)
         public string notice { set { if (value != null) notices.Add(value); } }
 
@@ -29,11 +31,15 @@ namespace EvolutionReplay
         public readonly EvoJournal journal = new EvoJournal();
         public readonly EvoQuests quests = new EvoQuests();                 // the first steps, to the den and the creator
         public readonly EvoLimbLevels levels = new EvoLimbLevels();         // what use has taught each limb (the bloodline's)
-        public readonly EvoCreatorDesign design = new EvoCreatorDesign();   // your design for your young (the den creator)
+        public readonly EvoCreatorDesign design = new EvoCreatorDesign();   // your design (the den creator): you are remade in it
         SimRun hooked;                                                       // the run whose births we watch
-        // custom shapes (looks only, CreatureBlueprint) by animal id: your young get your design's in full; after that each
-        // young blends its parents' (your line weighing more) and drifts a little. Animals not listed have none.
+        // custom shapes (looks only, CreatureBlueprint) by animal id: the young you parent get yours exactly (your design's,
+        // if one is waiting); any other young blends its parents' (your line weighing more) and drifts a little. Animals not
+        // listed have none.
         public readonly Dictionary<long, CreatureBlueprint> shapes = new Dictionary<long, CreatureBlueprint>();
+        // the young you parented (mother or father), by id -> your id then: they take after you exactly (your limb genes and
+        // your shape, OnBirth) and are drawn in your body while you are that parent (Bodies)
+        readonly Dictionary<long, int> myYoung = new Dictionary<long, int>();
         public CreatureBlueprint showShape;                                  // the den studio: draw you with this shape
         float shapesAt;
         readonly Dictionary<int, CreatureBlueprint> speciesShape = new Dictionary<int, CreatureBlueprint>();
@@ -91,20 +97,54 @@ namespace EvolutionReplay
             if (hooked == null) return;
             ref var k = ref hooked.k;
             long cid = k.ids[s], mid = k.parent[s], fid = mother >= 0 ? k.pregMateId[mother] : -1;
-            bool designed = design.HasBase && mid == design.parentId && design.AnyChange;
-            var sh = designed ? (design.ShapeChanged ? design.shape.Clone() : ShapeOf(mid)?.Clone())
-                              : CreatureBlueprint.Inherit(ShapeOf(mid), fid >= 0 ? ShapeOf(fid) : null, new System.Random((int)(cid * 7919 + 17)));
-            if (sh != null) { sh.line = sh.line || designed; shapes[cid] = sh; }
+            // yours (you the mother or the father): it takes after you, not the mate. Your limbs exactly (their genes copied
+            // from you, unmixed and unmutated: what they look like and what they can do) and your shape exactly (no drift)
+            bool mine = id >= 0 && (mid == id || fid == id);
+            bool designed = design.HasBase && (mid == design.parentId || fid == design.parentId) && design.AnyChange;
+            if (mine)
+            {
+                myYoung[cid] = id;
+                CopyLimbs(ref k, s);
+            }
+            var sh = designed ? (design.ShapeChanged ? design.shape.Clone() : ShapeOf(design.parentId)?.Clone())
+                   : mine ? ShapeOf(id)?.Clone()
+                   : CreatureBlueprint.Inherit(ShapeOf(mid), fid >= 0 ? ShapeOf(fid) : null, new System.Random((int)(cid * 7919 + 17)));
+            if (sh != null) { sh.line = sh.line || designed || mine; shapes[cid] = sh; }
+            if (mine && !designed) hooked.DerivedManaged(s);
             if (!designed) return;
             int first = design.born;
             int[] owed = new int[LimbChains.MAXC];
             for (int c = 0; c < LimbChains.MAXC; c++) owed[c] = design.Owed(c);
             int spineOwed = design.SpineOwed;
-            if (!design.ApplyTo(ref k, s)) return;
+            if (!design.ApplyTo(ref k, s, true)) { if (mine) hooked.DerivedManaged(s); return; }
             hooked.DerivedManaged(s);
+            int total = Pay(owed, spineOwed);
+            if (first == 0 || total > 0) notice = "A young one is born with your design";
+            quests.Done("design", levels);
+        }
+
+        /// <summary>A young of yours gets your limb chains' genes exactly (every chain's block: segments, lengths, thickness,
+        /// socket, tip), so it looks like you and can do what you can. From your body if you're alive, else from your design's
+        /// base (your genome when it was last reset). The caller re-derives its stats.</summary>
+        void CopyLimbs(ref SimKernel k, int s)
+        {
+            bool alive = slot >= 0 && k.alive[slot] && k.ids[slot] == id;
+            if (!alive && design.parentId != id) return;
+            int gi = s * SimKernel.NG, pi = slot * SimKernel.NG;
+            for (int c = 0; c < LimbChains.MAXC; c++)
+            {
+                int o = LimbChains.Off(c);
+                for (int f = 0; f < LimbChains.PER; f++)
+                    k.genes[gi + o + f] = alive ? k.genes[pi + o + f] : design.baseRow[o + f];
+            }
+        }
+
+        /// <summary>Spend what the design owes from the limbs' levels (the spine from whichever limbs have points to spare,
+        /// the richest first). Returns the points spent.</summary>
+        int Pay(int[] owed, int spineOwed)
+        {
             int total = 0;
             for (int c = 0; c < LimbChains.MAXC; c++) { levels.spent[c] += owed[c]; design.paid[c] += owed[c]; total += owed[c]; }
-            // the spine is paid from whichever limbs have points to spare, the richest first
             for (int q = 0; q < spineOwed; q++)
             {
                 int best = -1, most = 0;
@@ -112,8 +152,32 @@ namespace EvolutionReplay
                 if (best < 0) break;
                 levels.spent[best]++; design.paidSpine++; total++;
             }
-            if (first == 0 || total > 0) notice = "A young one is born with your design";
+            return total;
+        }
+
+        /// <summary>The den studio closed on a changed design: pay for it now, and you are remade in it (SimRun.Remake):
+        /// your old body dies and a new one, built to the design, stands where you stood, under your control at once.
+        /// The design then starts over from the new body (its young simply inherit it). Returns the old id (-1: nothing
+        /// changed, or you aren't alive).</summary>
+        public int Remake(SimRun run, ReplayData data)
+        {
+            if (!AliveIn(run) || !design.HasBase || design.parentId != id || !design.AnyChange) return -1;
+            int[] owed = new int[LimbChains.MAXC];
+            for (int c = 0; c < LimbChains.MAXC; c++) owed[c] = design.Owed(c);
+            Pay(owed, design.SpineOwed);
+            var row = design.Designed(design.edits);
+            var sh = design.ShapeChanged ? design.shape.Clone() : ShapeOf(id)?.Clone();
+            int old = id;
+            ref var k = ref run.k;
+            id = (int)run.Remake(slot, row);
+            k.ctrlSlot = slot; k.ctrlId = id;
+            if (sh != null) { sh.line = true; shapes[id] = sh; }
+            line.Remade(old, id);
+            if (backedId == old) backedId = -1;
+            design.Reset(ref k, slot, ShapeOf(id));
+            Remember(k);
             quests.Done("design", levels);
+            return old;
         }
 
         /// <summary>How far you are from your kind's den (the journal's current home), or -1 if there is none.</summary>
@@ -163,6 +227,17 @@ namespace EvolutionReplay
             if (!Active) return;
             ref var k = ref run.k;
             var kb = Keyboard.current;
+            if (frozen)
+            {   // the opening plays: hands off; it only walks where it's sent (out of the water)
+                if (AliveIn(run) && SteerToTarget(k, dt, out double ft, out double fs))
+                {
+                    Neutral(ref k);
+                    curTurn = Toward(curTurn, ft, TurnRate * dt); curSpeed = Toward(curSpeed, fs, SpeedRate * dt);
+                    k.ctrlTurn = curTurn; k.ctrlSpeed = curSpeed;
+                }
+                else { Neutral(ref k); curTurn = curSpeed = 0; }
+                return;
+            }
             if (choosing) { Neutral(ref k); curTurn = curSpeed = 0; if (kb != null) ChooserKeys(run, data, kb); return; }
             if (kb == null || !AliveIn(run)) { Neutral(ref k); curTurn = curSpeed = 0; return; }
             if (kb.eKey.wasPressedThisFrame && !OpenChooser(run, data, true)) { notice = "None of your line is grown yet (500 ticks)"; }
@@ -394,30 +469,51 @@ namespace EvolutionReplay
         }
 
         // ------------------------------------------------------------ rally call and home
-        float qHeld = -1f; bool qHome;
+        // Q: a tap calls your kind (a rally). Held, standing still on good ground, you gather bedding in round you for
+        // HomeHoldSecs (a loader in the middle of the screen fills meanwhile): EvoCreatures shows you raking it in from
+        // round about, EvoNests the twigs and bedding coming in. Let go or move before it's full and nothing is made.
+        float qHeld = -1f; bool qDone;
         long rallyReady;
+        float homeMadeAt = -1f, gatherT = -1f;
+        Vector3 gatherAt;
+        public const float TapSecs = 0.3f, HomeHoldSecs = 2.4f;
+        /// <summary>Seconds (real time) since you made a home here, or -1: the ring of stones goes down over the first few
+        /// (EvoNests), the nesting ground spreads (EvoReplayDirector).</summary>
+        public float HomeBuildT => homeMadeAt < 0f ? -1f : Time.realtimeSinceStartup - homeMadeAt;
+        /// <summary>Holding Q to make a home: seconds into the gathering (-1: not), and where (Unity space).</summary>
+        public float HomeGatherT => gatherT;
+        public Vector3 HomeGatherAt => gatherAt;
+        public float HomeGather01 => gatherT < 0f ? -1f : Mathf.Clamp01(gatherT / HomeHoldSecs);
         const long RallyCooldown = 200, RallyTicks = 300;
         const double RallyCost = 0.6;
 
         void RallyKey(SimRun run, ReplayData data, Keyboard kb, float dt)
         {
             ref var k = ref run.k;
-            if (kb.qKey.wasPressedThisFrame) { qHeld = 0f; qHome = false; }
+            if (kb.qKey.wasPressedThisFrame) { qHeld = 0f; qDone = false; gatherT = -1f; }
             if (qHeld < 0f) return;
             if (kb.qKey.isPressed)
             {
                 qHeld += dt;
-                if (!qHome && qHeld >= 1f)
+                if (qDone || qHeld < TapSecs) return;
+                if (gatherT < 0f)
                 {
-                    qHome = true;
-                    if (k.last_spd[slot] > 0.05) notice = "Stand still to make a home here";
-                    else if (!HomeGround(run, out string why)) notice = why;
-                    else Rally(run, data, true);
+                    // held: can a home go here?
+                    if (k.last_spd[slot] > 0.05) { notice = "Stand still to make a home here"; qDone = true; return; }
+                    if (!HomeGround(run, out string why)) { notice = why; qDone = true; return; }
+                    gatherT = 0f;
+                    gatherAt = EvoPlanet.ToUnity(new Vector3((float)k.pos[slot * 3], (float)k.pos[slot * 3 + 1], (float)k.pos[slot * 3 + 2]));
+                    return;
                 }
+                if (k.last_spd[slot] > 0.05) { notice = "You moved off: the home wasn't made"; gatherT = -1f; qDone = true; return; }
+                gatherT += dt;
+                if (gatherT >= HomeHoldSecs) { gatherT = -1f; qDone = true; Rally(run, data, true); }
             }
             else
             {
-                if (!qHome) Rally(run, data, false);
+                if (gatherT >= 0f) notice = "Hold Q until the ring fills to make a home";
+                else if (!qDone && qHeld < TapSecs) Rally(run, data, false);
+                gatherT = -1f;
                 qHeld = -1f;
             }
         }
@@ -444,14 +540,15 @@ namespace EvolutionReplay
         void Rally(SimRun run, ReplayData data, bool home)
         {
             ref var k = ref run.k;
-            if (run.tick < rallyReady) { notice = "Your voice needs a rest"; return; }
-            rallyReady = run.tick + RallyCooldown;
+            // a home is made even when the voice is tired (it just calls no one to it)
+            bool call = run.tick >= rallyReady;
+            if (!call && !home) { notice = "Your voice needs a rest"; return; }
             int si = slot * SimKernel.NS, gi = slot * SimKernel.NG;
-            k.energy[slot] -= RallyCost;
+            if (call) { rallyReady = run.tick + RallyCooldown; k.energy[slot] -= RallyCost; }
             double hear = 25.0 + k.stats[si + 24];
             double px = k.pos[slot * 3], py = k.pos[slot * 3 + 1], pz = k.pos[slot * 3 + 2];
             int n = 0;
-            for (int j = 0; j < SimKernel.MAXN; j++)
+            for (int j = 0; j < SimKernel.MAXN && call; j++)
             {
                 if (j == slot || !k.alive[j]) continue;
                 int gj = j * SimKernel.NG;
@@ -472,6 +569,7 @@ namespace EvolutionReplay
                 var b = EvoJournal.BiomeAt(data, run, px, py, pz, run.tick);
                 journal.SetHome(px, py, pz, b);
                 journal.current.colour = new Color((float)k.genes[gi + 12], (float)k.genes[gi + 13], (float)k.genes[gi + 14]);
+                homeMadeAt = Time.realtimeSinceStartup;            // you scrape it out (EvoCreatures) as the ring goes down (EvoNests)
                 notice = n > 0 ? $"A home in the {EvoJournal.BiomeNames[(int)b]} · {n} will stay near it" : $"A home in the {EvoJournal.BiomeNames[(int)b]} (no one heard you)";
             }
             else notice = n == 0 ? "No one of your kind heard you" : n == 1 ? "One answered your call" : $"{n} answered your call";
@@ -539,6 +637,7 @@ namespace EvolutionReplay
                     var lv = levels.Update(ref k, slot);
                     if (lv != null) notice = lv;
                 }
+                PerilNotices(run);
                 bool p = k.preg[slot] > 0, n = k.nestOf[slot] >= 0;
                 if (p && !prevPreg) notice = "You're expecting young";
                 if (n && !prevNest) notice = "You laid a clutch";
@@ -548,7 +647,7 @@ namespace EvolutionReplay
             // died: who carries on?
             byte c = data.cause != null && id < data.cause.Length ? data.cause[id] : (byte)0;
             string how = c == 1 ? "You starved" : c == 2 ? "You died of old age" : c == 3 ? "You were killed" : c == 4 ? "You died of thirst"
-                       : c == 5 ? "The heat or cold killed you" : c == 6 ? "You were poisoned" : "You died";
+                       : c == 5 ? "The heat or cold killed you" : c == 6 ? "You were poisoned" : c == SimRun.CAUSE_FIRE ? "You burned to death" : "You died";
             int oldGen = line.GenOf(id);
             // any of your line alive: you choose who carries it on (the game waits)
             deathMsg = how;
@@ -776,13 +875,18 @@ namespace EvolutionReplay
             }
             if (AliveIn(run)) Set(0, slot);
             ref var k = ref run.k;
+            // the young you parented (as you are now) are drawn in your own body (slot 0: the same build, no extra cost),
+            // so they always look like you; not while the studio draws you as an unfinished design
+            if (AliveIn(run) && showAs == null && myYoung.Count > 0 && cr.PersonalReady(0))
+                for (int i = 0; i < SimKernel.MAXN; i++)
+                    if (k.alive[i] && i != slot && myYoung.TryGetValue(k.ids[i], out int par) && par == id) map[(int)k.ids[i]] = 0;
             if (choosing)
-                for (int c = 0; c < choices.Count && c + 1 < EvoCreatures.PersonalSlots; c++)
+                for (int c = 0; c < choices.Count && c + 1 < EvoCreatures.IntroBase; c++)
                     if (k.alive[choices[c]] && k.ids[choices[c]] == choiceIds[c]) Set(c + 1, choices[c]);
             else if (AliveIn(run) && shapes.Count > 0)
             {   // the rest: the nearest of your line who carry a shape, drawn in their own bodies
                 int p = 1;
-                foreach (int s in NearestShaped(run, EvoCreatures.PersonalSlots - 1)) Set(p++, s);
+                foreach (int s in NearestShaped(run, EvoCreatures.IntroBase - 1)) Set(p++, s);
             }
             if (Time.realtimeSinceStartup - shapesAt > 3f) { shapesAt = Time.realtimeSinceStartup; ShapesTidy(run, data, cr); }
         }
@@ -795,6 +899,7 @@ namespace EvolutionReplay
             for (int i = 0; i < SimKernel.MAXN; i++)
             {
                 if (!k.alive[i] || i == slot || !shapes.ContainsKey(k.ids[i])) continue;
+                if (myYoung.TryGetValue(k.ids[i], out int par) && par == id) continue;     // drawn in your body already
                 double dx = k.pos[i * 3] - k.pos[slot * 3], dy = k.pos[i * 3 + 1] - k.pos[slot * 3 + 1], dz = k.pos[i * 3 + 2] - k.pos[slot * 3 + 2];
                 double d = dx * dx + dy * dy + dz * dz;
                 if (d < 60.0 * 60.0) nearTmp.Add((d, i));
@@ -824,6 +929,12 @@ namespace EvolutionReplay
             var dead = new List<long>();
             foreach (var kv in shapes) if (!alive.Contains(kv.Key) && kv.Key != id) dead.Add(kv.Key);
             foreach (var d in dead) shapes.Remove(d);
+            if (myYoung.Count > 0)
+            {
+                var gone = new List<long>();
+                foreach (var kv in myYoung) if (!alive.Contains(kv.Key)) gone.Add(kv.Key);
+                foreach (var g in gone) myYoung.Remove(g);
+            }
             var spKeys = new HashSet<int>(speciesShape.Keys); spKeys.UnionWith(bySp.Keys);
             foreach (int sp in spKeys)
             {
@@ -968,8 +1079,59 @@ namespace EvolutionReplay
             h.expectT = k.preg[slot] > 0 ? 1f - (float)k.preg[slot] / Mathf.Max(1f, k.gestTicks)
                       : k.nestOf[slot] >= 0 ? Mathf.Clamp01((float)k.ntime[(int)k.nestOf[slot]]) : 0f;
             for (int p = 0; p < EvoJournal.PillarCount; p++) h.pillars[p] = journal.Fill((EvoJournal.Pillar)p);
+            Peril(run, h);
             return true;
         }
+
+        /// <summary>How close to death it is, and from what (the near-death warning on the HUD). It dies at the sim's
+        /// MAX_AGE, or when its energy runs out: starving, thirst (dehydration burns energy), bites, and poison still in
+        /// it (drained into energy a little each tick, so a dose bigger than what's left will kill it).</summary>
+        void Peril(SimRun run, HudInfo h)
+        {
+            ref var k = ref run.k;
+            double e = System.Math.Max(0.0, k.energy[slot]);
+            h.life = Mathf.Clamp01((float)k.age[slot] / SimKernel.MAX_AGE);
+            h.starve = Mathf.Clamp01((0.25f - h.energy) / 0.2f);                                // from a quarter, deadly at 5%
+            h.thirst = h.water < 0.12f ? Mathf.Clamp01(0.4f + (0.25f - h.energy) * 2.4f) : 0f;  // no water left: it eats into energy
+            long ago = run.tick - k.painT[slot];
+            h.bittenTick = k.painT[slot];
+            h.wounds = ago < 80 ? Mathf.Clamp01((0.45f - h.energy) / 0.3f) * (1f - ago / 80f) + (ago < 15 ? 0.35f : 0f) : 0f;
+            double tox = k.poison[slot];
+            h.poison = tox > 0.0 ? Mathf.Clamp01((float)(tox / System.Math.Max(1e-3, e)) * 1.4f - 0.3f) : 0f;
+            h.wounds = Mathf.Clamp01(h.wounds);
+        }
+
+        // warnings as a banner, once each time a danger sets in (not every frame); see Peril
+        bool warnedOld, warnedVeryOld, warnedPeril;
+        double burnWas; long burnWarnT;
+
+        void PerilNotices(SimRun run)
+        {
+            ref var k = ref run.k;
+            float life = (float)k.age[slot] / SimKernel.MAX_AGE;
+            if (life < 0.7f) { warnedOld = warnedVeryOld = false; }
+            if (life >= 0.8f && !warnedOld) { warnedOld = true; notice = line.alive > 1 ? "You're growing old: Tab to pick out one of your young to carry on" : "You're growing old: breed while you can"; }
+            if (life >= 0.95f && !warnedVeryOld) { warnedVeryOld = true; notice = "Your time is nearly up"; }
+            // in the fire: what it took this tick (SimKernel drain slot 4 only grows while you burn)
+            double burn = k.drain[slot * SimKernel.DR + 4];
+            if (burn > burnWas + 1e-9 && run.tick >= burnWarnT) { notice = "You're burning: get out of the fire!"; burnWarnT = run.tick + 300; }
+            burnWas = burn;
+            var h = perilProbe;
+            h.energy = Mathf.Clamp01((float)(k.energy[slot] / k.stats[slot * SimKernel.NS + 3]));
+            h.water = Mathf.Clamp01((float)k.hyd[slot]);
+            Peril(run, h);
+            float d = h.Danger;
+            if (d < 0.25f) warnedPeril = false;
+            else if (d >= 0.6f && !warnedPeril)
+            {
+                warnedPeril = true;
+                notice = d == h.poison ? "Poisoned: you'll need food to outlast it"
+                       : d == h.wounds ? "Badly hurt: get away and eat"
+                       : d == h.thirst ? "Dying of thirst: find water"
+                       : "Starving: eat now or die";
+            }
+        }
+        readonly HudInfo perilProbe = new HudInfo();
 
         bool InWater(in SimKernel k)
         {

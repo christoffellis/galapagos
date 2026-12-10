@@ -628,7 +628,7 @@ namespace EvolutionReplay
         // (Leg length and trunk girth stay true: the den studio drags a leg's foot to where the pointer is, within the leg
         // gene's bounds, with the feet planted. Legs drawn shorter than their genes ran out of reach sooner, and the body
         // rising and falling with them made the foot chase the moving knee: EvoStudioCheck.)
-        const float ToonHead = 1.4f, ToonEye = 1.15f, ToonBodyLen = 0.9f;
+        const float ToonHead = 1.4f, ToonEye = 1.4f, ToonBodyLen = 0.9f;   // big glossy eyes (the CG look, Inspo/STYLE.md 11)
         const float ToonLimb = 1.5f;         // limb thickness (legs and chains)
         const float ToonTail = 1.7f;         // a tail's thickness at its root (easing to ToonLimb at its tip)
 
@@ -858,7 +858,7 @@ namespace EvolutionReplay
                 int pick = (int)math.floor(math.frac(main.x * 7.3f + main.y * 3.1f + main.z * 5.7f) * 3f);
                 float3 irisCol = hunter ? Pal(pick == 0 ? V(0.97f, 0.62f, 0.12f) : V(0.95f, 0.78f, 0.2f))
                                : Pal(pick == 0 ? V(0.42f, 0.26f, 0.16f) : pick == 1 ? V(0.5f, 0.45f, 0.22f) : V(0.3f, 0.46f, 0.26f));
-                float lidCut = hunter ? 0.1f : 0.28f;
+                float lidCut = hunter ? 0.3f : 0.5f;                   // a light lid: the eye's dome shows
                 void EyeAt(float az, float el, float rr)
                 {
                     el += 0.4f * flat;
@@ -882,7 +882,7 @@ namespace EvolutionReplay
                     else
                     {
                         // sunk into the head: the ball's centre sits below the surface, looking out mostly through its socket
-                        ce -= dirv * rr * 0.42f;
+                        ce -= dirv * rr * 0.22f;                                // the ball bulges out of its socket
                         look = math.normalize(math.lerp(math.normalize(look), dirv, 0.45f));
                         B.Ell(ce, rr, irisCol, 0, 0.9f, 0, CreatureShape.PatEye, eyeDir: look);
                         B.s.rows[B.s.rows.Count - 1][31] = pupilStyle;

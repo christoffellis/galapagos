@@ -25,6 +25,11 @@ Shader "Evolution/River"
         _SlowSpeed ("Slow water speed", Range(0, 5)) = 0.7
         _MedSpeed ("Rapids speed", Range(0, 10)) = 2.4
         _DropSpeed ("Falls speed", Range(0, 20)) = 7
+        _Absorb ("How quickly the water closes over the bed (per unit)", Range(0.05, 4)) = 0.55
+        _Bend ("Refraction", Range(0, 0.2)) = 0.04
+        _Sink ("Extra surface drop (the mesh already sits RiverSink under the carved level)", Range(0, 1.5)) = 0
+        _Ripple ("Ripples", Range(0, 1)) = 0.16
+        _Rim ("Foam rim where it meets things", Range(0, 0.5)) = 0.1
         _RapidSlope ("Rapids from slope", Range(0, 1)) = 0.06
         _DropSlope ("Falls from slope", Range(0, 2)) = 0.45
     }
@@ -62,6 +67,7 @@ Shader "Evolution/River"
                 half4 _Foam;
                 half _Opacity, _ShallowOpacity, _Shore, _Lace;
                 half _Flow, _SlowSpeed, _MedSpeed, _DropSpeed, _RapidSlope, _DropSlope;
+                half _Absorb, _Bend, _Ripple, _Rim, _Sink;
             CBUFFER_END
             float _EvoRiverDebug;                // 1: tint by kind (r spring, g rapids, b falls); 2: coverage (pink open water, yellow shallows)
 
@@ -105,6 +111,11 @@ Shader "Evolution/River"
                 h *= inner;
                 // a spring wells up: a low dome at the river's head, rising and settling
                 h += 0.07 * (1 - smoothstep(0.0, 1.6, v.uv1.w)) * (0.75 + 0.25 * sin(t * 3.1));
+                // the shallows slope down onto the flat shelf (0.22 under the river's level, EvoWorld.CarveOne): held
+                // level, the water's edge hung in the air over the sand like a glass wall
+                // (the mesh itself sits EvoWorld.RiverSink under the carved level, easing up into lakes; _Sink adds to it)
+                float rr0 = max(v.uv0.y, 0.3);
+                h -= _Sink + 0.19 * smoothstep(0.0, _Shore + 0.3 * rr0 + 0.2, v.uv0.x);
                 p += up * h;
                 p = EvoCurve(p);
                 o.positionWS = p;
@@ -153,10 +164,9 @@ Shader "Evolution/River"
                 float poolFoam = Crisp(-(EvoNoise2(fp) * 0.7 + EvoNoise2(fp * 2.7 + 5.1) * 0.3), -(0.78 - 0.22 * foamV)) * Crisp(-foamV, -0.08) * (1 - k.z);
                 float streak = slowN * k.x + medN * k.y + dropN * k.z;
 
-                // low poly: a flat normal per triangle, nudged by the streaks so the light glints along the flow
-                float3 n = normalize(cross(ddy(pw), ddx(pw)));
-                if (dot(n, up) < 0) n = -n;
-                n = normalize(lerp(n, up, 0.25) + (streak - 0.5) * 0.25 * normalize(cross(up, ddx(pw) + 1e-5)));
+                // smooth and rippling, nudged by the streaks so the light glints along the flow
+                float3 n = EvoWaterRipple(pw, up, t, _Ripple);
+                n = normalize(n + (streak - 0.5) * 0.25 * normalize(cross(up, ddx(pw) + 1e-5)));
                 float3 viewDir = normalize(_WorldSpaceCameraPos - pw);
                 Light light = GetMainLight(TransformWorldToShadowCoord(pw));
                 half shadow = EvoWaterShadow(light, pw);
@@ -167,7 +177,9 @@ Shader "Evolution/River"
                 float deep = smoothstep(-0.1 * rr, -0.9 * rr, dU);
                 half3 base = lerp(_Shallow.rgb, _Deep.rgb, 0.5 + 0.5 * saturate(1 - fres * 2));
                 half3 water = lerp(lerp(_Shallow.rgb, base, 0.25), lerp(base, _Deep.rgb, 0.5), deep);
-                half3 color = EvoWaterShade(water, pw, n, light, shadow, fres, lerp(0.3, 1.0, inWater))
+                // seen into, as the lake: the bed through the shallows, closing over into the lit water down the channel
+                EvoUnder under = EvoWaterUnder(i.positionCS, pw, n, _Bend);
+                half3 color = EvoWaterSeen(under, EvoWaterShade(water, pw, n, light, shadow, fres, lerp(0.3, 1.0, inWater)), _Shallow.rgb, _Absorb, fres, light, shadow, t, up)
                             + EvoWaterGlint(n, viewDir, light, shadow) * (0.5 + streak);
 
                 // bank foam in the sea's surf style (Evolution/Water): a solid band hugging the waterline that laps in and
@@ -198,13 +210,13 @@ Shader "Evolution/River"
                     float ring = CrispLine(abs(wave - 0.5), 0.05, fwidth(spD) * 0.9) * Crisp(spD, 3.5) * Crisp(-spD, -0.8);
                     bubbles = saturate(boil + ring * 0.45) * (1 - smoothstep(-0.2, 0.5, dU));   // on its pool's open water only
                 }
-                float foam = saturate(medFoam * k.y + dropFoam * k.z * inWater + poolFoam * inWater + lace + bubbles);
+                float foam = saturate(medFoam * k.y + dropFoam * k.z * inWater + poolFoam * inWater + lace + bubbles
+                                      + EvoContactFoam(under, pw, t, _Rim) * 0.9);   // a rim round rocks and legs in the stream
                 color = lerp(color, EvoFoamColor(_Foam.rgb, up, light, shadow), foam);
 
                 // near solid down the channel (as the lake is), clear over the shallows, ending at the waterline
-                half alpha = lerp(saturate(_ShallowOpacity + fres * 0.2), saturate(_Opacity + 0.1 * deep + fres * 0.25), smoothstep(0.8, -0.3 * rr, dU));
-                alpha = lerp(alpha, 0.9, k.z * inWater);             // a fall is a solid sheet of water
-                alpha = max(alpha, foam * 0.95) * inside * fade;
+                // the colour already holds what is seen through it (EvoWaterSeen), so it covers, up to the waterline
+                half alpha = inside * fade;
 
                 if (_EvoPlanetR > 0)
                 {

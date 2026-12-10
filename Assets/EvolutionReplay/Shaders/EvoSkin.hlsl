@@ -176,4 +176,74 @@ float3 EvoBump(float3 n, float3 posWS, float height)
     float3 grad = (dhx * r1 + dhy * r2) * sign(det);
     return normalize(abs(det) * n - grad);
 }
+
+// ---- the CG skin (Inspo/STYLE.md 11): what the alien-forest creatures wear. Rich two- and three-tone colouring, fine
+// pores, dark warm creases. All in the creature's own (object) space, so it moves with it.
+
+half3 EvoSkRgbToHsv(half3 c)
+{
+    half4 K = half4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    half4 p = c.g < c.b ? half4(c.bg, K.wz) : half4(c.gb, K.xy);
+    half4 q = c.r < p.x ? half4(p.xyw, c.r) : half4(c.r, p.yzx);
+    half d = q.x - min(q.w, q.y);
+    return half3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-4)), d / (q.x + 1e-4), q.x);
+}
+half3 EvoSkHsvToRgb(half3 c)
+{
+    half3 p = abs(frac(c.xxx + half3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return c.z * lerp(half3(1, 1, 1), saturate(p - 1.0), c.y);
+}
+
+// Mottling: the main colour (base), the body's spot colour (a deeper, hue-turned shade from its genes) and a third
+// tone made here (a lighter colour turned the other way round the wheel: the reference's orange with purple and
+// teal patches). The lineage variant picks the motif: soft blotches, rosettes, or fine pale speckle. amt: how
+// spotted (genes); fade: 0 where a pixel covers too much for the detail (the broad colour washes stay).
+half3 EvoMottle(float3 p, half3 base, half3 spot, half amt, float k, float vr, float fade)
+{
+    // big soft washes of the third tone over the body (they stay at a distance: they are big)
+    half3 hb = EvoSkRgbToHsv(max(base, 1e-4));
+    half turn = (frac(vr * 7.31) < 0.5 ? 0.13 : -0.15);
+    half3 third = EvoSkHsvToRgb(half3(frac(hb.x + turn), saturate(hb.y * 1.1), saturate(hb.z * 1.18 + 0.05)));
+    float3 q = p * 1.6 * k;
+    float3 warp = float3(EvoNoise(q * 0.7 + 11), EvoNoise(q * 0.7 + 23), EvoNoise(q * 0.7 + 37)) - 0.5;
+    float wash = smoothstep(0.42, 0.75, EvoNoise(q * 0.55 + warp * 1.4 + 3));
+    half3 c = lerp(base, third, wash * 0.55 * amt);
+    // the motif, at a smaller scale
+    float3 r = p * 4.2 * k + warp * 1.6;
+    float n1 = EvoNoise(r) * 0.65 + EvoNoise(r * 2.3 + 7) * 0.35;
+    if (vr < 0.4)
+    {
+        // blotches of the spot colour with a darker rim, a few freckles of it between
+        float b = smoothstep(0.56, 0.6, n1);
+        float rim = smoothstep(0.5, 0.56, n1) - b;
+        float frk = smoothstep(0.74, 0.8, EvoNoise(p * 26 * k + 5)) * (1 - b);
+        c = lerp(c, spot, saturate(b + frk * 0.8) * amt * fade);
+        c *= 1 - 0.35 * rim * amt * fade;
+    }
+    else if (vr < 0.7)
+    {
+        // rosettes: rings of the spot colour round paler, warmer centres
+        float3 v = EvoVoronoi(p * 3.4 * k + warp * 0.6);
+        float ring = smoothstep(0.2, 0.3, v.x) * (1 - smoothstep(0.42, 0.55, v.x));
+        float ctr = 1 - smoothstep(0.1, 0.25, v.x);
+        c = lerp(c, lerp(c, third, 0.6), ctr * amt * fade);
+        c = lerp(c, spot, ring * amt * fade * 0.9);
+    }
+    else
+    {
+        // a deeper body scattered with small pale dots (the reference's dark creature with white spots)
+        c = lerp(c, spot, 0.45 * amt);
+        float3 v = EvoVoronoi(p * 9.0 * k);
+        float dot_ = (1 - smoothstep(0.13, 0.2, v.x)) * step(0.35, v.z);
+        c = lerp(c, lerp(third, half3(0.95, 0.92, 0.85), 0.55), dot_ * amt * fade);
+    }
+    return c;
+}
+
+// fine pores and small bumps (bare skin up close): pits and a little lumpiness, in metres
+float EvoPoreH(float3 p, float k)
+{
+    float a = EvoNoise(p * 55 * k), b = EvoNoise(p * 120 * k + 17), c = EvoNoise(p * 14 * k + 3);
+    return -smoothstep(0.62, 0.8, a) * 0.6 - smoothstep(0.66, 0.82, b) * 0.35 + c * 0.5;
+}
 #endif

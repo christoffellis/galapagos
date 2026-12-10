@@ -40,6 +40,7 @@ namespace EvolutionReplay.Editor
             d.vertexLitShader = Shader.Find("Evolution/VertexLit");
             d.waterShader = Shader.Find("Evolution/Water");
             d.riverShader = Shader.Find("Evolution/River");
+            d.grassShader = Shader.Find("Evolution/Grass");
             d.tiltShiftShader = Shader.Find("Hidden/Evolution/TiltShift");
             return d;
         }

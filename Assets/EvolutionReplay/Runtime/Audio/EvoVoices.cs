@@ -79,6 +79,12 @@ namespace EvolutionReplay
             Get(g, CallKind.Song, 0); Get(g, CallKind.Alarm, 0);
         }
 
+        /// <summary>Starts rendering every take of one kind of call (a no-op once made or while the workers are busy).</summary>
+        public void Prewarm(in VoiceGenes g, CallKind kind)
+        {
+            for (int v = 0; v < Variants; v++) Get(g, kind, v);
+        }
+
         /// <summary>An animal calls. Returns false if it was too far, called too recently, the world is busy, or its
         /// clip is still being made.</summary>
         public bool Say(int id, in VoiceGenes g, CallKind kind, Vector3 pos, float S, bool young, float rnd01)

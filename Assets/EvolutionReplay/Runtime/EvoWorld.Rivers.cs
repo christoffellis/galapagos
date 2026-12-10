@@ -21,7 +21,9 @@ namespace EvolutionReplay
         /// at 0.9 a facet with one corner on the bank tilted up through the water's edge in a sawtooth; the water itself
         /// now fades out within a unit of the open channel (EvoRiver), so the wider bed lies under sand, not open water.</summary>
         float RibbonPad => Facet * 0.9f;
-        const float BankBand = 8f;              // the banks ease back to the natural ground over this distance
+        const float BankBand = 8f;
+        /// <summary>How far the rivers' water sits under their carved level (EvoWorld.CarveOne's shelf is 0.22 under it).</summary>
+        const float RiverSink = 0.5f;              // the banks ease back to the natural ground over this distance
 
         /// <summary>Finds the river nearest a point (rivers as segments in a coarse 3D hash).</summary>
         public sealed class RiverIndex
@@ -641,12 +643,19 @@ namespace EvolutionReplay
         }
 
         /// <summary>Planet: true where a river ribbon covers the ground (no grass or pebbles there).</summary>
-        public bool UnderRiver(Vector3 pU)
+        public bool UnderRiver(Vector3 pU) => UnderRiver(pU, 0f);
+
+        /// <summary>As above, for something reaching `pad` out from pU (a lawn sheet's tufts).</summary>
+        public bool UnderRiver(Vector3 pU, float pad)
         {
             var ri = builtRivers;
             if (ri == null) return false;
             var p = pU.normalized * BaseR;
-            return ri.Nearest(p, RibbonPad * 0.6f, out float dist, out float r, out _) && dist < r + RibbonPad * 0.6f;
+            // out to the furthest the waterline wanders (EvoRiver: _Shore 1.1 + 0.3 r + 0.45 of noise) plus a blade's
+            // lean: grass short of that stood in the shallows, drawn through the water's surface
+            const float Shore = 1.1f + 0.45f + 0.35f;
+            if (!ri.Nearest(p, Shore + 1.5f + pad, out float dist, out float r, out _)) return false;
+            return dist - pad < Mathf.Max(r + RibbonPad * 0.6f, r * 1.3f + Shore);
         }
 
         /// <summary>All the rivers' water as one mesh: a grid (RiverSub x the ground's, ~1 unit) over the cube map, only
@@ -657,7 +666,7 @@ namespace EvolutionReplay
         /// uv0: distance from the nearest open water of any river (&lt; 0 in it), that river's open radius, where the water
         /// ends (past its open water), opacity; uv1: slope, foam below a fall, slope over the stretch around, distance
         /// from a spring's head.</summary>
-        MeshArrays RiverArraysP(RiverIndex ri, float[] still)
+        MeshArrays RiverArraysP(RiverIndex ri, float[] still, float[] grid)
         {
             var ma = new MeshArrays();
             if (ri == null) return ma;
@@ -672,6 +681,14 @@ namespace EvolutionReplay
             // isn't a spring, out where it ends without a mouth)
             var along = new float[nl][]; var slope = new float[nl][]; var slopeW = new float[nl][]; var foam = new float[nl][];
             var lfade = new float[nl][];
+            // per line point: how deep the channel is down its middle (the ground there as carved), which caps how far the
+            // water may sit under its level (RiverSink): a shallow run would be left a film of foam over bare bed
+            var cdep = new float[nl][];
+            for (int l = 0; l < nl; l++)
+            {
+                var L = lines[l]; var cd = cdep[l] = new float[L.p.Length];
+                for (int i = 0; i < cd.Length; i++) cd[i] = grid != null ? L.lev[i] - HeightP(grid, L.p[i]) : RiverSink + 0.5f;
+            }
             var springs = new List<Vector3>();
             for (int l = 0; l < nl; l++)
             {
@@ -761,7 +778,7 @@ namespace EvolutionReplay
                 var dir = EvoPlanet.ToUnity(EvoPlanet.FaceDir(f, i, j, M));
                 var p = dir * BaseR;
                 ri.AllNearFull(p, reach + 1.5f, near);
-                float dU = 20f, ws = 0f, lev = 0f, rr = 0f, sl = 0f, sw = 0f, fo = 0f, fade = 0f, down = 0f, across = 0f;
+                float dU = 20f, ws = 0f, lev = 0f, cdepth = 0f, rr = 0f, sl = 0f, sw = 0f, fo = 0f, fade = 0f, down = 0f, across = 0f;
                 var flow = Vector3.zero;
                 foreach (var nr in near)
                 {
@@ -776,6 +793,7 @@ namespace EvolutionReplay
                     var sd = L.p[b] - L.p[a]; var cp = Vector3.Lerp(L.p[a], L.p[b], t);
                     across += w * (Vector3.Dot(Vector3.Cross(dir, sd.normalized), p - cp) >= 0 ? nr.d : -nr.d);
                     lev += w * Mathf.Lerp(L.lev[a], L.lev[b], t);
+                    cdepth += w * Mathf.Lerp(cdep[nr.line][a], cdep[nr.line][b], t);
                     rr += w * nr.r;
                     sl += w * Mathf.Lerp(slope[nr.line][a], slope[nr.line][b], t);
                     sw += w * Mathf.Lerp(slopeW[nr.line][a], slopeW[nr.line][b], t);
@@ -784,7 +802,7 @@ namespace EvolutionReplay
                     down += w * Mathf.Lerp(dEnd[nr.line][a], dEnd[nr.line][b], t);
                     if (e < reach) fade = Mathf.Max(fade, Mathf.Lerp(lfade[nr.line][a], lfade[nr.line][b], t));
                 }
-                if (ws > 0f) { lev /= ws; rr /= ws; sl /= ws; sw /= ws; fo /= ws; down /= ws; across /= ws; }
+                if (ws > 0f) { cdepth /= ws; lev /= ws; rr /= ws; sl /= ws; sw /= ws; fo /= ws; down /= ws; across /= ws; }
                 else lev = -1f;
                 flow -= dir * Vector3.Dot(flow, dir);
                 flow = flow.sqrMagnitude > 1e-8f ? flow.normalized : Vector3.Cross(dir, Vector3.right).normalized;
@@ -792,6 +810,9 @@ namespace EvolutionReplay
                 float sdS = still != null ? data.WaterSdP(still, p) : -100f;
                 fade *= 1f - Mathf.SmoothStep(0f, 1f, (sdS + 1f) / 3f);
                 float sink = 0.2f * Mathf.SmoothStep(0f, 1f, (sdS + 0.5f) / 2f);
+                // the river runs RiverSink under the level it was carved to (its edge met by the banks, not hanging over
+                // the shelf), easing back up over the last 12 units to a lake or the sea, where the bed shallows into theirs
+                sink += Mathf.Clamp(cdepth - 0.45f, 0f, RiverSink) * (1f - Mathf.SmoothStep(0f, 1f, (sdS + 12f) / 10f));   // 0.45 always left down the middle
                 float spD = 99f;
                 foreach (var sp in springs) { float dd = (sp - p).sqrMagnitude; if (dd < spD * spD) spD = Mathf.Sqrt(dd); }
                 ma.v.Add(dir * (R0 + lev + 0.02f - sink));

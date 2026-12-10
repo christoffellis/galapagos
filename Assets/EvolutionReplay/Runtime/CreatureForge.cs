@@ -12,6 +12,8 @@ namespace EvolutionReplay
     /// Request() returns at once; Poll() hands back finished meshes when their jobs are done.</summary>
     public sealed class CreatureForge : IDisposable
     {
+        /// <summary>Steps out along the normal for the CG skin's crease darkening (CreatureMesher.ShadeJob); 0 turns it off.</summary>
+        public static int cavitySteps = 5;
         public sealed class Result
         {
             public int species, lod;
@@ -29,14 +31,14 @@ namespace EvolutionReplay
             public NativeList<float> f, joinW;
             public NativeList<byte> soft, keep;
             public NativeList<Color32> colours;
-            public NativeList<float4> skinUV;
+            public NativeList<float4> skinUV, surfUV;
             public NativeReference<int> baseNew;
 
             public void Dispose()
             {
                 P.Dispose(); ctx.Dispose(); v0.Dispose(); vp.Dispose(); verts.Dispose(); normals.Dispose(); joinN.Dispose();
                 own.Dispose(); outOwn.Dispose(); tris.Dispose(); rawTris.Dispose(); clipTris.Dispose();
-                f.Dispose(); joinW.Dispose(); soft.Dispose(); keep.Dispose(); colours.Dispose(); skinUV.Dispose(); baseNew.Dispose();
+                f.Dispose(); joinW.Dispose(); soft.Dispose(); keep.Dispose(); colours.Dispose(); skinUV.Dispose(); surfUV.Dispose(); baseNew.Dispose();
             }
         }
 
@@ -67,6 +69,7 @@ namespace EvolutionReplay
             public JobHandle handle;
             public double started;
             public Vector4 skinStyle;
+            public Vector4 spot;          // the body's spot colour (sRGB) and amount, for the per-pixel mottling
         }
 
         readonly List<Work> running = new List<Work>();
@@ -101,7 +104,9 @@ namespace EvolutionReplay
             float e = extent / cells;          // target edge length: each part gets as many triangles as its size needs
 
             var w = new Work { species = species, lod = lod, genes = g, name = name, started = Time.realtimeSinceStartupAsDouble,
-                               skinStyle = new Vector4(shape.skinStyle.x, shape.skinStyle.y, shape.skinStyle.z, shape.skinStyle.w) };
+                               skinStyle = new Vector4(shape.skinStyle.x, shape.skinStyle.y, shape.skinStyle.z, shape.skinStyle.w),
+                               spot = new Vector4(Mathf.Pow(Mathf.Clamp01(shape.spotColour.x), 1f / 2.2f), Mathf.Pow(Mathf.Clamp01(shape.spotColour.y), 1f / 2.2f),
+                                                  Mathf.Pow(Mathf.Clamp01(shape.spotColour.z), 1f / 2.2f), shape.spotAmount) };
             var handles = new NativeList<JobHandle>(shape.groups.Count, Allocator.Temp);
             // neighbours to flow into: attached parts flow into the body; the body flows into its tail and trunk
             float[] bodyRows = shape.GroupRows(0);
@@ -143,6 +148,7 @@ namespace EvolutionReplay
                     soft = new NativeList<byte>(4096, Allocator.Persistent), keep = new NativeList<byte>(8192, Allocator.Persistent),
                     colours = new NativeList<Color32>(4096, Allocator.Persistent),
                     skinUV = new NativeList<float4>(4096, Allocator.Persistent),
+                    surfUV = new NativeList<float4>(4096, Allocator.Persistent),
                     baseNew = new NativeReference<int>(Allocator.Persistent),
                 };
                 var gen = new CreatureMesher.PartGenJob { P = gw.P, nPrim = np, e = e, v0 = gw.v0, vp = gw.vp, own = gw.own, tris = gw.rawTris, f = gw.f, soft = gw.soft }
@@ -169,7 +175,7 @@ namespace EvolutionReplay
                 {
                     vp = gw.vp.AsDeferredJobArray(), own = gw.own.AsDeferredJobArray(), tris = gw.clipTris.AsDeferredJobArray(), keep = gw.keep.AsDeferredJobArray(),
                     verts = gw.verts, normals = gw.normals, joinN = gw.joinN, outOwn = gw.outOwn, outTris = gw.tris, joinW = gw.joinW, colours = gw.colours,
-                    skinUV = gw.skinUV,
+                    skinUV = gw.skinUV, surfUV = gw.surfUV,
                 }.Schedule(finish);
                 var join = new CreatureMesher.JoinJob
                 {
@@ -180,7 +186,7 @@ namespace EvolutionReplay
                 {
                     P = gw.P, nPrim = np, ctx = gw.ctx, nCtx = nCtx, h = e, sc = shape.sceneScale, spotAmt = shape.spotAmount, seed = shape.noiseSeed,
                     spotCol = shape.spotColour, snapIters = 0, own = gw.outOwn.AsDeferredJobArray(),
-                    skin = shape.skin, skinUV = gw.skinUV.AsDeferredJobArray(),
+                    skin = shape.skin, skinUV = gw.skinUV.AsDeferredJobArray(), surfUV = gw.surfUV.AsDeferredJobArray(), pixelSpots = true, cavitySteps = cavitySteps,
                     joinW = gw.joinW.AsDeferredJobArray(), joinN = gw.joinN.AsDeferredJobArray(),
                     verts = gw.verts.AsDeferredJobArray(), normals = gw.normals.AsDeferredJobArray(), colours = gw.colours.AsDeferredJobArray(),
                 }.Schedule(gw.verts, 64, join);
@@ -216,6 +222,10 @@ namespace EvolutionReplay
                         var style = new Vector4[nv];               // and how it's worn (the whole body alike)
                         for (int q = 0; q < nv; q++) style[q] = w.skinStyle;
                         m.SetUVs(1, style);
+                        m.SetUVs(2, gw.surfUV.AsArray());        // cavity, spec, pattern (the CG skin)
+                        var spot = new Vector4[nv];                // the spot colour (sRGB) and how much: painted per pixel
+                        for (int q = 0; q < nv; q++) spot[q] = w.spot;
+                        m.SetUVs(3, spot);
                         m.SetIndices(gw.tris.AsArray(), MeshTopology.Triangles, 0);
                         m.RecalculateBounds();
                         res.parts.Add(new KeyValuePair<PartInfo, Mesh>(gw.info, m));

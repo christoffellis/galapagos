@@ -67,8 +67,8 @@ namespace EvolutionReplay
         /// <summary>Use the authored parts (EvoParts, made in Blender with the palette) in place of the primitive
         /// protos: grass clumps tinted by climate, flowers, fronds, reeds, bladder pods, mushrooms, stones, logs, twigs,
         /// litter, crystals and coral; scree, cushion moss and tussock on the heights; shells, driftwood and dune grass on
-        /// the beaches; snow-capped rocks, ice shards and frozen straw in the snow. Kinds with two variants alternate by position. Kinds without a part stay
-        /// procedural (moss, lichen, puffballs, nubs, algae, bones, trails, mounds, sprouts); dandelions are dropped.</summary>
+        /// the beaches; snow-capped rocks, ice shards and frozen straw in the snow. Kinds with two variants alternate by position. Puffballs, nubs, lichen, sprouts, bones,
+        /// burrow mounds, bedding, eggshell and down are soft-CG parts too; algae and trails stay procedural; dandelions are dropped.</summary>
         public void UseParts(EvoParts parts)
         {
             var rng = new System.Random(99);
@@ -76,11 +76,11 @@ namespace EvolutionReplay
             Mesh One(string name, Color col, Vector3 scale)
             {
                 var part = parts.Get(name); if (part == null) return null;
-                var mb = new EvoWorld.MeshBuilder();
+                var mb = new EvoWorld.MeshBuilder { contact = 0.5f, topLift = 0.12f };   // the soft CG gradient, darkest where it meets the ground
                 mb.Add(part, Matrix4x4.Scale(scale), col, rng, 0.04f);
                 return mb.ToMesh("Evo Cover " + name);
             }
-            void Set(P kind, Mesh a, Mesh b = null) { if (a == null) return; protos[(int)kind] = a; protos2[(int)kind] = b; }
+            void Set(P kind, Mesh a, Mesh b = null) { if (a == null || CgGrass(kind)) return; protos[(int)kind] = a; protos2[(int)kind] = b; }
             Set(P.GrassLush, One("Grass_A", GrassLushCol, one), One("Grass_B", GrassLushCol, new Vector3(1.1f, 1.15f, 1.1f)));
             Set(P.GrassMeadow, One("Grass_B", GrassMeadowCol, one), One("Grass_A", GrassMeadowCol, new Vector3(1f, 0.8f, 1f)));
             Set(P.GrassDry, One("Grass_C", GrassDryCol, one));
@@ -101,7 +101,17 @@ namespace EvolutionReplay
             Set(P.Stone, One("Stone_Large", own, one), One("Stone_Medium", own, one * 1.3f));
             Set(P.Log, One("Log_A", own, one), One("Log_B", own, one));
             Set(P.Mushrooms, One("Mushrooms_A", own, one), One("Mushrooms_B", own, one));
-            Set(P.Shrub, One("Bush_C_Far", ShrubCol, one * 0.3f));
+            Set(P.Shrub, One("Shrublet", ShrubCol, one * 1.2f) ?? One("Bush_C_Far", ShrubCol, one * 0.3f));
+            Set(P.Moss, One("MossMound", own, one), One("MossMound", own, new Vector3(0.75f, 0.85f, 0.75f)));
+            Set(P.Puffballs, One("Puffballs", own, one));
+            Set(P.Nubs, One("Nubs", own, one));
+            Set(P.Lichen, One("LichenPlates", own, one), One("LichenPlates", own, new Vector3(0.8f, 1f, 0.8f)));
+            Set(P.Sprout, One("Sprout", own, one));
+            Set(P.Bones, One("Bones", own, one));
+            Set(P.Mound, One("BurrowMound", own, one));
+            Set(P.Bedding, One("Bedding", own, one));
+            Set(P.Eggshell, One("Eggshell", own, one));
+            Set(P.Down, One("Down", own, one));
             // the heights, the beaches and the snow (EvoGroundBiomes.glb)
             Set(P.Scree, One("Scree", own, one), One("Scree", own, new Vector3(1.3f, 1.1f, 1.3f)));
             Set(P.Cushion, One("AlpineCushion", own, one));
@@ -129,8 +139,12 @@ namespace EvolutionReplay
 
         // climate tints for grass (palette entries; the parts keep their painted light and shade)
         static readonly Color GrassLushCol = EvoPalette.Get(30), GrassMeadowCol = EvoPalette.Get(36), GrassDryCol = EvoPalette.Get(26),
-                              StubbleCol = EvoPalette.Get(25), ShrubCol = EvoPalette.Get(30),
+                              StubbleCol = EvoPalette.Get(25), ShrubCol = EvoPalette.Get(36),   // shrubs: a muted deep green under the yellow-green lawn
                               TussockCol = EvoPalette.Get(37), DuneCol = EvoPalette.Get(38);
+        // the CG grass's base colours (sRGB; the shader adds the root-to-tip gradient and leans the hue toward the woods)
+        // (the lawn's narrow yellow-green: Inspo/STYLE.md section 6; EvoGrass.hlsl EvoGrassBase matches these)
+        static readonly Color CgLushCol = new Color(0.5f, 0.72f, 0.2f), CgMeadowCol = new Color(0.6f, 0.74f, 0.24f),
+                              CgDryCol = new Color(0.72f, 0.7f, 0.32f), CgTussockCol = new Color(0.66f, 0.68f, 0.36f);
 
         /// <summary>Into the tile being built. Two variants of a kind alternate by where they stand.</summary>
         void Add(P kind, Matrix4x4 m)
@@ -150,8 +164,58 @@ namespace EvolutionReplay
         readonly EvoWorld world;
         public readonly EvoGroundMemory memory;
         readonly Mesh[] protos = new Mesh[(int)P.Count], protos2 = new Mesh[(int)P.Count];
+        readonly Mesh[] protosFar = new Mesh[(int)P.Count], protosFar2 = new Mesh[(int)P.Count];   // CG grass past LodDist: the same in a few broad blades
+        /// <summary>CG grass past this from the camera is drawn with its far mesh.</summary>
+        public float LodDist = 18f;
+        static readonly int PushId = Shader.PropertyToID("_EvoGrassPush"), PushDirId = Shader.PropertyToID("_EvoGrassPushDir"), PushCountId = Shader.PropertyToID("_EvoGrassPushCount");
+        readonly Vector4[] pushers = new Vector4[16], pushDirs = new Vector4[16];
+        readonly List<(float d2, Vector4 p, Vector3 dir)> pushPick = new List<(float, Vector4, Vector3)>();
+        /// <summary>Pushers of its own (stills, tests): at = xyz where, w radius; dir = which way it travels. Always among
+        /// those sent.</summary>
+        public readonly List<(Vector4 at, Vector3 dir)> extraPushers = new List<(Vector4, Vector3)>();
+        /// <summary>The grass bends under the animals nearest the camera (up to 16, within 40 m; the shader's
+        /// _EvoGrassPush), always forward, the way each travels (or faces, standing): never back against it. Call
+        /// before Draw each frame.</summary>
+        /// bodyRadius: each species' body radius (the imprint is twice it; null or 0: `radius`).
+        public void SetPushers(List<AnimalState> animals, Vector3 camPos, float radius = 0.75f, System.Func<int, float> bodyRadius = null)
+        {
+            pushPick.Clear();
+            foreach (var x in extraPushers) pushPick.Add((0f, x.at, x.dir));
+            foreach (var a in animals)
+            {
+                if (a.flying || a.burrowed) continue;
+                float d2 = (a.p - camPos).sqrMagnitude;
+                if (d2 >= 1600f) continue;
+                EvoPlanet.Frame(a.p, out var east, out var north, out _);
+                var dir = east * Mathf.Cos(a.moveHeading) + north * Mathf.Sin(a.moveHeading);
+                float br = bodyRadius != null ? bodyRadius(a.species) : 0f;
+                pushPick.Add((d2, new Vector4(a.p.x, a.p.y, a.p.z, br > 0f ? Mathf.Clamp(br * 2f, 0.6f, 4f) : radius), dir));
+            }
+            pushPick.Sort((x, y) => x.d2.CompareTo(y.d2));
+            int n = Mathf.Min(pushers.Length, pushPick.Count);
+            for (int i = 0; i < n; i++) { pushers[i] = pushPick[i].p; var dv = pushPick[i].dir; pushDirs[i] = new Vector4(dv.x, dv.y, dv.z, 0f); }
+            Shader.SetGlobalVectorArray(PushId, pushers);
+            Shader.SetGlobalVectorArray(PushDirId, pushDirs);
+            Shader.SetGlobalFloat(PushCountId, n);
+        }
+
+        /// <summary>Stills (EvoCoverShots items): kinds laid out by hand (index into KindNames, where), drawn every Draw.</summary>
+        public readonly List<(int kind, Matrix4x4 m)> showcase = new List<(int, Matrix4x4)>();
+        public static readonly string[] KindNames = System.Enum.GetNames(typeof(P));
+        /// <summary>A kind has a mesh, and isn't laid as lawn sheets.</summary>
+        public bool Showable(int k) => k < (int)P.Count && protos[k] != null && !(grassMat != null && Lawn((P)k));
+        public bool HasVariant(int k) => protos2[k] != null;
+
+        /// <summary>Last frame: instances drawn, and of them grass clumps near / far (for profiling).</summary>
+        public int drawnInstances, drawnGrassNear, drawnGrassFar;
+        /// <summary>The soft CG grass (Evolution/Grass, EvoGrassMesh clumps); null: the older tufts on the plant material.</summary>
+        readonly Material grassMat;
+        bool CgGrass(P p) => grassMat != null && (p == P.GrassLush || p == P.GrassMeadow || p == P.GrassDry || p == P.TallGrass || p == P.Tussock
+                                                  || p == P.Stubble || p == P.DuneGrass || p == P.FrostTuft);
+        /// <summary>Drawn as sheets of tufts (one a ground cell), not lone clumps.</summary>
+        static bool Lawn(P p) => p == P.GrassLush || p == P.GrassMeadow || p == P.GrassDry;
         readonly RenderParams[] rps = new RenderParams[(int)P.Count];
-        static readonly Matrix4x4[] buf = new Matrix4x4[1023];
+        static readonly Matrix4x4[] buf = new Matrix4x4[1023], bufFar = new Matrix4x4[1023];
 
         public float minReach = 45f;                      // drawn out to this far from the camera at least,
         public float reachPast = 28f;                     // and this far past the point the camera looks at
@@ -188,9 +252,10 @@ namespace EvolutionReplay
         readonly List<(Vector3 p, float age)> kills = new List<(Vector3, float)>();
         Vector3 gatheredAt; float gatheredR = -1f, gatheredTick = float.NegativeInfinity;
 
-        public EvoGroundCover(ReplayData data, EvoWorld world, Material mat)
+        public EvoGroundCover(ReplayData data, EvoWorld world, Material mat, Material grassMat = null)
         {
-            this.data = data; this.world = world;
+            this.data = data; this.world = world; this.grassMat = grassMat;
+            Shader.SetGlobalFloat("_EvoGrassGround", grassMat != null ? 1f : 0f);   // the ground lays its soil to the grass's patches
             memory = new EvoGroundMemory(data);
             var rng = new System.Random(4242);
             var blade = Prim.Cone(4).Smooth();
@@ -233,6 +298,37 @@ namespace EvolutionReplay
             protos[(int)P.GrassMeadow] = Grass(EvoPalette.Get(30), 10, 0.16f, 0.36f, "Evo Cover Grass");
             protos[(int)P.GrassDry] = Grass(EvoPalette.Get(4), 10, 0.16f, 0.36f, "Evo Cover Grass Dry");
             protos[(int)P.Stubble] = Grass(EvoPalette.Get(36), 12, 0.04f, 0.09f, "Evo Cover Stubble");   // grazed short
+            if (grassMat != null)
+            {
+                // soft CG grass (EvoGrassMesh): the lawn in sheets of tufts (one a cell), tall grass and tussocks as lone
+                // clumps; two variants of each, alternating by where they stand
+                void Cg(P kind, EvoGrassMesh.Style st, Color c, int seed)
+                {
+                    protos[(int)kind] = EvoGrassMesh.Clump(st, c, seed, "Evo Grass " + kind);
+                    protos2[(int)kind] = EvoGrassMesh.Clump(st, c, seed + 101, "Evo Grass " + kind + " B");
+                    protosFar[(int)kind] = EvoGrassMesh.Clump(EvoGrassMesh.Far(st), c, seed + 202, "Evo Grass " + kind + " Far");
+                }
+                void Sheet(P kind, EvoGrassMesh.SheetStyle sh, Color c, int seed)
+                {
+                    protos[(int)kind] = EvoGrassMesh.Sheet(sh, c, seed, "Evo Grass " + kind);
+                    protos2[(int)kind] = EvoGrassMesh.Sheet(sh, c, seed + 101, "Evo Grass " + kind + " B");
+                    protosFar[(int)kind] = EvoGrassMesh.Sheet(sh, c, seed, "Evo Grass " + kind + " Far", far: true);
+                    protosFar2[(int)kind] = EvoGrassMesh.Sheet(sh, c, seed + 101, "Evo Grass " + kind + " B Far", far: true);
+                }
+                var tall = EvoGrassMesh.Lush; tall.heightMin *= 1.4f; tall.heightMax *= 1.5f; tall.curl *= 1.2f;
+                Sheet(P.GrassLush, EvoGrassMesh.LushSheet, CgLushCol, 11);
+                Sheet(P.GrassMeadow, EvoGrassMesh.MeadowSheet, CgMeadowCol, 23);
+                Sheet(P.GrassDry, EvoGrassMesh.DrySheet, CgDryCol, 37);
+                Cg(P.TallGrass, tall, CgLushCol, 41);
+                Cg(P.Tussock, EvoGrassMesh.Dry, CgTussockCol, 53);
+                // grazed short; beach marram arching over; straw poking out of the snow
+                var stub = EvoGrassMesh.Meadow; stub.heightMin = 0.03f; stub.heightMax = 0.07f; stub.bladesMin = 16; stub.bladesMax = 20; stub.spread = 0.22f;
+                Cg(P.Stubble, stub, CgDryCol, 61);
+                var dune = EvoGrassMesh.Dry; dune.heightMin = 0.25f; dune.heightMax = 0.45f; dune.leanMin = 15f; dune.leanMax = 40f; dune.curl = 30f; dune.fanOut = 0.8f;
+                Cg(P.DuneGrass, dune, EvoPalette.Get(38), 67);
+                var frost = EvoGrassMesh.Dry; frost.heightMin = 0.08f; frost.heightMax = 0.2f;
+                Cg(P.FrostTuft, frost, EvoPalette.Get(4), 71);
+            }
             protos[(int)P.FlowersLight] = Flowers(EvoPalette.Get(9), EvoPalette.Get(18));
             protos[(int)P.FlowersWarm] = Flowers(EvoPalette.Get(57), EvoPalette.Get(52));
             {   // curled fronds: stems ending in a spiral of shrinking beads
@@ -531,7 +627,7 @@ namespace EvolutionReplay
             var swayMat = new Material(mat) { name = "Evo Cover (sway)" };
             swayMat.EnableKeyword("_EVO_SWAY");
             for (int p = 0; p < (int)P.Count; p++)
-                rps[p] = new RenderParams(Sways((P)p) ? swayMat : mat)
+                rps[p] = new RenderParams(CgGrass((P)p) ? grassMat : Sways((P)p) ? swayMat : mat)
                 {
                     shadowCastingMode = Shadows((P)p) ? ShadowCastingMode.On : ShadowCastingMode.Off, receiveShadows = true, worldBounds = bounds,
                 };
@@ -556,6 +652,14 @@ namespace EvolutionReplay
         public void Invalidate()
         {
             foreach (var t in tiles.Values) t.builtTick = float.NegativeInfinity;
+            gatheredR = -1f;
+        }
+
+        /// <summary>Rebuild only the tiles reaching within r of p (a home's nesting ground spreading).</summary>
+        public void InvalidateNear(Vector3 p, float r)
+        {
+            foreach (var t in tiles.Values)
+                if ((t.centre - p).sqrMagnitude < (t.radius + r) * (t.radius + r)) t.builtTick = float.NegativeInfinity;
             gatheredR = -1f;
         }
 
@@ -619,23 +723,28 @@ namespace EvolutionReplay
             if (!draw) return;
             DrawDropped();
 
-            // thinner and smaller toward the reach, so it fades out instead of ending
+            // thinner and smaller toward the reach, so it fades out instead of ending; CG grass past LodDist in its far mesh
+            drawnInstances = drawnGrassNear = drawnGrassFar = 0;
+            float lod2 = LodDist * LodDist;
             for (int slot = 0; slot < (int)P.Count * 2; slot++)
             {
                 int p = slot >> 1;
                 var mesh = (slot & 1) == 0 ? protos[p] : protos2[p];
                 if (mesh == null) continue;
-                int n = 0;
+                var farMesh = (slot & 1) == 1 && protosFar2[p] != null ? protosFar2[p] : protosFar[p];
+                bool grass = CgGrass((P)p);
+                int n = 0, nf = 0;
                 foreach (var t in drawList)
                 {
                     var ml = t.mats[slot];
                     if (ml == null || ml.Count == 0) continue;
-                    if (t.dFar <= fadeFrom && fadeAll >= 0.999f)
+                    if (t.dFar <= fadeFrom && fadeAll >= 0.999f && (farMesh == null || t.dFar <= LodDist))
                     {
                         for (int o = 0; o < ml.Count;)
                         {
                             int c = Mathf.Min(buf.Length - n, ml.Count - o);
                             ml.CopyTo(o, buf, n, c); n += c; o += c;
+                            if (grass) drawnGrassNear += c;
                             if (n == buf.Length) { Flush(p, mesh, n); n = 0; }
                         }
                         continue;
@@ -645,22 +754,38 @@ namespace EvolutionReplay
                     {
                         var m = ml[q];
                         float dx = m.m03 - camPos.x, dy = m.m13 - camPos.y, dz = m.m23 - camPos.z;
-                        float e = Edge(fadeFrom, reach, Mathf.Sqrt(dx * dx + dy * dy + dz * dz));
+                        float d2 = dx * dx + dy * dy + dz * dz;
+                        float e = Edge(fadeFrom, reach, Mathf.Sqrt(d2));
                         if (rl[q] > fadeAll * (1f - e)) continue;
                         if (e > 0f)
                         {
                             float k = Mathf.Lerp(1f, 0.55f, e);
                             m.m00 *= k; m.m10 *= k; m.m20 *= k; m.m01 *= k; m.m11 *= k; m.m21 *= k; m.m02 *= k; m.m12 *= k; m.m22 *= k;
                         }
+                        if (farMesh != null && d2 > lod2)
+                        {
+                            bufFar[nf++] = m; drawnGrassFar++;
+                            if (nf == bufFar.Length) { FlushFar(p, farMesh, nf); nf = 0; }
+                            continue;
+                        }
+                        if (grass) drawnGrassNear++;
                         buf[n++] = m;
                         if (n == buf.Length) { Flush(p, mesh, n); n = 0; }
                     }
                 }
                 if (n > 0) Flush(p, mesh, n);
+                if (nf > 0) FlushFar(p, farMesh, nf);
+            }
+            foreach (var (k, m) in showcase)
+            {
+                var mesh = (k & 1) == 0 ? protos[k >> 1] : protos2[k >> 1] ?? protos[k >> 1];
+                if (mesh == null) continue;
+                buf[0] = m; Flush(k >> 1, mesh, 1);
             }
         }
 
-        void Flush(int p, Mesh mesh, int n) => Graphics.RenderMeshInstanced(rps[p], mesh, 0, buf, n);
+        void Flush(int p, Mesh mesh, int n) { drawnInstances += n; Graphics.RenderMeshInstanced(rps[p], mesh, 0, buf, n); }
+        void FlushFar(int p, Mesh mesh, int n) { drawnInstances += n; Graphics.RenderMeshInstanced(rps[p], mesh, 0, bufFar, n); }
 
         static int TileKey(int f, int ti, int tj) => (f * Tiles + ti) * Tiles + tj;
 
@@ -779,6 +904,40 @@ namespace EvolutionReplay
             }
         }
 
+        /// <summary>Where the grass grows thick (1) or leaves bare earth (0): patches some 4 to 10 m across, bigger and
+        /// closer where it is wet, small and scattered in the dry belt and under trees. pb: a point on the base sphere; wd:
+        /// signed distance to water (< 0 on land); T: mean temperature; under: tree cover 0..1. The ground shader works
+        /// out the same mask (EvoGrass.hlsl EvoGrassPatch) to lay dark grassy soil under the patches: keep them alike.</summary>
+        static float GrassPatch(Vector3 pb, float wd, float T, float under) => Edge(GrassCut(wd, T, under) - 0.08f, GrassCut(wd, T, under) + 0.14f, GrassPatchRaw(pb));
+        static float GrassPatchRaw(Vector3 pb) => Noise3(pb * 0.17f + new Vector3(31.7f, 31.7f, 31.7f)) * 0.72f + Noise3(pb * 0.45f + new Vector3(3.1f, 3.1f, 3.1f)) * 0.28f;
+        /// <summary>The patch noise level the grass starts above: lower (more grass) where it is wet, higher in the dry belt
+        /// and under trees. A sheet carries this without the trees' part (its Y scale) and the shader adds that from the
+        /// canopy map, as the ground does.</summary>
+        static float GrassCut(float wd, float T, float under) => Mathf.Lerp(0.42f, 0.2f, Edge(-30f, -6f, wd)) + 0.1f * Mathf.Clamp01((T - 0.86f) * 6f) + 0.12f * under;
+
+        /// <summary>Where wildflowers gather (0..1): drifts a few metres across with plain lawn between (Inspo/STYLE.md 7).</summary>
+        static float FlowerDrift(Vector3 pb) => Edge(0.58f, 0.8f, Noise3(pb * 0.23f + new Vector3(7.3f, 1.9f, 4.4f)));
+
+        static float Frac(float x) => x - Mathf.Floor(x);
+        /// <summary>EvoStyle.hlsl's EvoNoise3 (value noise from a sin-free hash), exactly, so CPU and GPU masks agree.</summary>
+        static float Hash13(float x, float y, float z)
+        {
+            x = Frac(x * 0.1031f); y = Frac(y * 0.1031f); z = Frac(z * 0.1031f);
+            float d = x * (z + 31.32f) + y * (y + 31.32f) + z * (x + 31.32f);
+            x += d; y += d; z += d;
+            return Frac((x + y) * z);
+        }
+        static float Noise3(Vector3 p)
+        {
+            float ix = Mathf.Floor(p.x), iy = Mathf.Floor(p.y), iz = Mathf.Floor(p.z);
+            float fx = p.x - ix, fy = p.y - iy, fz = p.z - iz;
+            float ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy), uz = fz * fz * (3 - 2 * fz);
+            float a = Hash13(ix, iy, iz), b = Hash13(ix + 1, iy, iz), c = Hash13(ix, iy + 1, iz), d = Hash13(ix + 1, iy + 1, iz);
+            float e = Hash13(ix, iy, iz + 1), g = Hash13(ix + 1, iy, iz + 1), h = Hash13(ix, iy + 1, iz + 1), k = Hash13(ix + 1, iy + 1, iz + 1);
+            float l0 = Mathf.Lerp(Mathf.Lerp(a, b, ux), Mathf.Lerp(c, d, ux), uy), l1 = Mathf.Lerp(Mathf.Lerp(e, g, ux), Mathf.Lerp(h, k, ux), uy);
+            return Mathf.Lerp(l0, l1, uz);
+        }
+
         /// <summary>Lay out one tile: every lattice cell in it, all of them (the draw thins them with distance by rank).</summary>
         void Build(Tile tile, float tick)
         {
@@ -839,6 +998,33 @@ namespace EvolutionReplay
                     float digs = memory.Digging(p, tick);
                     float nesty = Edge(0.8f, 4f, memory.Nesting(p, tick));                 // a nesting ground: trampled, bedded, strewn with shell
                     float grassy = (1f - dirt) * (1f - sand) * (1f - 0.55f * under) * (1f - 0.75f * trail) * (1f - 0.85f * high) * (1f - 0.55f * nesty);
+                    // the CG grass grows in patches (Savage Planet): thick islands with bare earth between, the islands
+                    // bigger and closer where it is wet, small and scattered in the dry
+                    float patch = 1f;
+                    if (grassMat != null)
+                    {
+                        patch = GrassPatch(p, wd, T, under);
+                        grassy *= Mathf.Lerp(0.12f, 1.25f, patch);
+                    }
+                    // the lawn: one sheet of tufts a cell, laid as a carpet over everything grassy; the shader shrinks away
+                    // the tufts outside the patches (the cut rides in the sheet's Y scale). Cells wholly in a gap get none.
+                    if (grassMat != null && graze < 0.25f && !(bare.Count > 0 && Bare(p)))
+                    {
+                        float lawn = (1f - dirt) * (1f - sand) * (1f - 0.75f * trail) * (1f - 0.85f * high) * (1f - 0.55f * nesty) * (1f - 0.4f * under);
+                        float cold = Edge(0.34f, 0.2f, T), dryness = Mathf.Clamp01((T - 0.86f) * 6f);
+                        float cut0 = GrassCut(wd, T, 0f);
+                        if (lawn > 0.2f && U(h, 33) < lawn * 1.4f && U(h, 34) >= cold * 0.8f && GrassPatchRaw(p) > cut0 - 0.08f - 0.2f)
+                        {
+                            P sk = U(h, 35) < dryness * 0.8f ? P.GrassDry : wd > -10f + (U(h, 36) - 0.5f) * 10f ? P.GrassLush : P.GrassMeadow;
+                            var cdir = EvoPlanet.ToUnity(EvoPlanet.FaceDir(f, i + 0.5f, j + 0.5f, N)).normalized;   // the cell's middle: sheets tile
+                            var cp = cdir * Rr;
+                            float s = 0.95f + 0.15f * U(h, 37);
+                            if (world.UnderRiver(cp, 0.6f * s) || world.SpotAt(cp).wet) goto noLawn;   // its tufts would stand in the shallows
+                            var sq = world.Tilt(cp) * EvoPlanet.FrameRotation(cp) * Quaternion.Euler(0, U(h, 38) * 360f, 0);
+                            Add(sk, Matrix4x4.TRS(cdir * (Rr + world.SpotAt(cp).terrain - 0.03f), sq, new Vector3(s, s * (1f + cut0), s)));
+                        }
+                    }
+                    noLawn:
                     float roll = U(h, 3), lit = U(h, 11), w = U(h, 12);
                     P kind;
                     if (digs > 2f && U(h, 14) < 0.35f) kind = P.Mound;                     // where the diggers dig in
@@ -858,7 +1044,7 @@ namespace EvolutionReplay
                         float dry = Mathf.Clamp01((T - 0.86f) * 6f) * 0.8f, cold = Edge(0.34f, 0.2f, T);
                         float u = U(h, 9), v = U(h, 5);
                         if (graze > 0.2f && u < graze) kind = P.Stubble;                       // grazed short
-                        else if (v < 0.04f) kind = U(h, 6) < 0.5f ? P.FlowersLight : P.FlowersWarm;
+                        else if (v < 0.015f + 0.14f * FlowerDrift(p)) kind = U(h, 6) < 0.62f ? P.FlowersLight : P.FlowersWarm;   // in drifts
                         else if (cold > 0.3f) kind = u < 0.45f * cold ? P.Lichen : u < 0.55f ? P.Moss : P.GrassMeadow;
                         else if (u < dry) kind = v < 0.2f ? P.Bladders : v < 0.35f ? P.Nubs : P.GrassDry;
                         else if (wd > -10f) kind = v < 0.3f ? P.Reeds : v < 0.4f ? P.Frond : v < 0.47f ? P.TallGrass : P.GrassLush;
@@ -870,6 +1056,11 @@ namespace EvolutionReplay
                     if (!Has(kind)) continue;                                              // a parts-only kind without its part
                     if (bare.Count > 0 && !Tilts(kind) && Bare(p)) continue;                // a home or colony: nothing grows here
                     if (kind == P.Log) size = Mathf.Max(size, 0.8f) * (0.9f + 0.6f * U(h, 13));
+                    if (CgGrass(kind))
+                    {
+                        if (Lawn(kind)) continue;                                           // the cell's sheet is its lawn
+                        size *= Mathf.Lerp(0.6f, 1.15f, patch);                             // a patch's middle grows tall, its edge short
+                    }
                     Add(kind, Matrix4x4.TRS(at, Orient(kind, p, q), Vector3.one * size));
                 }
             // a sphere round what it holds, for culling (things stand up to a couple of metres; logs lie long)

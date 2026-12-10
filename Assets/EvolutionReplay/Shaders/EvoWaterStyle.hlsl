@@ -12,6 +12,9 @@
 #ifndef EVO_WATER_STYLE_INCLUDED
 #define EVO_WATER_STYLE_INCLUDED
 
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareOpaqueTexture.hlsl"
+
 #define EVO_WATER_GLOSS 110       // sun glint tightness
 #define EVO_WATER_GLINT 1.3       // sun glint strength
 
@@ -77,6 +80,90 @@ half3 EvoIceColor(float3 positionWS, half3 up, half3 viewDir, Light light, half 
     EvoSurface s = EvoDefaultSurface(SRGBToLinear(half3(0.780, 0.863, 0.816)), up);   // palette 8, as EvoVertexLit's ice
     s.wrap = 0.5; s.rim = 0.3; s.spec = 0.6; s.gloss = 0.8; s.sss = 0;
     return EvoShadeRaw(s, positionWS, viewDir, light.direction, light.color, shadow, 1, 1);
+}
+
+// ---- the stylized CG water (Inspo/STYLE.md section 10): you see into it. The scene behind the surface (URP's depth and
+// opaque textures) gives how much water a pixel looks through; the bed shows through the shallows, bent a little by the
+// ripples and tinted turquoise, and fades into the lit deep colour as the water thickens; light ripples across the
+// shallow bed; and wherever the water meets something (a bank, a rock, a leg) a crisp foam rim hugs it.
+
+// the ripples' height: two layers of noise drifting different ways
+float EvoRippleH(float3 p, float t)
+{
+    return EvoNoise3(p * 0.9 + float3(t * 0.35, t * 0.1, t * 0.2)) * 0.6 + EvoNoise3(p * 2.3 - float3(t * 0.2, t * 0.5, t * 0.3) + 7.0) * 0.4;
+}
+// a smooth rippled normal about up (amp: how much they tilt it), calmer in the distance where they would only shimmer
+float3 EvoWaterRipple(float3 pw, float3 up, float t, float amp)
+{
+    float3 t1 = normalize(cross(up, abs(up.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0))), t2 = cross(up, t1);
+    float e = 0.12;
+    float h0 = EvoRippleH(pw, t), h1 = EvoRippleH(pw + t1 * e, t), h2 = EvoRippleH(pw + t2 * e, t);
+    float far = saturate(1 - length(fwidth(pw)) * 4);
+    return normalize(up - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * amp * far);
+}
+
+struct EvoUnder
+{
+    half3 bed;       // the scene under the water (refracted)
+    float depth;     // how far the view travels through the water to reach it (world units)
+    float edge;      // the same, straight down to the first thing under the surface (unbent: for the foam rim)
+    float3 bedWS;    // where on the bed
+};
+// what lies under the water at this pixel. positionCS: the fragment's SV_POSITION; n: the surface normal (bends the view)
+EvoUnder EvoWaterUnder(float4 positionCS, float3 pw, float3 n, float bend)
+{
+    EvoUnder u;
+    float2 uv = GetNormalizedScreenSpaceUV(positionCS);
+    float surfEye = LinearEyeDepth(positionCS.z, _ZBufferParams);
+    float sceneEye = LinearEyeDepth(SampleSceneDepth(uv), _ZBufferParams);
+    float thick = max(0, sceneEye - surfEye);
+    // the depth texture says something is in front of this visible water pixel: it is not in the colour (a depth-only
+    // or half-res mismatch). Read nothing through it: treat the water there as deep
+    bool blind = sceneEye < surfEye - 0.25;
+    if (blind) thick = 50;
+    float rayK = length(pw - _WorldSpaceCameraPos) / max(surfEye, 1e-4);   // world length per unit of eye depth
+    u.edge = blind ? 50 : thick * rayK;
+    // refraction: the view bends with the ripples, more through deeper water; not where the bent view lands on
+    // something in front of the water (it would pull a bank or a leg into the water)
+    float3 nV = mul((float3x3)UNITY_MATRIX_V, n);
+    float2 uv2 = uv + nV.xy * bend * saturate(thick * 1.5) / max(surfEye * 0.15, 1);
+    float scene2 = LinearEyeDepth(SampleSceneDepth(uv2), _ZBufferParams);
+    if (blind) uv2 = uv; else if (scene2 > surfEye) thick = scene2 - surfEye; else uv2 = uv;
+    u.bed = SampleSceneColor(uv2);
+    u.depth = blind ? 1e4 : thick * rayK;   // 1e4: closed (EvoWaterSeen)
+    u.bedWS = _WorldSpaceCameraPos + (pw - _WorldSpaceCameraPos) * ((surfEye + thick) / max(surfEye, 1e-4));
+    return u;
+}
+
+// light rippling across a shallow bed: thin bright lines where two drifting noise fields cross their middle value
+float EvoCaustic(float3 p, float t)
+{
+    float a = 1 - abs(EvoNoise3(p * 1.7 + float3(t * 0.3, t * 0.2, 0)) * 2 - 1);
+    float b = 1 - abs(EvoNoise3(p * 2.3 - float3(0, t * 0.25, t * 0.3) + 5.0) * 2 - 1);
+    return pow(saturate(a), 10) + pow(saturate(b), 10);
+}
+
+// the water's colour, seen into: the bed (tinted toward the shallow colour as it sinks, with caustics where the sun
+// reaches it) fading into `lit` (the water body, lit and reflecting the sky) as the view goes deeper. absorb: how
+// quickly (per unit) the water closes over the bed
+half3 EvoWaterSeen(EvoUnder u, half3 lit, half3 shallow, half absorb, half fres, Light light, half shadow, float t, float3 up)
+{
+    // never fully closes (the bed always shows a little: toon water), unless the bed can't be read (EvoWaterUnder 'blind')
+    half a = u.depth > 1e3 ? 1 : (1 - exp(-u.depth * absorb)) * 0.82;
+    half tintK = saturate(u.depth * 1.2);
+    half3 bed = u.bed * lerp(half3(1, 1, 1), shallow * 1.8, tintK * 0.8);
+    float fw = length(fwidth(u.bedWS));
+    half caus = EvoCaustic(u.bedWS, t) * saturate(1 - fw * 3) * (1 - a) * saturate(dot(up, light.direction) * 2) * shadow;
+    bed += light.color * shallow * caus * 0.6;
+    // a film at the edge stays clear, even edge-on
+    return lerp(bed, lit, saturate(max(a, fres * 0.55 * saturate(u.depth * 2.5))));
+}
+
+// the foam rim where the water meets anything: a crisp, wobbling band (1 on it)
+float EvoContactFoam(EvoUnder u, float3 pw, float t, float width)
+{
+    float wob = EvoNoise3(pw * 3.0 + float3(t * 0.4, 0, t * 0.3)) * 0.6 + EvoNoise3(pw * 7.0 - float3(0, t * 0.6, 0)) * 0.4;
+    return Crisp(u.edge, width * (0.6 + 0.8 * wob), fwidth(u.edge) + 1e-4);
 }
 
 #endif

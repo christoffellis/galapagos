@@ -39,6 +39,12 @@ namespace EvolutionReplay
         // isn't kept waiting behind ones round the back of the camera
         bool inView = true;
         readonly Matrix4x4[] chunk = new Matrix4x4[1023];
+        // L-tree bodies with how grown each is (_EvoGrow: its thorns and aerial roots grow in with it, EvoVertexLit EvoEmerge)
+        readonly Dictionary<Mesh, (List<Matrix4x4> m, List<float> g)> growBatch = new Dictionary<Mesh, (List<Matrix4x4>, List<float>)>(),
+                                                                       growBatchFar = new Dictionary<Mesh, (List<Matrix4x4>, List<float>)>();
+        readonly float[] growChunk = new float[1023];
+        MaterialPropertyBlock growProps;
+        static readonly int GrowId = Shader.PropertyToID("_EvoGrow");
         public int drawn, deadCount;
         /// <summary>Ground kept bare (the player's home, SimRun.HOME_CLEAR): no plant is drawn inside, dead or alive.</summary>
         public readonly List<(Vector3 p, float r2)> clearings = new List<(Vector3, float)>();
@@ -157,6 +163,22 @@ namespace EvolutionReplay
             return fruitCache[key] = Fruit(st, v, level, lk, close);
         }
 
+        /// <summary>Plant b's leaf colour as it is drawn (its kind and its genes now), for the grass round it (EvoCanopy).</summary>
+        public Color LeafColourOf(int b, float tick)
+        {
+            // as drawn: a withered plant (vigour under 0.4) wears its leaves wilted, olive-brown
+            data.BushAt(b, tick, out _, out _, out float vig, out bool dead, out _);
+            int state = dead ? 2 : vig < 0.4f ? 1 : 0;
+            if (data.HasPlantGenes)
+            {
+                var life = data.PlantAt(b, tick);
+                var st = styleOf[Mathf.Clamp(life.kind, 0, styleOf.Length - 1)];
+                return Wilt(LeafColour(st, giH >= 0 ? LookOf(life, st) : DefaultLook(st)), state);
+            }
+            var s = styleOf[Mathf.Clamp(Mathf.RoundToInt(data.bushes[b].z), 0, styleOf.Length - 1)];
+            return Wilt(LeafColour(s, DefaultLook(s)), state);
+        }
+
         // ------------------------------------------------------------ colours
         static Color LeafColour(Style st, in Look lk)
         {
@@ -213,6 +235,7 @@ namespace EvolutionReplay
         {
             public string part; public Prim fallback; public Matrix4x4 m; public Tone tone;
             public float shade, jitter, wobble;
+            public bool nearOnly;                        // left off the far copy (an L-tree's thorns, hanging roots)
         }
 
         /// <summary>A leafy mass of the canopy as an ellipsoid (plant space, y up).</summary>
@@ -230,6 +253,14 @@ namespace EvolutionReplay
             public Vector3 centre;
             public float size = 1f;                      // a typical canopy radius (mods scale with it)
             public float unit = 1f;                      // L-trees: Form units per planet unit (EvoPlants.LTreeUnit)
+            public float leafCard = 1f;                  // L-trees: leaf card size (its leaf genes: bigger, broader leaves)
+            public float fluff;                          // L-trees: its fruit's seed fluff (the fruit cells' spikiness)
+            public float luminous;                       // L-trees: how much its leaves glow at night (its leaf colour gene)
+            public bool lsys;                            // an L-tree: its features are its own (no gene mods)
+
+            /// <summary>A piece that carries its own colours (and growth data): placed as it is.</summary>
+            public void Own(Prim prim, Tone tone, bool nearOnly = false)
+                => pieces.Add(new Piece { fallback = prim, m = Matrix4x4.identity, tone = tone, shade = 1f, jitter = 0.04f, nearOnly = nearOnly });
 
             public void Add(string part, Prim fallback, Vector3 at, Quaternion q, Vector3 s, Tone tone, float shade = 1f, float jitter = 0.1f, float wobble = 0f)
                 => pieces.Add(new Piece { part = part, fallback = fallback, m = Matrix4x4.TRS(at, q, s), tone = tone, shade = shade, jitter = jitter, wobble = wobble });
@@ -504,12 +535,15 @@ namespace EvolutionReplay
         /// <summary>The body's geometry (no Unity objects, so it can be built and checked anywhere).</summary>
         EvoWorld.MeshBuilder BuildBody(Style st, int variant, int state, Look lk, bool far, Form given = null)
         {
-            var mb = new EvoWorld.MeshBuilder();
+            // soft-CG parts are one flat colour per role: the gradient is painted here, darker where each part meets
+            // the ground or the piece below, lighter toward its top (Inspo/STYLE.md)
+            var mb = new EvoWorld.MeshBuilder { contact = 0.35f, topLift = 0.1f };
             var rng = new System.Random(1000 + (int)st * 31 + variant * 7);
             var form = given ?? FormOf(st, variant, state, lk);
             var leaf = Wilt(LeafColour(st, lk), state);
             foreach (var p in form.pieces)
             {
+                if (far && p.nearOnly) continue;
                 Color col;
                 switch (p.tone)
                 {
@@ -519,12 +553,52 @@ namespace EvolutionReplay
                     case Tone.Pale: col = EvoPalette.BarkPale; break;
                     default: col = st == Style.Nut ? EvoPalette.Shadow : Bark; break;
                 }
+                mb.surface = p.tone == Tone.Bark || p.tone == Tone.Dead ? EvoWorld.MeshBuilder.SurfaceBark : (byte)0;   // bark detail (shader)
                 var prim = p.part != null ? Part(p.part, far, p.fallback) : p.fallback;
+                int shell = p.tone == Tone.Leaf && state != 2 ? LeafClusters(p.part) : 0;
+                if (shell > 0)
+                {
+                    // a leafy crown: the piece itself, darker and smaller, fills the inside; painterly leaf cards over and
+                    // through it make the soft ball and its feathery outline (fewer, bigger cards on the far copy)
+                    var core = col * 0.7f; core.a = col.a;
+                    int v0 = mb.v.Count;
+                    mb.Add(prim, p.m * Matrix4x4.Scale(Vector3.one * 0.78f), core, rng, p.jitter, p.wobble);
+                    mb.MarkUV(v0, new Vector4(0.3f, 0f, 0f, 0f));
+                    // an L-tree's leaf genes set the card size: big broad leaves make fewer, bigger cards
+                    float lc = form.leafCard;
+                    int cards = Mathf.Max(12, Mathf.RoundToInt((far ? shell / 2 : shell) / (lc * lc)));
+                    float gl0 = mb.glow;
+                    mb.glow = form.luminous * LTreeGlow;                                     // luminous leaves glow at night
+                    mb.AddLeafCards(p.m, col, rng, cards, (far ? 0.5f : 0.36f) * lc, LeafBright, p.part == "Crown_Conifer");
+                    mb.glow = gl0;
+                    continue;
+                }
+                bool bushBody = p.tone == Tone.Leaf && state != 2 && p.part != null && p.part.StartsWith("Bush_");
+                if (bushBody && form.canopy.Count > 0)
+                {
+                    // a bush body (authored from the ground up): itself the darker inside, cards over its canopy ellipsoid
+                    var core = col * 0.7f; core.a = col.a;
+                    int v0 = mb.v.Count;
+                    mb.Add(prim, p.m, core, rng, p.jitter, p.wobble);
+                    mb.MarkUV(v0, new Vector4(0.3f, 0f, 0f, 0f));
+                    var cm = form.canopy[form.canopy.Count - 1];
+                    mb.AddLeafCards(Matrix4x4.TRS(cm.c, Quaternion.identity, cm.r * 1.02f), col, rng, far ? 40 : 90, far ? 0.5f : 0.36f, LeafBright);
+                    continue;
+                }
                 mb.Add(prim, p.m, col, rng, p.jitter, p.wobble);
             }
-            if (state != 2) Mods(mb, form, st, variant, state, lk, leaf, rng);
+            mb.surface = 0;
+            // the old gene mods (thorns, seed puffs, big leaves, vines, stilt roots, runners) only on plants without an
+            // L-system: an L-tree grows its own (LTreeFeatures)
+            if (state != 2 && !form.lsys) Mods(mb, form, st, variant, state, lk, leaf, rng);
             return mb;
         }
+
+        /// <summary>How much lighter the leaf cards are than the plant's leaf colour (the core under them keeps 0.7).</summary>
+        const float LeafBright = 1.1f;
+
+        /// <summary>Leaf cards in a crown piece (0: not a leafy crown: cactus, pads keep their shape).</summary>
+        static int LeafClusters(string part) => part == "Crown_Round" || part == "Crown_Flat" ? 110 : part == "Crown_Lobe" ? 64 : part == "Crown_Conifer" ? 70 : 0;
 
         /// <summary>The genes' visible extras, each attached to the canopy and trunk that are actually drawn:
         /// thorns bristling from the canopy surface, seed puffs standing on top, jungle leaves drooping from the rim and
@@ -674,10 +748,17 @@ namespace EvolutionReplay
             return m;
         }
 
-        void AddFruit(EvoWorld.MeshBuilder mb, Prim part, Matrix4x4 m, Color col, System.Random rng, float radius)
+        void AddFruit(EvoWorld.MeshBuilder mb, Prim part, Matrix4x4 m, Color col, System.Random rng, float radius, Matrix4x4? puff = null)
         {
             int v0 = mb.v.Count, t0 = mb.t.Count;
             mb.Add(part, m, col, rng, 0.1f);
+            if (puff.HasValue)
+            {
+                // an L-tree's seed fluff (Form.fluff): a soft pale puff on the fruit, part of it (eaten with it)
+                float gl = mb.glow; mb.glow = 0f;
+                mb.Add(Blob, puff.Value, Fluff, rng, 0.06f, 0.04f);
+                mb.glow = gl;
+            }
             building.at.Add(new Vector4(m.m03, m.m13, m.m23, radius));
             building.range.Add(new FruitRange { v0 = v0, vn = mb.v.Count - v0, t0 = t0, tn = mb.t.Count - t0 });
         }
@@ -713,7 +794,7 @@ namespace EvolutionReplay
                     var mesh = w == 0 ? f.fm : f.fall;
                     if (mesh == null || !fruitSets.TryGetValue(mesh, out var set)) continue;
                     float sc = (f.m.lossyScale.x + f.m.lossyScale.y + f.m.lossyScale.z) / 3f;
-                    int hidden = f.b != hidePlant ? 0 : mesh == hideA ? maskA : mesh == hideB ? maskB : 0;
+                    int hidden = w == 0 ? f.offA : f.offB;
                     for (int q = 0; q < set.at.Count; q++)
                     {
                         if ((hidden >> q & 1) != 0) continue;
@@ -729,21 +810,61 @@ namespace EvolutionReplay
             return found;
         }
 
-        /// <summary>Take fruit off one plant: those eaten (or being eaten) from it, as bit masks over the fruit of its
-        /// hanging-fruit mesh a and windfall mesh b (plant -1: none). Drawn so from the next frame; a mask only counts
-        /// while the plant still shows that mesh (when its fruit level changes, all of the new level shows).</summary>
-        public void Hide(int plant, Mesh a, int ma, Mesh b, int mb) { hidePlant = plant; hideA = a; maskA = ma; hideB = b; maskB = mb; }
-        int hidePlant = -1, maskA, maskB; Mesh hideA, hideB;
+        // ---- fruit stays where it is. Every plant hangs its fruit in the same HangSlots places at every fruit level (and
+        // near or far): the level only says how many show, in SlotOrder, so fruit never jumps when the amount changes.
+        // A slot eaten (by the player, Hide) stays empty for that plant life until the fruit regrows past what the rest
+        // can hold, so taking one fruit takes that fruit and no other moves or reappears.
+        public const int HangSlots = 7;
+        static readonly int[] SlotOrder = { 1, 5, 3, 0, 6, 2, 4 };      // the first two low and high, then filling in
+        static int HangCount(int level) => level <= 0 ? 2 : level == 1 ? 4 : HangSlots;
+        readonly Dictionary<int, (int life, int a, int b)> eatenSlots = new Dictionary<int, (int, int, int)>();
 
-        Mesh Hidden(Mesh m, int b, bool fallen)
+        /// <summary>Take fruit off one plant: those eaten (or being eaten) from it, as bit masks over the slots of its
+        /// hanging fruit (a) and windfall (b) (plant -1: none). They stay off for that plant life (eatenSlots); the meshes
+        /// passed are no longer needed (every mesh of a plant shares its slots).</summary>
+        public void Hide(int plant, Mesh a, int ma, Mesh b, int mb)
         {
-            if (m == null || b != hidePlant) return m;
-            int mask = m == hideA ? maskA : m == hideB ? maskB : 0;
-            if (mask == 0 || !fruitSets.TryGetValue(m, out var set)) return m;
-            mask &= (1 << set.at.Count) - 1;
-            if (mask == 0) return m;
+            hidePlant = plant; maskA = ma; maskB = mb;
+            if (plant < 0 || (ma | mb) == 0) return;
+            eatenSlots.TryGetValue(plant, out var e);
+            int life = lifeTickOf.TryGetValue(plant, out int lt) ? lt : e.life;
+            if (e.life != life) e = (life, 0, 0);
+            eatenSlots[plant] = (life, e.a | ma, e.b | mb);
+        }
+        int hidePlant = -1, maskA, maskB;
+        readonly Dictionary<int, int> lifeTickOf = new Dictionary<int, int>();   // the plant life each drawn plant shows
+
+        /// <summary>Which hanging-fruit slots of plant b (this life) are empty when count fruit show: the eaten ones, and
+        /// those past count in SlotOrder. Fallen: the eaten windfall.</summary>
+        int OffSlots(int b, int life, bool fallen, int count, bool windfall)
+        {
+            lifeTickOf[b] = life;
+            eatenSlots.TryGetValue(b, out var e);
+            if (e.life != life) { e = (life, 0, 0); if (eatenSlots.ContainsKey(b)) eatenSlots.Remove(b); }
+            if (fallen) return e.b;
+            int eaten = e.a | (b == hidePlant ? maskA : 0);
+            if (!windfall && e.b != 0) { e.b = 0; eatenSlots[b] = e; }                  // the windfall is gone: it can fall again
+            int free = 0; for (int q = 0; q < HangSlots; q++) if ((eaten >> q & 1) == 0) free++;
+            if (count > free && e.a != 0) { e.a = 0; eatenSlots[b] = e; eaten = b == hidePlant ? maskA : 0; }   // regrown
+            int on = 0, n = 0;
+            foreach (int q in SlotOrder)
+            {
+                if (n >= count) break;
+                if ((eaten >> q & 1) != 0) continue;
+                on |= 1 << q; n++;
+            }
+            return ((1 << HangSlots) - 1) & ~on;
+        }
+
+        /// <summary>The fruit mesh m without the fruit in off (bit per fruit), cached per mask.</summary>
+        Mesh Without(Mesh m, int off)
+        {
+            if (m == null || off == 0 || !fruitSets.TryGetValue(m, out var set)) return m;
+            off &= (1 << set.at.Count) - 1;
+            if (off == 0) return m;
+            if (off == (1 << set.at.Count) - 1) return null;
             set.without ??= new Dictionary<int, Mesh>();
-            if (set.without.TryGetValue(mask, out var done)) return done;
+            if (set.without.TryGetValue(off, out var done)) return done;
             var tris = m.triangles;
             var keep = new List<int>(tris.Length);
             int at = 0;
@@ -751,15 +872,15 @@ namespace EvolutionReplay
             {
                 var r = set.range[q];
                 for (int i = at; i < r.t0; i++) keep.Add(tris[i]);        // anything between fruit (none today)
-                if ((mask >> q & 1) == 0) for (int i = r.t0; i < r.t0 + r.tn; i++) keep.Add(tris[i]);
+                if ((off >> q & 1) == 0) for (int i = r.t0; i < r.t0 + r.tn; i++) keep.Add(tris[i]);
                 at = r.t0 + r.tn;
             }
             for (int i = at; i < tris.Length; i++) keep.Add(tris[i]);
             var o = new Mesh { name = m.name + " eaten", indexFormat = IndexFormat.UInt32 };
-            o.vertices = m.vertices; o.normals = m.normals; o.colors32 = m.colors32;
+            o.vertices = m.vertices; o.normals = m.normals; o.colors32 = m.colors32; var euv = new List<Vector4>(); m.GetUVs(0, euv); if (euv.Count > 0) o.SetUVs(0, euv); m.GetUVs(1, euv); if (euv.Count > 0) o.SetUVs(1, euv);
             o.SetTriangles(keep, 0); o.RecalculateBounds();
-            if (set.without.Count > 32) { foreach (var x in set.without.Values) Object.Destroy(x); set.without.Clear(); }
-            return set.without[mask] = o;
+            if (set.without.Count > 80) { foreach (var x in set.without.Values) Object.Destroy(x); set.without.Clear(); }
+            return set.without[off] = o;
         }
 
         /// <summary>The picked fruit alone, centred on itself (plant-space size: draw it with the plant's scale).</summary>
@@ -789,7 +910,7 @@ namespace EvolutionReplay
             var rng = new System.Random(5000 + (int)st * 31 + variant * 7 + level);
             float r = variant / (float)Variants + 0.1f, phase = r * 6f;
             bool flowers = level == 3, fallen = level == 4;
-            int count = flowers ? 8 : fallen ? 5 : level == 0 ? 2 : level == 1 ? 4 : 7;
+            int count = flowers ? 8 : fallen ? 5 : HangSlots;              // hanging fruit: every slot (OffSlots picks those shown)
             mb.glow = st == Style.Nut || flowers ? 0f : 0.22f + 0.14f * lk.sugar;   // fruit glows at night (sweeter brighter); flowers don't, so only food shines
             float size = lk.sugar == 0 ? 0.75f : lk.sugar == 1 ? 1f : 1.3f;
             // L-trees: one real fruit size on every plant, bush or giant (its Form is drawn shrunk by 1 / unit)
@@ -800,6 +921,7 @@ namespace EvolutionReplay
             // the authored fruit, nut or seed pod (unit size like the gem it replaces, a touch bigger for its stem)
             var fruit = Part(st == Style.Nut ? "Nut" : st == Style.Kelp ? "SeedPod" : "Fruit", !close, Gem);
             float fk = fruit == Gem ? 1f : 1.15f;
+            var blossom = flowers ? Part("Blossom", !close, null) : null;
             Quaternion Hang(int q) => fruit == Gem ? Quaternion.Euler(q * 30, q * 50, 0) : Quaternion.Euler((q % 3 - 1) * 12f, q * 70f, 0);
             float fr = (st == Style.Tree ? 0.24f : st == Style.Nut ? 0.24f : st == Style.Thorn ? 0.17f : lk.succ == 1 ? 0.15f : 0.18f) * size * fk;
             for (int q = 0; q < count; q++)
@@ -814,13 +936,19 @@ namespace EvolutionReplay
                 }
                 if (flowers)
                 {
-                    // small open blossoms over the outside of the canopy, facing out
+                    // small open blossoms over the outside of the canopy, facing out: the authored soft-CG flower
+                    // (EvoFruit.glb Blossom: its petals take the flower colour, the centre keeps its pollen yellow)
                     Vector3 p, nrm;
                     if (st == Style.Kelp) { nrm = Spread(q, count, 0.1f, 0.4f, phase); p = form.centre + nrm * 0.8f; }
                     else p = form.Surface(Spread(q, count, -0.15f, 0.95f, phase), out nrm);
-                    var rot = Quaternion.FromToRotation(Vector3.up, nrm);
-                    mb.Add(Gem, Matrix4x4.TRS(p + nrm * 0.02f * uk, rot, new Vector3(0.16f, 0.05f, 0.16f) * uk), col, rng, 0.08f);
-                    mb.Add(Gem, Matrix4x4.TRS(p + nrm * 0.05f * uk, rot, Vector3.one * 0.05f * uk), EvoPalette.Get(18), rng, 0.05f);
+                    var rot = Quaternion.FromToRotation(Vector3.up, nrm) * Quaternion.Euler(0f, q * 47f, 0f);
+                    if (blossom != null)
+                        mb.Add(blossom, Matrix4x4.TRS(p + nrm * 0.03f * uk, rot, Vector3.one * 0.17f * uk * (0.85f + 0.3f * ((q * 0.618f) % 1f))), col, rng, 0.06f);
+                    else
+                    {
+                        mb.Add(Gem, Matrix4x4.TRS(p + nrm * 0.02f * uk, rot, new Vector3(0.16f, 0.05f, 0.16f) * uk), col, rng, 0.08f);
+                        mb.Add(Gem, Matrix4x4.TRS(p + nrm * 0.05f * uk, rot, Vector3.one * 0.05f * uk), EvoPalette.Get(18), rng, 0.05f);
+                    }
                     continue;
                 }
                 if (st == Style.Kelp)
@@ -840,12 +968,45 @@ namespace EvolutionReplay
                 // round the outside of the canopy (on top of a cactus), half out of the leaves
                 var dir = lk.succ == 1 && st != Style.Tree ? Spread(q, count, 0.55f, 0.98f, phase) : Spread(q, count, -0.45f, 0.5f, phase);
                 var at = form.Surface(dir, out var n);
-                AddFruit(mb, fruit, Matrix4x4.TRS(at + n * fr * (form.pieces.Count > 2 ? 0.25f : 0f), Hang(q), Vector3.one * fr), col, rng, fr);   // one-piece bodies are approximated: seat deeper
+                var fc = at + n * fr * (form.pieces.Count > 2 ? 0.25f : 0f);
+                Matrix4x4? puff = null;
+                if (form.fluff > 0.3f)
+                {
+                    float pk = fr * Mathf.Lerp(0.55f, 1.1f, Mathf.InverseLerp(0.3f, 1f, form.fluff));
+                    puff = Matrix4x4.TRS(fc + n * fr * 0.85f, Quaternion.FromToRotation(Vector3.up, n), new Vector3(pk, pk * 0.8f, pk));
+                }
+                AddFruit(mb, fruit, Matrix4x4.TRS(fc, Hang(q), Vector3.one * fr), col, rng, fr, puff);   // one-piece bodies are approximated: seat deeper
             }
             return mb;
         }
 
         // ------------------------------------------------------------ draw
+        void AddGrow(Mesh m, in Matrix4x4 mat, bool far, float grow)
+        {
+            if (m == null) return;
+            if (!EvoCull.Visible(m, mat, !far)) return;
+            var bt = far ? growBatchFar : growBatch;
+            if (!bt.TryGetValue(m, out var l)) bt[m] = l = (new List<Matrix4x4>(4), new List<float>(4));
+            l.m.Add(mat); l.g.Add(Mathf.Clamp01(grow));
+        }
+
+        void SubmitGrow(Dictionary<Mesh, (List<Matrix4x4> m, List<float> g)> bt, RenderParams p)
+        {
+            growProps ??= new MaterialPropertyBlock();
+            foreach (var kv in bt)
+            {
+                var (l, gl) = kv.Value;
+                for (int s0 = 0; s0 < l.Count; s0 += chunk.Length)
+                {
+                    int n = Mathf.Min(chunk.Length, l.Count - s0);
+                    l.CopyTo(s0, chunk, 0, n); gl.CopyTo(s0, growChunk, 0, n);
+                    growProps.SetFloatArray(GrowId, growChunk);
+                    var r = p; r.matProps = growProps;
+                    Graphics.RenderMeshInstanced(r, kv.Key, 0, chunk, n);
+                }
+            }
+        }
+
         void Add(Mesh m, in Matrix4x4 mat, bool far = false)
         {
             if (m == null) return;
@@ -859,6 +1020,7 @@ namespace EvolutionReplay
         {
             public Vector3 p, up; public float h, r;
             internal int b; internal Matrix4x4 m; internal Mesh fm, fall;   // fruit spots: the plant, its matrix, fruit and windfall meshes
+            internal int offA, offB;                                        // the fruit slots not on it now (eaten, or not grown)
         }
         readonly List<FruitSpot> fruitSpots = new List<FruitSpot>();
         /// <summary>Living tall plants drawn this frame near the camera (where tree nests sit): base, up, height, crown radius.</summary>
@@ -928,6 +1090,10 @@ namespace EvolutionReplay
         }
         /// <summary>Extra L-trees to draw (editor previews): a plant life (its genome in tree, its spot in p) and a yaw.</summary>
         public readonly List<(ReplayData.PlantLife life, float rot)> previewTrees = new List<(ReplayData.PlantLife, float)>();
+        /// <summary>How grown the preview trees are drawn (their features grow in with it; the trees stand full size).</summary>
+        public float previewGrow = 1f;
+        /// <summary>How full of fruit the preview trees are (0: in flower; 0.5 some fruit).</summary>
+        public float previewFull = 0.5f;
         /// <summary>Ground kept bare round the preview trees (r2 0: none).</summary>
         public (Vector3 p, float r2) previewClear;
         /// <summary>Most wood pieces an L-tree is drawn with (its thickest segments).</summary>
@@ -975,7 +1141,7 @@ namespace EvolutionReplay
         /// the branch's end and the others touching the branch. Drawing only: the genome and the sim are untouched.</para></summary>
         Form LTreeForm(Trees.TreeGenome g, Trees.TreeBody b, bool dead, float unit, float flat = 0f, float narrow = 0f)
         {
-            var f = new Form { unit = unit };
+            var f = new Form { unit = unit, lsys = true };
             float S = (float)Trees.TreeForest.Scale * unit;
             Vector3 P(Trees.V3 q) => new Vector3((float)q.x, (float)q.y, (float)q.z) * S;
             int nc = b.count;
@@ -1061,6 +1227,8 @@ namespace EvolutionReplay
             {
                 own[i] = kept[i] ? chainOf[i] : (b.parent[i] >= 0 ? own[b.parent[i]] : -1);
             }
+            LTreeFeatures(f, g, b, dead, S, thick, top, bark, chains, own, kept, R);
+
             var byChain = new List<Vector3>[chains.Count];
             for (int c = 0; c < chains.Count; c++) byChain[c] = new List<Vector3>();
             float lo = float.MaxValue, hi = float.MinValue;
@@ -1251,6 +1419,183 @@ namespace EvolutionReplay
             return f;
         }
 
+        /// <summary>Thorn length on the thorniest wood (real size: Form units at the fruit's reference unit).</summary>
+        public float LTreeThornLen = 0.26f;
+        /// <summary>Luminous leaves: they start to glow below this leaf discolour gene and glow fully at LTreeGlowFull.</summary>
+        public float LTreeGlowFrom = 0.22f, LTreeGlowFull = 0.05f;
+        /// <summary>Glow (vertex alpha, times the material's _GlowBoost at night) of a fully luminous crown's leaves.</summary>
+        public float LTreeGlow = 0.4f;
+        /// <summary>Most aerial roots an L-tree is drawn with.</summary>
+        public int LTreeRootsMax = 28;
+
+        /// <summary>The features an L-tree's genome grows, drawn on the wood that is actually drawn, each growing in with the
+        /// tree (Prim.emerge: _EvoGrow in EvoVertexLit) instead of the old gene mods:
+        /// <para>thorns: the trunk and branch cells' spikiness (what the sim's thorns gene reads), prickles along every
+        /// drawn chain, leaning toward its tip; they sprout from the bark once the tree is about a third grown, the lowest
+        /// first.</para>
+        /// <para>aerial roots: the genome's root block (TreeGrowth: where they hang, how long and thick). Each hangs from the
+        /// drawn branch it belongs to; one long enough reaches the ground and props the tree (a stilt root, splayed out at
+        /// its foot), the rest hang free like vines. They reach down as the tree grows, the tips last.</para>
+        /// <para>leaves: the leaf block's blade size sets the crown's leaf-card size (Form.leafCard); seed fluff: the fruit
+        /// cells' spikiness (what the sim's wind gene reads) puts a seed puff on each fruit (BuildFruit).</para></summary>
+        void LTreeFeatures(Form f, Trees.TreeGenome g, Trees.TreeBody b, bool dead, float S, float thick, float top, Color bark,
+                           List<List<Vector3>> chains, int[] own, bool[] kept, System.Func<int, float> R)
+        {
+            float uk = Mathf.Clamp(f.unit / LTreeFruitRefUnit, 0.35f, 3f);
+            // leaves: blade length x breadth, from a small narrow leaf (0.85x cards) to a big broad one (1.45x)
+            float blade = (float)(g.leafLen * (0.4 + 0.6 * g.leafAspect));
+            f.leafCard = Mathf.Lerp(0.85f, 1.45f, Mathf.Clamp01(blade));
+            f.fluff = Mathf.Clamp01((float)g.traits[(int)Trees.Cell.F].spikiness);
+            // luminous leaves: the leaf cells' discolour gene (inherited and mutated, but no cost or use in the sim). The
+            // base plants sit at 0.43-0.98, so no founder glows; a lineage that drifts low enough lights up at night
+            f.luminous = Ramp(LTreeGlowFrom, LTreeGlowFull, (float)g.traits[(int)Trees.Cell.L].discolour);
+
+            // ---- thorns along the drawn wood
+            {
+                var v = new List<Vector3>(); var nr = new List<Vector3>(); var t = new List<int>(); var cs = new List<Color>(); var em = new List<Vector4>();
+                var rng = new System.Random(b.count * 31 + 7);
+                Color baseC = dead ? EvoPalette.BarkDead : Color.Lerp(bark, ThornCol, 0.35f);
+                Color tipC = dead ? EvoPalette.BarkDead * 1.15f : Color.Lerp(ThornCol, EvoPalette.BarkPale, 0.45f);
+                for (int i = 0; i < b.count; i++)
+                {
+                    if (!kept[i]) continue;
+                    var ty = b.type[i];
+                    if (ty != Trees.Cell.T && ty != Trees.Cell.B) continue;
+                    float spike = (float)g.traits[(int)ty].spikiness;
+                    if (spike < 0.12f) continue;
+                    var s0 = new Vector3((float)b.start[i].x, (float)b.start[i].y, (float)b.start[i].z) * S;
+                    var e0 = new Vector3((float)b.end[i].x, (float)b.end[i].y, (float)b.end[i].z) * S;
+                    var ax = e0 - s0; float len = ax.magnitude;
+                    if (len < 1e-4f) continue;
+                    ax /= len;
+                    float r = R(i);
+                    float tl = LTreeThornLen * uk * (0.35f + 0.65f * spike) + r * 0.25f;
+                    int n = Mathf.Min(24, Mathf.FloorToInt(len / (tl * Mathf.Lerp(2.6f, 0.9f, spike)) + (float)rng.NextDouble()));
+                    var u0 = Vector3.Cross(ax, Mathf.Abs(ax.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+                    var w0 = Vector3.Cross(ax, u0);
+                    for (int q = 0; q < n; q++)
+                    {
+                        float along = (q + 0.5f + 0.3f * ((float)rng.NextDouble() - 0.5f)) / n, a = (float)rng.NextDouble() * 6.2832f;
+                        var d = u0 * Mathf.Cos(a) + w0 * Mathf.Sin(a);
+                        var basePt = s0 + ax * (len * along) + d * r * 0.8f;
+                        var dir = (d * 0.8f + ax * 0.6f).normalized;                       // leaning toward the branch's tip
+                        float L = tl * (0.75f + 0.5f * (float)rng.NextDouble()), br = L * 0.28f;
+                        var tip = basePt + dir * L;
+                        var bu = Vector3.Cross(dir, ax).normalized; var bw = Vector3.Cross(dir, bu);
+                        float start = 0.3f + 0.3f * Mathf.Clamp01(basePt.y / top) + 0.06f * (float)rng.NextDouble();
+                        var pv = new Vector4(basePt.x, basePt.y, basePt.z, start);
+                        int v0 = v.Count;
+                        for (int k = 0; k < 4; k++)
+                        {
+                            float ang = k * 1.5708f;
+                            var o = bu * Mathf.Cos(ang) + bw * Mathf.Sin(ang);
+                            v.Add(basePt + o * br - dir * br * 0.6f); nr.Add((o * 0.8f + dir * 0.3f).normalized); cs.Add(baseC); em.Add(pv);
+                        }
+                        v.Add(tip); nr.Add(dir); cs.Add(tipC); em.Add(pv);
+                        for (int k = 0; k < 4; k++) { t.Add(v0 + k); t.Add(v0 + 4); t.Add(v0 + (k + 1) % 4); }
+                    }
+                }
+                if (v.Count > 0) f.Own(OwnPrim(v, nr, t, cs, em, top, null, null), Tone.Thorn, true);
+            }
+
+            // ---- aerial roots, from the drawn branches: to the ground (stilt roots) or hanging free
+            if (b.roots.Count > 0)
+            {
+                var v = new List<Vector3>(); var nr = new List<Vector3>(); var t = new List<int>(); var cs = new List<Color>(); var em = new List<Vector4>(); var axl = new List<Vector3>();
+                var vH = new List<Vector3>(); var nrH = new List<Vector3>(); var tH = new List<int>(); var csH = new List<Color>(); var emH = new List<Vector4>(); var axH = new List<Vector3>();
+                Color rootC = dead ? EvoPalette.BarkDead : Color.Lerp(bark, EvoPalette.BarkPale, 0.3f);
+                var trunkAt = chains.Count > 0 ? chains[0][0] : Vector3.zero; trunkAt.y = 0f;
+                int drawn = 0;
+                for (int k = 0; k < b.roots.Count && drawn < LTreeRootsMax; k++)
+                {
+                    var rt = b.roots[k];
+                    int ch = rt.cell < own.Length ? own[rt.cell] : -1;
+                    if (ch < 0) continue;
+                    var at0 = new Vector3((float)rt.start.x, (float)rt.start.y, (float)rt.start.z) * S;
+                    var a = NearestOn(chains[ch], at0);
+                    if (a.y < 0.25f) continue;
+                    bool ground = rt.ground;
+                    float L = ground ? a.y + 0.06f : Mathf.Min((float)rt.length * S, a.y - 0.2f);
+                    if (L < 0.15f) continue;
+                    drawn++;
+                    float rr = Mathf.Max(0.03f * uk, (float)rt.radius * S * thick * 2.5f) * (ground ? 1.2f : 1f);
+                    rr = Mathf.Min(rr, R(rt.cell) * 0.55f + 0.02f);                       // never thicker than its branch
+                    // a gentle sway down its length; a stilt root splays out from the trunk as it nears the ground
+                    var outv = new Vector3(a.x - trunkAt.x, 0f, a.z - trunkAt.z);
+                    outv = outv.sqrMagnitude > 1e-4f ? outv.normalized : new Vector3(Mathf.Cos(k), 0f, Mathf.Sin(k));
+                    float ph = k * 2.39996f;
+                    const int segs = 7;
+                    var line = new List<Vector3>(segs + 1); var rad = new List<float>(segs + 1); var st = new List<float>(segs + 1);
+                    for (int q = 0; q <= segs; q++)
+                    {
+                        float s01 = q / (float)segs;
+                        var p = a - Vector3.up * (L * s01);
+                        p += new Vector3(Mathf.Sin(ph + s01 * 3f), 0f, Mathf.Cos(ph * 1.3f + s01 * 2.5f)) * (0.04f * L * s01);
+                        if (ground) p += outv * (0.22f * L * s01 * s01);
+                        line.Add(p);
+                        rad.Add(rr * (ground ? Mathf.Lerp(0.8f, 1.25f, s01 * s01) : Mathf.Lerp(1f, 0.45f, s01)));
+                        st.Add(0.42f + 0.38f * s01);                                        // reaches down: the tip last
+                    }
+                    if (ground) AddTube(v, nr, t, cs, em, axl, line, rad, st, a, rootC, top);
+                    else AddTube(vH, nrH, tH, csH, emH, axH, line, rad, st, a, rootC, top);
+                }
+                if (v.Count > 0) f.Own(OwnPrim(v, nr, t, cs, em, top, axl, EvoWorld.MeshBuilder.SurfaceBark), Tone.Bark);
+                if (vH.Count > 0) f.Own(OwnPrim(vH, nrH, tH, csH, emH, top, axH, EvoWorld.MeshBuilder.SurfaceBark), Tone.Bark, true);
+            }
+        }
+
+        /// <summary>A soft prim that carries its own colours (never the builder's), growth data, and optionally a surface
+        /// kind with its grain.</summary>
+        static Prim OwnPrim(List<Vector3> v, List<Vector3> n, List<int> t, List<Color> c, List<Vector4> em, float top, List<Vector3> ax, byte? kind)
+        {
+            int nv = v.Count;
+            var tint = new float[nv]; var glow = new float[nv];
+            for (int i = 0; i < nv; i++) tint[i] = -1f;
+            var cols = c.ToArray(); for (int i = 0; i < nv; i++) cols[i].a = 0f;
+            byte[] mat = null;
+            if (kind.HasValue) { mat = new byte[nv]; for (int i = 0; i < nv; i++) mat[i] = kind.Value; }
+            return new Prim { v = v.ToArray(), n = n.ToArray(), t = t.ToArray(), c = cols, tint = tint, glow = glow, y0 = 0f, y1 = top, smooth = true,
+                              mat = mat, ax = ax?.ToArray(), emerge = em.ToArray() };
+        }
+
+        /// <summary>Append a thin tube along a polyline (5 sides, a pointed tip), every vertex growing out of pivot from its
+        /// ring's start share of the plant's growth.</summary>
+        static void AddTube(List<Vector3> v, List<Vector3> nr, List<int> t, List<Color> cs, List<Vector4> em, List<Vector3> axl,
+                            List<Vector3> pts, List<float> rad, List<float> start, Vector3 pivot, Color col, float top)
+        {
+            const int sides = 5;
+            int n = pts.Count, b0 = v.Count;
+            Vector3 tan0 = (pts[1] - pts[0]).normalized;
+            Vector3 u = Vector3.Cross(tan0, Mathf.Abs(tan0.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 tan = (pts[Mathf.Min(n - 1, i + 1)] - pts[Mathf.Max(0, i - 1)]).normalized;
+                u = (u - tan * Vector3.Dot(u, tan)).normalized;
+                Vector3 w = Vector3.Cross(u, tan);
+                var pv = new Vector4(pivot.x, pivot.y, pivot.z, start[i]);
+                for (int k = 0; k < sides; k++)
+                {
+                    float a = k * Mathf.PI * 2f / sides;
+                    var d = u * Mathf.Cos(a) + w * Mathf.Sin(a);
+                    var p = pts[i] + d * rad[i];
+                    float shade = (0.78f + 0.3f * Mathf.Clamp01(p.y / top)) * (k % 2 == 0 ? 1.04f : 0.95f);
+                    v.Add(p); nr.Add(d); axl.Add(tan); cs.Add(col * shade); em.Add(pv);
+                }
+            }
+            for (int i = 0; i < n - 1; i++)
+                for (int k = 0; k < sides; k++)
+                {
+                    int a0 = b0 + i * sides + k, a1 = b0 + i * sides + (k + 1) % sides, c0 = a0 + sides, c1 = a1 + sides;
+                    t.Add(a0); t.Add(c0); t.Add(a1);
+                    t.Add(a1); t.Add(c0); t.Add(c1);
+                }
+            Vector3 tipTan = (pts[n - 1] - pts[n - 2]).normalized;
+            int tip = v.Count; v.Add(pts[n - 1] + tipTan * rad[n - 1] * 1.2f); nr.Add(tipTan); axl.Add(tipTan); cs.Add(col * 0.85f);
+            em.Add(new Vector4(pivot.x, pivot.y, pivot.z, start[n - 1]));
+            int last = b0 + (n - 1) * sides;
+            for (int k = 0; k < sides; k++) { t.Add(last + k); t.Add(tip); t.Add(last + (k + 1) % sides); }
+        }
+
         /// <summary>The point of a polyline nearest p.</summary>
         static Vector3 NearestOn(List<Vector3> line, Vector3 p)
         {
@@ -1299,7 +1644,7 @@ namespace EvolutionReplay
             var pts = new Vector3[n];
             for (int i = 0; i < n; i++)
                 pts[i] = i == 0 || i == n - 1 ? pts0[i] : pts0[i] * 0.5f + (pts0[i - 1] + pts0[i + 1]) * 0.25f;
-            var v = new List<Vector3>(); var nr = new List<Vector3>(); var t = new List<int>(); var cs = new List<Color>();
+            var v = new List<Vector3>(); var nr = new List<Vector3>(); var t = new List<int>(); var cs = new List<Color>(); var axl = new List<Vector3>();
             Vector3 tan0 = (pts[1] - pts[0]).normalized;
             Vector3 u = Vector3.Cross(tan0, Mathf.Abs(tan0.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
             for (int i = 0; i < n; i++)
@@ -1312,7 +1657,7 @@ namespace EvolutionReplay
                     float a = k * Mathf.PI * 2f / sides;
                     var d = u * Mathf.Cos(a) + w * Mathf.Sin(a);
                     var p = pts[i] + d * rad[i];
-                    v.Add(p); nr.Add(d);
+                    v.Add(p); nr.Add(d); axl.Add(tan);
                     float h01 = Mathf.Clamp01(p.y / top);
                     float shade = (0.72f + 0.36f * h01) * (k % 2 == 0 ? 1.05f : 0.93f);      // root collar to top; ridges
                     if (p.y < 0.04f * top) shade *= 0.85f;
@@ -1337,14 +1682,16 @@ namespace EvolutionReplay
                 }
             // tip: a short dome
             Vector3 tipTan = (pts[n - 1] - pts[n - 2]).normalized;
-            int tip = v.Count; v.Add(pts[n - 1] + tipTan * rad[n - 1] * 1.4f); nr.Add(tipTan);
+            int tip = v.Count; v.Add(pts[n - 1] + tipTan * rad[n - 1] * 1.4f); nr.Add(tipTan); axl.Add(tipTan);
             var tc = bark * (0.72f + 0.36f * Mathf.Clamp01(v[tip].y / top)); tc.a = 0f; cs.Add(tc);
             int last = (n - 1) * sides;
             for (int k = 0; k < sides; k++) { t.Add(last + k); t.Add(tip); t.Add(last + (k + 1) % sides); }
             int nv = v.Count;
             var tint = new float[nv]; var glow = new float[nv];
             for (int i = 0; i < nv; i++) tint[i] = -1f;                    // own colours (never the builder's)
-            return new Prim { v = v.ToArray(), n = nr.ToArray(), t = t.ToArray(), c = cs.ToArray(), tint = tint, glow = glow, y0 = 0f, y1 = top, smooth = true };
+            var kinds = new byte[nv]; for (int i = 0; i < nv; i++) kinds[i] = EvoWorld.MeshBuilder.SurfaceBark;
+            return new Prim { v = v.ToArray(), n = nr.ToArray(), t = t.ToArray(), c = cs.ToArray(), tint = tint, glow = glow, y0 = 0f, y1 = top, smooth = true,
+                              mat = kinds, ax = axl.ToArray() };
         }
 
         /// <summary>k-means on points (deterministic: farthest-point start from the highest point). of: each point's cluster.</summary>
@@ -1425,22 +1772,29 @@ namespace EvolutionReplay
             float sc = Mathf.Max(0.05f, grown) / t.unit;
             var root = up * (world.BaseR + g);
             var m = Matrix4x4.TRS(root, EvoPlanet.FrameRotation(pp) * Quaternion.Euler(0, rot, 0) * lean, Vector3.one * sc);
-            Add(mesh, m, far);
+            AddGrow(mesh, m, far, b < 0 ? previewGrow : grown);
             var lf = t.live;
             Mesh hang = null, fall = null;
+            int offA = 0, offB = 0;
             if (!isDead && !far && lf != null)
             {
                 // fruit on the blobs (flowers before it sets), and windfall under a laden tree, as on the other plants
                 bool fclose = (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist;
                 int level = full > 0.04f ? (full < 0.3f ? 0 : full < 0.65f ? 1 : 2) : state == 0 && grown > 0.6f ? 3 : -1;
-                if (level >= 0) { hang = LFruit(t, v, level, fclose); Add(Hidden(hang, b, false), m); }
-                if (full > 0.65f) { fall = LFruit(t, v, 4, fclose); Add(Hidden(fall, b, true), m); }
+                if (level == 3) { hang = LFruit(t, v, 3, fclose); Add(hang, m); hang = null; }
+                else if (level >= 0)
+                {
+                    hang = LFruit(t, v, 2, fclose);                                 // every slot; the level says how many show
+                    offA = OffSlots(b, life.tick, false, HangCount(level), full > 0.65f);
+                    Add(Without(hang, offA), m);
+                }
+                if (full > 0.65f) { fall = LFruit(t, v, 4, fclose); offB = OffSlots(b, life.tick, true, 0, true); Add(Without(fall, offB), m); }
             }
             if (!isDead && lf != null && (pp - camPos).sqrMagnitude < 40000f)
             {
                 float h = (lf.centre.y + lf.size) * sc, r = lf.foot * sc;
                 crowns.Add(new FruitSpot { p = root, up = up, h = h, r = r });
-                if (full > 0.04f && (pp - camPos).sqrMagnitude < 8100f) fruitSpots.Add(new FruitSpot { p = root, up = up, h = h, r = r, b = b, m = m, fm = full > 0.04f ? hang : null, fall = fall });
+                if (full > 0.04f && (pp - camPos).sqrMagnitude < 8100f) fruitSpots.Add(new FruitSpot { p = root, up = up, h = h, r = r, b = b, m = m, fm = full > 0.04f ? hang : null, fall = fall, offA = offA, offB = offB });
             }
             LTreesDrawn++;
             return true;
@@ -1464,7 +1818,7 @@ namespace EvolutionReplay
             foreach (var key in drop)
             {
                 var t = ltrees[key];
-                foreach (var ms in new[] { t.bodies, t.fruit }) foreach (var mm in ms) if (mm != null) UnityEngine.Object.Destroy(mm);
+                foreach (var ms in new[] { t.bodies, t.fruit }) foreach (var mm in ms) if (mm != null) { batch.Remove(mm); batchFar.Remove(mm); growBatch.Remove(mm); growBatchFar.Remove(mm); UnityEngine.Object.Destroy(mm); }
                 ltrees.Remove(key);
             }
         }
@@ -1476,6 +1830,8 @@ namespace EvolutionReplay
             fruitSpots.Clear(); crowns.Clear();
             foreach (var l in batch.Values) l.Clear();
             foreach (var l in batchFar.Values) l.Clear();
+            foreach (var l in growBatch.Values) { l.m.Clear(); l.g.Clear(); }
+            foreach (var l in growBatchFar.Values) { l.m.Clear(); l.g.Clear(); }
             builds = 0;
             float W = data.worldSize;
             var cam = Camera.main;
@@ -1546,7 +1902,7 @@ namespace EvolutionReplay
                 if (!isDead && !far)
                 {
                     bool fclose = data.IsPlanet && (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist;
-                    if (full > 0.04f) fm = FruitMesh(st, v, full < 0.3f ? 0 : full < 0.65f ? 1 : 2, lk, fclose);
+                    if (full > 0.04f) fm = FruitMesh(st, v, 2, lk, fclose);      // every slot; full says how many show (OffSlots)
                     else if (state == 0 && grown > 0.6f) fm = FruitMesh(st, v, 3, lk, fclose);      // in flower before the fruit sets
                 }
                 if (data.IsPlanet)
@@ -1555,18 +1911,20 @@ namespace EvolutionReplay
                     var up = pp.normalized;
                     var lean = isDead ? Quaternion.Euler(10f + (b % 7) * 2.5f, 0, 0) : Quaternion.identity;     // dead husks lean before they fall
                     var m = Matrix4x4.TRS(up * (world.BaseR + g), EvoPlanet.FrameRotation(pp) * Quaternion.Euler(0, rot, 0) * lean, scale);
-                    Add(body, m, far); Add(Hidden(fm, b, false), m, far);
+                    int offA = full > 0.04f ? OffSlots(b, life.tick, false, HangCount(full < 0.3f ? 0 : full < 0.65f ? 1 : 2), full > 0.65f) : 0, offB = 0;
+                    Add(body, m, far); Add(Without(fm, offA), m, far);
                     Mesh fall = null;
                     if (!isDead && !far && full > 0.65f && st != Style.Kelp)
                     {
                         fall = FruitMesh(st, v, 4, lk, (pp - camPos).sqrMagnitude < FruitCloseDist * FruitCloseDist);   // windfall under laden plants
-                        Add(Hidden(fall, b, true), m);
+                        offB = OffSlots(b, life.tick, true, 0, true);
+                        Add(Without(fall, offB), m);
                     }
                     if (!isDead && full > 0.04f && body != null && (pp - camPos).sqrMagnitude < 8100f)
                     {
                         var bb = body.bounds;
                         fruitSpots.Add(new FruitSpot { p = up * (world.BaseR + g), up = up, h = bb.max.y * scale.y,
-                                                       r = Mathf.Max(bb.extents.x * scale.x, bb.extents.z * scale.z), b = b, m = m, fm = fm, fall = fall });
+                                                       r = Mathf.Max(bb.extents.x * scale.x, bb.extents.z * scale.z), b = b, m = m, fm = fm, fall = fall, offA = offA, offB = offB });
                     }
                     if (!isDead && body != null && (st == Style.Tree || st == Style.Nut) && (pp - camPos).sqrMagnitude < 40000f)
                     {
@@ -1584,7 +1942,7 @@ namespace EvolutionReplay
                         float X = bx + ox * W, Z = bz + oz * W;
                         if (Mathf.Abs(X - target.x) > range || Mathf.Abs(Z - target.z) > range) continue;
                         var m = Matrix4x4.TRS(new Vector3(X, g, Z), Quaternion.Euler(0, rot, 0), scale);
-                        Add(body, m); Add(fm, m);
+                        Add(body, m); Add(full > 0.04f ? Without(fm, OffSlots(b, life.tick, false, HangCount(full < 0.3f ? 0 : full < 0.65f ? 1 : 2), false)) : fm, m);
                         drawn++;
                     }
             }
@@ -1594,7 +1952,7 @@ namespace EvolutionReplay
                 for (int i = 0; i < previewTrees.Count; i++)
                 {
                     var (life, rot) = previewTrees[i];
-                    DrawLTree(-1 - i, life, i == 0 ? Style.Bush : Style.Tree, life.p, camPos, false, 1f, 0.5f, 1f, rot, world.HeightP(life.p), false);
+                    DrawLTree(-1 - i, life, i == 0 ? Style.Bush : Style.Tree, life.p, camPos, false, 1f, previewFull, 1f, rot, world.HeightP(life.p), false);
                 }
             // dams standing at this time
             if (data.IsPlanet)
@@ -1624,6 +1982,7 @@ namespace EvolutionReplay
                 }
             if (!draw) return;
             Submit(batch, rp); Submit(batchFar, rpFar);
+            SubmitGrow(growBatch, rp); SubmitGrow(growBatchFar, rpFar);
         }
 
         void Submit(Dictionary<Mesh, List<Matrix4x4>> bt, RenderParams p)

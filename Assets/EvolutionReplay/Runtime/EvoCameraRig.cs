@@ -23,6 +23,9 @@ namespace EvolutionReplay
         /// passes it on and clears it). Run: Shift was held, or it was a double click.</summary>
         public Vector3? clicked;
         public bool clickRun;
+        /// <summary>Someone else is flying the camera (the game's opening): no orbiting, picking or swinging in behind the
+        /// animal; yaw, pitch and distance are theirs to set.</summary>
+        public bool hold;
         float lastClickAt = -10f;
         float lastDrag = -10f;
         Vector3 smoothTarget;
@@ -71,7 +74,7 @@ namespace EvolutionReplay
         {
             var mouse = Mouse.current; var kb = Keyboard.current;
             float maxDist = Planet ? R * 4.5f : 600f;
-            if (mouse != null && !blockMouse)
+            if (mouse != null && !blockMouse && !hold)
             {
                 Vector2 d = mouse.delta.ReadValue();
                 if (mouse.leftButton.wasPressedThisFrame || mouse.rightButton.wasPressedThisFrame) { pressPos = mouse.position.ReadValue(); dragged = false; }
@@ -124,7 +127,7 @@ namespace EvolutionReplay
                 refFwd = Vector3.ProjectOnPlane(refFwd, up);
                 if (refFwd.sqrMagnitude < 1e-6f) refFwd = Vector3.ProjectOnPlane(Vector3.forward + Vector3.right * 0.3f, up);
                 refFwd.Normalize();
-                if (possessed && followId >= 0 && Time.realtimeSinceStartup - lastDrag > 1.5f)
+                if (possessed && followId >= 0 && !hold && Time.realtimeSinceStartup - lastDrag > 1.5f)
                 {
                     var fwd = Vector3.ProjectOnPlane(chaseDir, up);
                     if (fwd.sqrMagnitude > 1e-6f)

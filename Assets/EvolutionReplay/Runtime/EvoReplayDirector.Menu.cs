@@ -104,6 +104,7 @@ namespace EvolutionReplay
             rig.followId = id;
             TakeOver();
             if (!possess.Active) return;
+            BeginIntro();                                    // a short opening: from space, your line evolves into you
             Notify(exact ? KindIntro(creatureKind) : $"No {KindName(creatureKind).ToLowerInvariant()} lives on this world: you start as the nearest thing to one");
         }
 

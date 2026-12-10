@@ -27,7 +27,14 @@ namespace EvolutionReplay
         [System.NonSerialized] public int soloId = -1;
 
         const int IdNone = 0, IdSniff = 1, IdLook = 2, IdScratch = 3, IdShake = 4, IdStretch = 5, IdRest = 6,
-                  IdGreet = 7, IdCurious = 8, IdWary = 9, IdGrowl = 10, IdGroom = 11, IdKinds = 12;
+                  IdGreet = 7, IdCurious = 8, IdWary = 9, IdGrowl = 10, IdGroom = 11, IdDig = 12, IdKinds = 13;
+        const float DigStroke = 0.42f;                  // one forefoot's rake (they take turns)
+
+        /// <summary>The player making a home (holding Q: EvoPossession.HomeGatherT, set by EvoReplayDirector): animal `id`,
+        /// `t` seconds into gathering (-1: not), turns this way and that (EvoNests.GatherDir), raking the bedding in from
+        /// each side in turn while EvoNests brings the twigs and bedding in to it.</summary>
+        public struct HomeDig { public int id; public float t; }
+        [System.NonSerialized] public HomeDig homeDig = new HomeDig { id = -1, t = -1f };
         const int TargetCamera = -2;
 
         /// <summary>An animal drawn up close last frame: where it stands, its nose and its rump, what it was doing idly
@@ -119,6 +126,13 @@ namespace EvolutionReplay
             // carry on, wind down, or pick something new
             int sp = a.species;
             int pairs = sp < speciesPairs.Length ? speciesPairs[sp] : 0;
+            // making a home: whatever it was doing, it sets to scraping the ground out (standing still, as it must be)
+            bool gathering = a.id == homeDig.id && homeDig.t >= 0f;
+            if (gathering && ctx == 1 && pose.idle != IdDig)
+            {
+                pose.idle = IdDig; pose.idleT = 0f; pose.idleW = 0f; pose.idleDur = 1e4f;
+                pose.idleOther = -1; pose.idleSide = 1f; pose.scanAt = 0f;
+            }
             if (pose.idle != IdNone)
             {
                 pose.idleT += dt;
@@ -129,12 +143,14 @@ namespace EvolutionReplay
                     ok = Other(pose.idleOther, out var n) && (n.pos - O).sqrMagnitude < range * range;
                 }
                 if (ok && pose.idle == IdScratch) ok = ikOk;
-                float inRate = pose.idle == IdRest ? 0.55f : pose.idle == IdShake ? 6f : pose.idle == IdScratch ? 2.2f : 2.5f;
+                if (pose.idle == IdDig) ok = ok && gathering;              // done (or let go): it winds down, then shakes off
+                float inRate = pose.idle == IdRest ? 0.55f : pose.idle == IdShake ? 6f : pose.idle == IdScratch ? 2.2f : pose.idle == IdDig ? 4f : 2.5f;
                 float outRate = ctx == 0 ? 4f : pose.idle == IdRest ? 1.2f : 2f;
                 pose.idleW = Mathf.MoveTowards(pose.idleW, ok ? 1f : 0f, dt * (ok ? inRate : outRate));
                 if (!ok && pose.idleW <= 0f)
                 {
-                    if (pose.idle == IdShake) pose.wetT = 0f;
+                    if (pose.idle == IdShake) { pose.wetT = 0f; pose.dusty = false; }
+                    if (pose.idle == IdDig) pose.dusty = true;               // it'll shake the dirt off
                     pose.idleLast = pose.idle; pose.idle = IdNone; pose.idleOther = -1;
                     pose.idleGap = (pose.idleLast == IdRest ? 0.3f : 0.6f + Rnd(pose) * 3.2f) / Mathf.Max(0.1f, idleRate);
                 }
@@ -298,6 +314,50 @@ namespace EvolutionReplay
                     if (!isPlayer && ctx == 1) { face = 1f; pose.faceTo = other.pos; }
                     break;
 
+                case IdDig:
+                {   // scraping out a home: front down, nose to the ground, the forefeet taking turns to reach out and rake the
+                    // earth back under the chest, a puff of dust off each; with no forefeet to dig with, it roots with its snout
+                    float sk = pose.idleT / DigStroke, f = sk - Mathf.Floor(sk);
+                    int side = (int)sk & 1;
+                    float t0 = pose.idleT - dt;
+                    bool kick = Mathf.Floor(t0 / DigStroke - 0.75f) != Mathf.Floor(pose.idleT / DigStroke - 0.75f) && pose.idleT > DigStroke * 0.5f;
+                    PartInfo leg = null;
+                    if (ikOk)
+                        foreach (var p in list)
+                            if (p.info.kind == "leg" && p.info.ik && !p.info.dangle && p.info.pair == 0 && (p.info.side > 0 ? 0 : 1) == side) { leg = p.info; break; }
+                    pt = true; lookAmt = 0.9f; lookRate = 7f; wag = 0.7f; leanK = 0f; bendToLook = 0f;
+                    want = GroundUnder(L2W(new Vector3(M.x + 0.3f * Sl, 0f, 0f)));
+                    if (gathering)
+                    {   // round about: it turns to each side the bedding comes in from (the same sides as EvoNests)
+                        var gd = EvoNests.GatherDir(O, homeDig.t);
+                        face = 1f; pose.faceTo = O + gd * 3f;
+                        want = GroundUnder(O + gd * (0.6f + 1.2f * Sl));
+                    }
+                    bow = -10f; lift = -0.035f * tr.S; pitch = -2f;
+                    Vector3 dirt;
+                    if (leg != null)
+                    {
+                        float r = (leg.knee - leg.pivot).magnitude + (leg.foot - leg.knee).magnitude;
+                        // out and up on the reach, then down and dragged back under the chest
+                        float x = Mathf.Lerp(0.35f, -0.4f, Smooth(0.3f, 1f, f)) * r;
+                        float y = Mathf.Sin(Mathf.Clamp01(f / 0.35f) * Mathf.PI) * 0.3f * r;
+                        pose.scratchLocal = leg.foot + new Vector3(x, y, 0f);
+                        pose.scratchLeg = leg.pair * 2 + side;
+                        pose.digEnv = Mathf.Sqrt(Mathf.Sin(Mathf.PI * f));
+                        roll = (side == 0 ? -1f : 1f) * leg.side * 3f;
+                        dirt = leg.foot + new Vector3(-0.5f * r, 0f, 0f);
+                    }
+                    else
+                    {
+                        pose.digEnv = 0f;
+                        rhythm = Sniffs(6f) * Ax(Mathf.Sin(pose.clock * 9f) * 6f, Vector3.up);
+                        lift = -0.06f * tr.S; bow = -14f;
+                        dirt = new Vector3(M.x + 0.2f * Sl, 0f, 0f);
+                    }
+                    if (kick) Spawn(FxDust, GroundUnder(L2W(dirt)), 0.35f * tr.S, sp0.q);
+                    break;
+                }
+
                 case IdGroom:
                 {   // the head round to its flank, nibbling
                     if (head == null) break;
@@ -328,7 +388,7 @@ namespace EvolutionReplay
             pose.faceAmt = face * w;
             pose.tailStiff = Mathf.MoveTowards(pose.tailStiff, stiff * w, dt * 2f);
             pose.wag = Mathf.MoveTowards(pose.wag, wag * w, dt * 2.5f);
-            pose.scratchW = pose.idle == IdScratch && ikOk ? pose.idleW : 0f;
+            pose.scratchW = pose.idle == IdScratch && ikOk ? pose.idleW : pose.idle == IdDig && ikOk ? pose.idleW * pose.digEnv : 0f;
             // the trunk turns a little toward whatever the head is looking at
             if (pt && bendToLook > 0f)
             {
@@ -378,7 +438,7 @@ namespace EvolutionReplay
                     W[IdGroom] = 1.1f;
                 }
                 if (canScratch) W[IdScratch] = 1.2f;
-                if (pairs > 0) W[IdShake] = pose.wetT > 0f ? 60f : 0.25f;
+                if (pairs > 0) W[IdShake] = pose.wetT > 0f || pose.dusty ? 60f : 0.25f;
                 if (pairs >= 2 && pose.idleLast != IdStretch) W[IdStretch] = pose.idleLast == IdRest ? 14f : 0.5f;
                 if (pose.stillT > 5f && pose.idleLast != IdRest)
                     W[IdRest] = (0.6f + 3f * (1f - light)) * (0.6f + tr.diet);   // more at night; hunters lounge

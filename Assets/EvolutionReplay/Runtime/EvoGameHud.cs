@@ -16,6 +16,12 @@ namespace EvolutionReplay
         public string line;                         // "Line: 7 alive · gen 4"
         public bool breedManual, breedReady, expecting;
         public float expectT;                       // expecting: how far to the birth or the hatch (0..1)
+        // close to death: how much of its lifespan is behind it (0..1, it dies of old age at 1), and how near something
+        // else is to killing it (0 safe .. 1 about to die): starving, thirst, wounds, poison
+        public float life, starve, thirst, wounds, poison;
+        public long bittenTick = long.MinValue;     // the sim tick it was last bitten (a flash on each new one)
+        public float Danger => Mathf.Max(Mathf.Max(starve, thirst), Mathf.Max(wounds, poison));
+        public float Old => Mathf.Clamp01((life - 0.8f) / 0.2f);
         public readonly float[] pillars = new float[EvoJournal.PillarCount];
     }
 
@@ -52,10 +58,14 @@ namespace EvolutionReplay
 
         public void Draw(HudInfo h)
         {
-            if (h.id != forId) { forId = h.id; energy.shown = water.shown = -1f; }
+            if (h.id != forId) { forId = h.id; energy.shown = water.shown = -1f; lastBite = h.bittenTick; flash = 0f; }
             Styles();
             float dt = Mathf.Min(0.1f, Time.unscaledDeltaTime);
-            if (Event.current.type == EventType.Repaint) { energy.Update(h.energy, dt); water.Update(h.water, dt); }
+            if (Event.current.type == EventType.Repaint)
+            {
+                energy.Update(h.energy, dt); water.Update(h.water, dt);
+                Vignette(h, dt);
+            }
 
             // compact, hugging the corner
             float R = Mathf.Clamp(Screen.height * 0.14f, 92f, 150f);
@@ -112,7 +122,102 @@ namespace EvolutionReplay
                     GL.PopMatrix();
                 }
                 EvoIcons.Draw(Centred(at, s), h.expecting ? EvoIcons.Icon.Child : EvoIcons.Icon.Breed, a);
+
+                // the lifespan, once it's past its prime: an hourglass beside the heart, its ring the life left (draining
+                // clockwise from the top, gold to coral), faint at first, then solid, then pulsing at the very end
+                float show = Mathf.Clamp01((h.life - 0.6f) / 0.15f);
+                if (show > 0.01f)
+                {
+                    var lat = at + new Vector2(disc + 8f, 0f);
+                    float left = 1f - h.life, end = Mathf.Clamp01((h.life - 0.93f) / 0.07f);
+                    float beat = end > 0f ? 0.5f + 0.5f * Mathf.Sin(Time.realtimeSinceStartup * 5f) : 0f;
+                    float la = Mathf.Lerp(0.45f, 1f, h.Old) * show;
+                    EvoUI.Round(Centred(lat, disc), new Color(0.93f, 0.91f, 0.95f, la), disc * 0.5f);
+                    if (Event.current.type == EventType.Repaint)
+                    {
+                        Begin();
+                        var lc = Color.Lerp(EvoUI.Sun, EvoUI.Coral, h.Old);
+                        Arc(lat, ring, th, 0f, 360f, new Color(lc.r, lc.g, lc.b, 0.2f * la), false, false);
+                        if (left > 0.003f) Arc(lat, ring, th, 90f - 360f * left, 90f, new Color(lc.r, lc.g, lc.b, la * (1f - 0.4f * beat)), true, true);
+                        GL.PopMatrix();
+                    }
+                    EvoIcons.Draw(Centred(lat, bsz * (1f + 0.1f * beat)), EvoIcons.Icon.Age, la);
+                }
             }
+        }
+
+        /// <summary>Holding Q to make a home: a ring in the middle of the screen filling clockwise from the top as the
+        /// bedding comes in (f 0..1), in your kind's colour, round the home icon on a soft white disc.</summary>
+        public void HoldRing(float f, Color kind)
+        {
+            Styles();
+            var c = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
+            const float r = 30f, th = 6f, isz = 34f;
+            float pop = Mathf.Clamp01(f / 0.06f);                         // grows in as the hold turns into gathering
+            float disc = 2f * (r + th * 0.5f + 4f) * (0.8f + 0.2f * pop);
+            EvoUI.Round(Centred(c, disc), new Color(1f, 1f, 1f, 0.85f * pop), disc * 0.5f);
+            if (Event.current.type == EventType.Repaint)
+            {
+                Begin();
+                var col = Color.Lerp(kind, EvoUI.Teal, 0.25f); col.a = 1f;
+                Arc(c, r, th, 0f, 360f, new Color(0.05f, 0.06f, 0.09f, 0.14f * pop), false, false);
+                if (f > 0.003f) Arc(c, r, th, 90f - 360f * f, 90f, col, true, true);
+                GL.PopMatrix();
+            }
+            float beat = 1f + 0.06f * Mathf.Sin(Time.realtimeSinceStartup * 9f);
+            EvoIcons.Draw(Centred(c, isz * beat * (0.8f + 0.2f * pop)), EvoIcons.Icon.Range, pop);
+        }
+
+        // ------------------------------------------------------------ close to death
+        long lastBite;
+        float flash, beatPh;
+
+        /// <summary>Close to death, the edges of the screen close in. Something killing it (starving, thirst, wounds,
+        /// poison: HudInfo.Danger) brings in a red border that throbs like a heartbeat, quicker and deeper the nearer the
+        /// end; a bite flashes it. Old age dims the edges instead, slowly, darker as the lifespan runs out.</summary>
+        void Vignette(HudInfo h, float dt)
+        {
+            if (h.bittenTick != lastBite) { if (h.bittenTick > lastBite) flash = 1f; lastBite = h.bittenTick; }
+            flash = Mathf.Max(0f, flash - dt * 2.5f);
+            float d = h.Danger, old = h.Old;
+            if (d < 0.01f && old < 0.01f && flash <= 0f) return;
+            beatPh += dt * Mathf.Lerp(1.1f, 2.4f, d);                  // beats per second
+            float p = Mathf.Repeat(beatPh, 1f);
+            float beat = Mathf.Max(Mathf.Exp(-Sq((p - 0.06f) / 0.06f)), 0.65f * Mathf.Exp(-Sq((p - 0.27f) / 0.06f)));   // lub-dub
+            float side = Mathf.Min(Screen.width, Screen.height);
+            Begin();
+            GL.Begin(GL.QUADS);
+            if (old > 0.01f)
+            {
+                float breathe = 0.85f + 0.15f * Mathf.Sin(Time.realtimeSinceStartup * 0.9f);
+                Border(side * Mathf.Lerp(0.08f, 0.2f, old), new Color(0.09f, 0.07f, 0.12f, 0.55f * old * breathe));
+            }
+            if (d > 0.01f || flash > 0f)
+            {
+                float a = Mathf.Clamp01(d * (0.3f + 0.35f * beat) + 0.4f * flash);
+                float w = side * (Mathf.Lerp(0.07f, 0.17f, d) + 0.03f * beat * d + 0.04f * flash);
+                Border(w, new Color(0.78f, 0.06f, 0.1f, a));
+            }
+            GL.End();
+            GL.PopMatrix();
+        }
+
+        static float Sq(float x) => x * x;
+
+        /// <summary>A band round the screen's edge, `w` pixels deep, from the colour at the edge to clear (inside GL.QUADS).</summary>
+        static void Border(float w, Color c)
+        {
+            float W = Screen.width, H = Screen.height;
+            var clear = new Color(c.r, c.g, c.b, 0f);
+            // the edge's corners and the inner rectangle's; each side is a trapezoid between them
+            Vector2 o0 = new Vector2(0, 0), o1 = new Vector2(W, 0), o2 = new Vector2(W, H), o3 = new Vector2(0, H);
+            Vector2 i0 = new Vector2(w, w), i1 = new Vector2(W - w, w), i2 = new Vector2(W - w, H - w), i3 = new Vector2(w, H - w);
+            void Side(Vector2 a, Vector2 b, Vector2 bi, Vector2 ai)
+            {
+                GL.Color(c); V(a); V(b);
+                GL.Color(clear); V(bi); V(ai);
+            }
+            Side(o0, o1, i1, i0); Side(o1, o2, i2, i1); Side(o2, o3, i3, i2); Side(o3, o0, i0, i3);
         }
 
         static Rect Centred(Vector2 p, float s) => new Rect(p.x - s * 0.5f, p.y - s * 0.5f, s, s);

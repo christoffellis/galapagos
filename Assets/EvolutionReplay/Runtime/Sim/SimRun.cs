@@ -70,9 +70,12 @@ namespace EvolutionReplay.Sim
         public bool revivePredators = true;       // the last hunter gone, the best plant eater turns hunter (SimRun.Revive)
         public bool reviveBody = true;            // ... in the last hunter's build (off: only its diet turns)
         public bool shapeMating = true;           // mates are chosen by body plan as well as by the signal hue (SimKernel.ShapeMatch)
+        public int crowdN = 1000;                 // a young whose kind has more than this many living animals ...
+        public double crowdMut = 2.0;             // ... has its genes mutated this many times as often (SimKernel.CrowdOf; 1 = off)
         public double shapeWidth0 = 2.0;          // founders' shape_width: how much unlikeness of build they put up with in a mate
         public bool mating = true;                    // breeders look for a look-alike mate near them (genes and brain units from both); alone after a wait
         public bool siteFidelity = true;          // with no clutch, the own-nest inputs point to where it last nested (or was born): an evolved pull home
+        public double homeRange = 45.0;           // past this from its site an animal is turned back (0 = roam free): isolation by distance
         public bool scavenge = true;                  // carcasses rot (rotten meat poisons all but the toxin tolerant: poison_skin); antennae smell carcasses far
         // the ethogram (SimRun.Ethogram): every N ticks write each animal's senses and choices to ethogram.bin (0 = off)
         public int ethogramEvery;
@@ -100,6 +103,13 @@ namespace EvolutionReplay.Sim
         // bushes, nut trees, thorn scrub, island plants or kelp); seeds take their parent's kind, so none come back.
         // Needs lTrees.
         public bool onlyTrees = true;
+        // fire (SimRun.Fire.cs): wildfires lightning starts (a strike tries every fireEvery ticks on average; it takes in
+        // dry weather where there is enough to burn) and volcanoes on the highest peaks, each erupting about every
+        // eruptEvery ticks. Animals sense it (inputs 53, 54) and it hurts them, burns plants and nests.
+        public bool fire = true;
+        public double fireEvery = 1500;
+        public int volcanoes = 3;
+        public double eruptEvery = 9000;
     }
 
     /// <summary>What the sim added since a viewer last looked (live play). Everything is already in the replay's terms.</summary>
@@ -131,7 +141,7 @@ namespace EvolutionReplay.Sim
         const double PLANT_SPACE = 1.8, WIND_P = 0.22, WIND_FAIL = 0.25, RUN_P = 0.16;
         const int PLANT_EVERY = 50, PLANT_MATURE = 1500, BUSH_TRACK = 500, WATER_EVERY = 5000, YOUNG = 500, REPLAY_CHUNK = 250;
         const int EV_BIRTH = 1, EV_STARVE = 2, EV_OLD = 3, EV_KILLED = 4, EV_INK = 5, EV_ALARM = 6, EV_CONFUSE = 7, EV_PACK = 8, EV_AMBUSH = 9, EV_LITTER = 10;
-        const int EV_MATE = 15, EV_THIRST = 16, EV_EXPOSURE = 17, EV_POISON = 18;
+        const int EV_MATE = 15, EV_THIRST = 16, EV_EXPOSURE = 17, EV_POISON = 18, EV_BURN = 19;
         const int EV_NEST = 11, EV_HATCH = 12, EV_EGGS = 13, EV_NEST_LOST = 14, NNEST = SimKernel.NNEST;
         const int STORY_HATCH = StoryEvent.Hatch, STORY_RAID = StoryEvent.Raid;
         const int STORY_KILL = 4, SOC_CALL = 0, SOC_PSLOT = 2, SOC_UNBUR = 3, SOC_KIN = 6;
@@ -233,6 +243,7 @@ namespace EvolutionReplay.Sim
             var P = Allocator.Persistent;
             k = new SimKernel();
             k.wsd = new NativeArray<float>(wsd, P); k.wnear = new NativeArray<float>(wnear, P); k.fresh = new NativeArray<float>(fresh, P);
+            ShapeVolcanoes();                                   // (fire: the volcanoes are part of the land, before it is recorded)
             k.elev = new NativeArray<double>(water.E, P); k.grad = new NativeArray<double>(water.G, P);
             WriteFloats(Path.Combine(c.outDir, "elevation.bin"), water.E);
             wsurf = new BinaryWriter(Out(Path.Combine(c.outDir, "water_surf.bin"))); WriteShorts(wsurf, PlanetWater.QuantizeSurf(wsurf0));
@@ -348,6 +359,7 @@ namespace EvolutionReplay.Sim
             // ---------------------------------------------------------------- animals
             AllocAnimals(P);
             k.AllocTiles(P);
+            InitFire(P);
             foreach (var item in c.unlock.Split(','))
             {
                 if (item.Length == 0) continue;
@@ -370,7 +382,7 @@ namespace EvolutionReplay.Sim
             k.mateEvery = c.mateEvery > 0 ? c.mateEvery : 1;
             k.eyes = c.eyes; k.fovea = c.fovea; k.nbrSense = c.nbrSense; k.alignConfuse = c.alignConfuse; k.halfSense = c.halfSense;
             k.prSeed = (ulong)(c.lifeSeed != 0 ? c.lifeSeed * 7919L + c.seed : c.seed) * 0x9E3779B97F4A7C15UL + 12345UL;
-            k.preyNonKin = c.preyNonKin; k.mimicImmune = c.mimicImmune; k.shapeMating = c.shapeMating; k.satiation = c.satiation; k.meatSmell = c.meatSmell; k.meatBreed = c.meatBreed; k.meatStore = c.meatStore; k.meatValue = c.meatValue; k.mating = c.mating; k.scavenge = c.scavenge; k.siteFid = c.siteFidelity; k.toxOn = c.toxins; k.toxHarm = c.toxinHarm; k.skinBite = c.skinBite; k.learnOn = c.learning; k.keepIO = c.imitation || c.learning; k.seeDiet = c.seeDiet; k.learnBase = c.learnBaseline; k.learnMeals = c.learnMeals; k.learnFear = c.learnFear; k.learnUpkeep = c.learnUpkeep;
+            k.preyNonKin = c.preyNonKin; k.mimicImmune = c.mimicImmune; k.shapeMating = c.shapeMating; k.crowdN = c.crowdN; k.crowdMut = c.crowdMut; k.satiation = c.satiation; k.meatSmell = c.meatSmell; k.meatBreed = c.meatBreed; k.meatStore = c.meatStore; k.meatValue = c.meatValue; k.mating = c.mating; k.scavenge = c.scavenge; k.siteFid = c.siteFidelity; k.homeRange = c.homeRange; k.toxOn = c.toxins; k.toxHarm = c.toxinHarm; k.skinBite = c.skinBite; k.learnOn = c.learning; k.keepIO = c.imitation || c.learning; k.seeDiet = c.seeDiet; k.learnBase = c.learnBaseline; k.learnMeals = c.learnMeals; k.learnFear = c.learnFear; k.learnUpkeep = c.learnUpkeep;
 
             // ---------------------------------------------------------------- recorder
             storyF = new BinaryWriter(Out(Path.Combine(c.outDir, "story.bin")));
@@ -392,7 +404,8 @@ namespace EvolutionReplay.Sim
             foreach (var pk in PLANT_KINDS) head.Add("alive_" + pk);
             head.AddRange(new[] { "pregnant", "nests_now", "eggs_now", "nests_laid", "nests_hatched", "nests_lost", "eggs_lost", "hatchlings",
                                   "laid_den", "laid_spawn", "laid_mound", "laid_high", "egg_layers", "egg_layer_meat", "tox_eaten", "tox_poison", "toxic_plants", "warn_hue_plants", "warn_hue_toxic", "learn_meals", "learn_bad_meals", "imitations", "imitations_parent", "pain_lessons", "alarm_lessons", "stored", "store_eaten", "store_food",
-                                  "grp_align", "nb_front", "nb_side", "nb_back", "aligned_runners", "herd_share" });
+                                  "grp_align", "nb_front", "nb_side", "nb_back", "aligned_runners", "herd_share", "biggest_kind", "crowd_boosted",
+                                  "fire_cells", "fire_burnt", "wildfires", "eruptions", "fire_deaths", "plants_burnt", "nests_burnt" });
             census.WriteLine(string.Join(",", head));
             foreach (var kd in KINDS) milestones[kd] = 0;
             if (c.replayEvery > 0) Directory.CreateDirectory(Path.Combine(c.outDir, "replay"));
@@ -467,6 +480,7 @@ namespace EvolutionReplay.Sim
             k.plankG = new NativeArray<double>(2, P); k.plankG[0] = 1.0;
             k.mateBrain = new NativeArray<float>(N * NWB, P); k.mateWait = new NativeArray<long>(N, P);
             k.cborn = new NativeArray<long>(NCAR, P); k.xstat = new NativeArray<double>(12, P);   // [10] fruit carried for stores, [11] eaten from stores
+            k.crowd = new NativeArray<int>(SimKernel.CROWD_BOOSTED + 1, P);
             k.carry = new NativeArray<double>(N, P); k.storePos = new NativeArray<double>(SimKernel.NSTORE * 3, P);
             k.storeFood = new NativeArray<double>(SimKernel.NSTORE, P); k.storeCol = new NativeArray<double>(SimKernel.NSTORE * 3, P);
             k.storeEaten = new NativeArray<double>(SimKernel.NSTORE, P);
@@ -479,7 +493,7 @@ namespace EvolutionReplay.Sim
             k.lo = new NativeArray<double>(LO, P); k.hi = new NativeArray<double>(HI, P);
             k.isPart = new NativeArray<long>(IS_PART, P); k.isColour = new NativeArray<long>(IS_COLOUR, P);
             k.isMirror = new NativeArray<long>(IS_MIRROR, P); k.isChain = new NativeArray<long>(IS_CHAIN, P);
-            k.held = new NativeArray<double>(N, P); k.drain = new NativeArray<double>(N * 4, P);
+            k.held = new NativeArray<double>(N, P); k.drain = new NativeArray<double>(N * SimKernel.DR, P);
             k.rng = new MtRng { mt = new NativeArray<uint>(624, P), meta = new NativeArray<int>(2, P), gauss = new NativeArray<double>(1, P) };
             // scratch
             k.aaA = new NativeArray<int>(N, P); k.adA = new NativeArray<double>(N, P); k.attA = new NativeArray<double>(N, P); k.pdA = new NativeArray<double>(N, P);
@@ -505,7 +519,7 @@ namespace EvolutionReplay.Sim
             k.rng.mt.Dispose(); k.rng.meta.Dispose(); k.rng.gauss.Dispose();
             water.Dispose();
             DisposeImitation();
-            foreach (var s in new IDisposable[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, evf, census, replayF, brainLog, ethLog, matingsF, convertsF, treeF }) s?.Dispose();
+            foreach (var s in new IDisposable[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, evf, census, replayF, brainLog, ethLog, matingsF, convertsF, treeF, fireF }) s?.Dispose();
         }
         static bool IsCreated(object v) => (bool)(v.GetType().GetProperty("IsCreated")?.GetValue(v) ?? false);
 
@@ -902,18 +916,23 @@ namespace EvolutionReplay.Sim
             double hue = kind == 1 ? 0.05 : kind == 2 ? 0.75 : kind == 3 ? 0.55 : 0.33;
             hue = (hue + rng.Normal(0, 0.02) + 1.0) % 1.0;
             k.genes[i * NG + G_SIG_HUE] = hue; k.genes[i * NG + G_PREF_HUE] = hue;
-            if (initial && cfg.founderBase && (kind == 0 || kind == 1) && !cfg.eyes && FounderBase.NG == NG && FounderBase.NI == NI &&
+            if (initial && cfg.founderBase && (kind == 0 || kind == 1) && !cfg.eyes && FounderBase.NG == NG && FounderBase.NI <= NI &&
                 FounderBase.NH == NH && FounderBase.NO == NO)
             {   // the evolved base (FounderBase.cs): a grazer or hunter taken whole -- body, colour, mating signal and inherited brain
+                // (evolved before the last inputs were added (fire, 53-54): those come in unwired)
                 var gs = kind == 1 ? FounderBase.HuntersGenes : FounderBase.GrazersGenes;
                 var bs = kind == 1 ? FounderBase.HuntersBrains : FounderBase.GrazersBrains;
                 if (gs.Length > 0)
                 {
                     int t = Math.Min(gs.Length - 1, (int)(rng.Uniform(0, 1) * gs.Length));
                     for (int g = 0; g < NG; g++) k.genes[i * NG + g] = gs[t][g];
-                    for (int q = 0; q < NWB; q++) { k.brain[o + q] = bs[t][q]; k.gbrain[o + q] = bs[t][q]; }
+                    int fin = FounderBase.NI * NH;
+                    for (int q = 0; q < NI * NH; q++) k.brain[o + q] = q < fin ? bs[t][q] : 0f;
+                    for (int q = 0; q < NH * NO; q++) k.brain[o + NI * NH + q] = bs[t][fin + q];
+                    for (int q = 0; q < NWB; q++) k.gbrain[o + q] = k.brain[o + q];
                 }
             }
+            if (cfg.fire) FireInstinct(o);
             DerivedManaged(i);
             kidsArr[i] = 0;
             k.ids[i] = k.next_id[0]; k.next_id[0] += 1; k.parent[i] = -1;
@@ -1078,6 +1097,40 @@ namespace EvolutionReplay.Sim
         /// <summary>Live play: called with the newborn's slot for every birth, before anything reads its genes.</summary>
         public Action<int, int> onBirth;      // (the young's slot, its mother's slot or -1 for a hatchling)
 
+        /// <summary>A death that isn't one: the den studio remade the animal (Remake). The death animations and the
+        /// survival tallies skip it.</summary>
+        public const byte CAUSE_REMADE = 7;
+        /// <summary>Died of fire (burnt by a wildfire or lava: SimKernel.FireHurt).</summary>
+        public const byte CAUSE_FIRE = 8;
+
+        /// <summary>Live play, the den studio: the animal in slot s is remade in a new body. It dies (CAUSE_REMADE: no
+        /// carcass, nothing to see) and a new animal, counted as its young, takes the slot at once: where it stood, facing
+        /// its way, grown, with its brain, its food and water, its load, its nest and any young on the way, and the limb
+        /// chains of chains (SimTables order; the other genes stay its own). The player's control moves to it. Returns the
+        /// new animal's id.</summary>
+        public long Remake(int s, double[] chains)
+        {
+            Settle();
+            long old = k.ids[s];
+            WriteDeath(s, CAUSE_REMADE, tick);                     // the old body, as it was, for the species analysis
+            int gi = s * NG;
+            for (int q = 0; q < NG; q++)
+                if (k.isChain[q] == 1) k.genes[gi + q] = Math.Min(k.hi[q], Math.Max(k.lo[q], chains[q]));
+            long id = k.next_id[0]; k.next_id[0] += 1;
+            k.ids[s] = id; k.parent[s] = old;
+            k.age[s] = YOUNG;                                      // a young adult: grown, a whole life ahead
+            k.kills[s] = 0; k.poison[s] = 0.0; k.toxTaken[s] = 0.0;
+            k.soc[s * NSOC + SOC_PSLOT] = -1;                      // no parent to follow
+            kidsArr[s] = 0; bornAtArr[s] = tick - YOUNG; SyncBorn(s);
+            for (int n = 0; n < NNEST; n++) if (k.nowner[n] == old) k.nowner[n] = id;   // its clutch is the new body's to mind
+            DerivedManaged(s);                                     // stats and mirror genes from the new chains
+            k.energy[s] = Math.Min(k.energy[s], k.stats[s * NS + 3]);
+            if (k.ctrlOn && k.ctrlSlot == s && k.ctrlId == old) k.ctrlId = id;
+            // born "YOUNG ticks ago" to match its age: drawn full grown, no newborn pop
+            if (cfg.live) feed.births.Add(((int)id, (int)old, (int)(tick - YOUNG)));
+            return id;
+        }
+
         // A tick can be split (BeginTick / EndTick) so its jobs run while the game draws a frame; Settle finishes one in flight.
         // Anything that reads or writes the kernel must Settle first (Tick does; the live director does at the top of its
         // Update and OnGUI).
@@ -1115,6 +1168,8 @@ namespace EvolutionReplay.Sim
             SimProf.Lap(SimProf.ETHO, ref t0);
             if (tick % PLANT_EVERY == 0) PlantTick();
             SimProf.Lap(SimProf.PLANT_TICK, ref t0);
+            FireTick();
+            t0 = SimProf.Now;
             if (tick % BUSH_TRACK == 0)
             {
                 var buf = new byte[3 * NB];
@@ -1166,6 +1221,7 @@ namespace EvolutionReplay.Sim
                         break;
                     case EV_NEST_LOST:
                         nestsLost++;
+                        if (other == 4) nestsBurnt++;
                         NestRec(i, 3, other);
                         raidedNests.Remove(k.nuid[i]);
                         break;
@@ -1175,8 +1231,9 @@ namespace EvolutionReplay.Sim
                         break;
                     case EV_INK: case EV_CONFUSE: case EV_PACK: case EV_AMBUSH: Story(code, k.ids[i], k.ids[other], PosOf(i)); break;
                     default:
-                        // causes: 1 starved, 2 old age, 3 killed, 4 thirst, 5 heat or cold, 6 poison
-                        WriteDeath(i, code == EV_STARVE ? 1 : code == EV_OLD ? 2 : code == EV_THIRST ? 4 : code == EV_EXPOSURE ? 5 : code == EV_POISON ? 6 : 3, tick);
+                        // causes: 1 starved, 2 old age, 3 killed, 4 thirst, 5 heat or cold, 6 poison, (7 remade,) 8 fire
+                        if (code == EV_BURN) fireDeaths++;
+                        WriteDeath(i, code == EV_STARVE ? 1 : code == EV_OLD ? 2 : code == EV_THIRST ? 4 : code == EV_EXPOSURE ? 5 : code == EV_POISON ? 6 : code == EV_BURN ? CAUSE_FIRE : 3, tick);
                         if (code == EV_KILLED)
                         {
                             if (cfg.live) feed.kills.Add(((int)k.ids[i], (int)k.ids[other]));
@@ -1203,7 +1260,7 @@ namespace EvolutionReplay.Sim
                 {
                     if (k.alive[i]) continue;
                     Found(i, false, cfg.predators > 0 && done % Math.Max(2, (int)Math.Round(1.0 / cfg.predators)) == 1);
-                    for (int q = 0; q < 4; q++) k.drain[i * 4 + q] = 0;
+                    for (int q = 0; q < SimKernel.DR; q++) k.drain[i * SimKernel.DR + q] = 0;
                     k.age[i] = 0; k.hyd[i] = 1.0; k.gut[i * 3] = -1; bornAtArr[i] = tick; k.kills[i] = 0; k.poison[i] = 0; k.toxTaken[i] = 0;
                     k.hop[i] = 0; k.jump_cd[i] = 0; k.ink_cd[i] = 0; k.blind[i] = 0; k.ink_flash[i] = 0; k.act[i] = 0; k.still[i] = 0; k.burrowed[i] = false;
                     for (int q = 0; q < NSOC; q++) k.soc[i * NSOC + q] = 0;
@@ -1318,6 +1375,7 @@ namespace EvolutionReplay.Sim
                 feed.water.Add((qf, qs, dl, qst, rl));
             }
             RefreshCellSets();
+            if (cfg.fire) FuelBase();
             // land plants the water reached are washed away; kelp left high and dry by a shrinking lake dies
             var drowned = new List<int>();
             for (int b = 0; b < NB; b++)
@@ -1453,6 +1511,15 @@ namespace EvolutionReplay.Sim
                 int nb = Math.Max(1, nbN);
                 row.AddRange(new[] { F3(alg / Math.Max(1, withKin)), F3(front / (double)nb), F3(side / (double)nb), F3(back / (double)nb), F3(runners / n), F3(herd / (double)n) });
             }
+            {   // crowding: the biggest kind now (SimKernel.CountCrowds, as of this tick's start), and the young born since the
+                // last census with their mutations sped up for it
+                int big = 0; for (int q = 0; q < SimKernel.CROWD_BOOSTED; q++) big = Math.Max(big, k.crowd[q]);
+                row.AddRange(new[] { big.ToString(), k.crowd[SimKernel.CROWD_BOOSTED].ToString() });
+                k.crowd[SimKernel.CROWD_BOOSTED] = 0;
+            }
+            // fire: cells burning now, then running totals
+            row.AddRange(new[] { (cfg.fire ? burning.Count : 0).ToString(), cellsBurnt.ToString(), wildfires.ToString(), eruptions.ToString(),
+                                 fireDeaths.ToString(), plantsBurnt.ToString(), nestsBurnt.ToString() });
             k.xstat[4] = 0; k.xstat[5] = 0; k.xstat[6] = 0; k.xstat[7] = 0; k.xstat[8] = 0; k.xstat[9] = 0; k.xstat[10] = 0; k.xstat[11] = 0; imitations = 0; imitParent = 0;
             census.WriteLine(string.Join(",", row));
             foreach (var kd in KINDS)
@@ -1476,7 +1543,7 @@ namespace EvolutionReplay.Sim
         /// existed at this moment, and the records of everyone alive now (also written to lineage_alive.bin).</summary>
         public void Flush(out long lineageBytes, out byte[] aliveRecords)
         {
-            foreach (var w in new BinaryWriter[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, replayF, matingsF, convertsF, treeF }) w?.Flush();
+            foreach (var w in new BinaryWriter[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, replayF, matingsF, convertsF, treeF, fireF }) w?.Flush();
             evf.Flush(); census.Flush();
             WriteWorld(); WriteIndex();
             lineageBytes = lineage.BaseStream.Length;
@@ -1526,7 +1593,7 @@ namespace EvolutionReplay.Sim
             SettleWater();
             WriteLiving();
             for (int i = 0; i < MAXN; i++) if (k.alive[i]) WriteDeath(i, 0, -1);
-            foreach (var w in new BinaryWriter[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, replayF, matingsF, convertsF, treeF }) w?.Flush();
+            foreach (var w in new BinaryWriter[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, replayF, matingsF, convertsF, treeF, fireF }) w?.Flush();
             evf.Flush(); census.Flush(); brainLog?.Flush(); ethLog?.Flush();
             if (cfg.ethogramEvery > 0)
             {   // and instinct untouched: the largest lived-vs-inherited change outside the cue weights (must be 0 unless BrainSync is on)
@@ -1559,7 +1626,7 @@ namespace EvolutionReplay.Sim
             bool first = true;
             var keys = new List<int>(unlocks.Keys); keys.Sort();
             foreach (int t in keys) { info.Append(first ? "" : ",").Append($"\n  \"{t}\": [{string.Join(", ", unlocks[t].ConvertAll(s => Json.Str(s)))}]"); first = false; }
-            info.Append($"\n }},\n \"ticks\": {cfg.ticks},\n \"seed\": {cfg.seed},\n \"start\": {cfg.start},\n \"predators\": {Json.Num(cfg.predators)},\n \"scavengers\": {Json.Num(cfg.scavengers)},\n \"swimmers\": {Json.Num(cfg.swimmers)},\n \"parallel\": {(cfg.parallel ? "true" : "false")},\n \"gestation\": {cfg.gestation},\n \"young_weak\": {Json.Num(cfg.youngWeak)},\n \"nesting\": {Json.Num(cfg.nesting)},\n \"birth_choice\": {(cfg.birthChoice ? "true" : "false")},\n \"brain_sync\": {(cfg.brainSync ? "true" : "false")},\n \"prey_non_kin\": {(cfg.preyNonKin ? "true" : "false")},\n \"meat_smell\": {Json.Num(cfg.meatSmell)},\n \"meat_breed\": {Json.Num(cfg.meatBreed)},\n \"meat_store\": {Json.Num(cfg.meatStore)},\n \"meat_value\": {Json.Num(cfg.meatValue)},\n \"mating\": {(cfg.mating ? "true" : "false")},\n \"scavenge\": {(cfg.scavenge ? "true" : "false")},\n \"site_fidelity\": {(cfg.siteFidelity ? "true" : "false")},\n \"revive_predators\": {(cfg.revivePredators ? "true" : "false")},\n \"revive_body\": {(cfg.reviveBody ? "true" : "false")},\n \"shape_mating\": {(cfg.shapeMating ? "true" : "false")},\n \"converts\": {converts}\n}}\n");
+            info.Append($"\n }},\n \"ticks\": {cfg.ticks},\n \"seed\": {cfg.seed},\n \"start\": {cfg.start},\n \"predators\": {Json.Num(cfg.predators)},\n \"scavengers\": {Json.Num(cfg.scavengers)},\n \"swimmers\": {Json.Num(cfg.swimmers)},\n \"parallel\": {(cfg.parallel ? "true" : "false")},\n \"gestation\": {cfg.gestation},\n \"young_weak\": {Json.Num(cfg.youngWeak)},\n \"nesting\": {Json.Num(cfg.nesting)},\n \"birth_choice\": {(cfg.birthChoice ? "true" : "false")},\n \"brain_sync\": {(cfg.brainSync ? "true" : "false")},\n \"prey_non_kin\": {(cfg.preyNonKin ? "true" : "false")},\n \"meat_smell\": {Json.Num(cfg.meatSmell)},\n \"meat_breed\": {Json.Num(cfg.meatBreed)},\n \"meat_store\": {Json.Num(cfg.meatStore)},\n \"meat_value\": {Json.Num(cfg.meatValue)},\n \"mating\": {(cfg.mating ? "true" : "false")},\n \"scavenge\": {(cfg.scavenge ? "true" : "false")},\n \"site_fidelity\": {(cfg.siteFidelity ? "true" : "false")},\n \"revive_predators\": {(cfg.revivePredators ? "true" : "false")},\n \"revive_body\": {(cfg.reviveBody ? "true" : "false")},\n \"shape_mating\": {(cfg.shapeMating ? "true" : "false")},\n \"crowd_n\": {cfg.crowdN},\n \"crowd_mut\": {Json.Num(cfg.crowdMut)},\n \"converts\": {converts}\n}}\n");
             File.WriteAllText(Path.Combine(cfg.outDir, "run_info.json"), info.ToString());
         }
 

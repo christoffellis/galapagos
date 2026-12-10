@@ -123,11 +123,13 @@ namespace EvolutionReplay
             public EvoPlants.FruitPick fruit;
             public Mesh fruitMesh;
             public bool inkSeen, birthFx, callSeen;
+            public int introSeen;
             // idle life (EvoCreatures.Idle): what it's doing with itself, and this frame's result
             public uint rng;
             public int idle, idleLast, idleOther = -1, idleSeed, scratchLeg = -1;
             public float idleT, idleDur, idleGap = -1f, idleW, idleSide, stillT, exert, breathPh, clock, wetT, scanAt, scanX, scanZ, tilt;
-            public bool wasSwim, idleRear, lookPt;
+            public bool wasSwim, idleRear, lookPt, dusty;
+            public float digEnv;                // digging a home: how far the raking forefoot is into its stroke (0..1..0)
             public float lookAmt, idleLift, idlePitch, idleRoll, idleBow, wag, tailStiff, breath, hackle, scratchW, faceAmt, leanK = 1f;
             public Vector3 lookW, faceTo, scratchLocal;
             public float idleBendA, idleBendV, idleJaw, turnBend, jaw;   // flex (EvoCreatures.Flex)
@@ -171,6 +173,15 @@ namespace EvolutionReplay
         public bool exactPersonal;
         public bool studioFast;     // the den studio while you edit: the watched body rebuilds and draws only its light mesh
         public bool watchRest;      // the den studio: the watched body stands exactly as built (no IK, sway or stride)
+        // the den studio's life for the watched body (null: none): it breathes, its head turns to your hand, its limbs
+        // wobble on springs about their roots, it pops and shakes when remade (EvoStudioLife; the studio feeds it)
+        public EvoStudioLife studioLife;
+        // the den studio: each of the watched body's parts lit up (x: a warm glow, the limb under your hand; y: strain, the
+        // flesh taut and flushed past what it can pay for). Sent packed in _EvoFlexB.z (EvoFlex.hlsl EvoStudioHi)
+        public Func<PartInfo, Vector2> partHi;
+        // each of the watched body's parts as drawn this frame, in body space (watchBody's): aligned with watchInfos, so
+        // the studio's handles ride the living body, not the pose it was built in
+        public Matrix4x4[] watchMats = new Matrix4x4[0];
         // the parts the watched body is drawn with right now (so the studio's handles sit on the mesh you see, not on a newer
         // shape still being built); watchVersion changes whenever that list does
         public List<PartInfo> watchInfos = new List<PartInfo>();
@@ -223,6 +234,9 @@ namespace EvolutionReplay
         int[] speciesPairs = new int[0];       // leg pairs (sets the gait)
         float[] speciesBodyMin = new float[0]; // how far the body's underside is above its feet (how far it settles without legs)
         float[] speciesRad = new float[0];     // a sphere round the body as built (about its origin), for view culling
+        /// <summary>The body's own reach (its built sphere, without the limb-swing margin), in world units: the grass's
+        /// imprint is sized from it. 0: unknown species.</summary>
+        public float BodyRadius(int species) => species >= 0 && species < speciesRad.Length ? speciesRad[species] / 1.25f * bodyScale : 0f;
         [Tooltip("Skip animals the camera can't see (no pose, IK or draw); the one you watch or play is always kept")]
         public bool cullOffscreen = true;
 
@@ -231,7 +245,15 @@ namespace EvolutionReplay
         // regroups animals) everyone of that species changes look together. The animal you control (and the ones you're
         // choosing between) is drawn from its own genes instead: a few extra body slots after the species, built by the
         // same forge from one animal's genome (EvoPossession.Bodies). Its colour and parts stay its own.
-        public const int PersonalSlots = 4;
+        public const int IntroBase = 4, IntroSlots = 4;          // the game's opening (EvoReplayDirector.Intro): your ancestors
+        public const int PersonalSlots = IntroBase + IntroSlots;
+        /// <summary>Body slots to keep built (both detail levels) though nothing is drawn with them yet: the opening's
+        /// ancestors, ready before their turn.</summary>
+        public readonly HashSet<int> keepBuilt = new HashSet<int>();
+        /// <summary>The opening: the animal drawn at introScale, and a burst of sparks and a ring of light round it each time
+        /// introPulse changes (a new ancestor takes its place).</summary>
+        [NonSerialized] public int introId = -1, introPulse;
+        [NonSerialized] public float introScale = 1f;
         readonly int ns;                                   // species slots; personal ones follow, then the morphs
         public int PersonalBase => ns;
         float[][] personalGenes; int[] personalId, personalSeed, personalBase; string[] personalName;
@@ -310,6 +332,17 @@ namespace EvolutionReplay
             var sp = baseSpecies >= 0 && baseSpecies < ns ? data.species[baseSpecies] : null;
             personalSeed[p] = sp != null ? sp.seed : 1;                 // its lineage's design taste
             personalName[p] = sp != null ? sp.name + " #" + animalId : "#" + animalId;
+        }
+
+        /// <summary>The den studio remade an animal (SimRun.Remake): the body it was just drawn with is its new id's. Its
+        /// personal slot keeps the built body (no flash of the species' body while it rebuilds), and the new id starts a
+        /// pose of its own (stride, feet, sway), worked out for the new body.</summary>
+        public void RenamePersonal(int oldId, int newId)
+        {
+            if (personalId != null)
+                for (int p = 0; p < personalId.Length; p++) if (personalId[p] == oldId) personalId[p] = newId;
+            poses.Remove(oldId);
+            if (watchId == oldId) watchId = newId;
         }
 
         public bool PersonalReady(int p) => procedural && p >= 0 && p < PersonalSlots && personalId[p] >= 0
@@ -507,6 +540,16 @@ namespace EvolutionReplay
                 // its own build within the body it's drawn with (live: ownBuild)
                 OwnBuild(a.id, builtGenes != null ? builtGenes[a.species][1] ?? builtGenes[a.species][0] : null, out float ownSize, out var trunkScale);
                 birthScale *= ownSize;
+                if (a.id == introId)
+                {   // the opening: it grows through its ancestors, each one arriving in a burst
+                    birthScale *= introScale;
+                    if (pose.introSeen != introPulse)
+                    {
+                        pose.introSeen = introPulse;
+                        Spawn(FxBirth, world.At(spot, spot.ground + 0.4f * tr.S), 2.5f * tr.S, spot.q);
+                        Spawn(FxCall, world.At(spot, spot.ground + 0.3f * tr.S), 1.6f * tr.S, spot.q);
+                    }
+                }
                 // alarm call: a ring of light spreads out from the caller
                 if (a.calling && !pose.callSeen)
                 {
@@ -542,7 +585,8 @@ namespace EvolutionReplay
                     if (dl.x * dl.x + dl.z * dl.z > 0.01f)
                     {
                         float d = Mathf.DeltaAngle(pose.face * Mathf.Rad2Deg, Mathf.Atan2(dl.z, dl.x) * Mathf.Rad2Deg) * Mathf.Deg2Rad;
-                        if (Mathf.Abs(d) > 0.6f) { turned = d * Mathf.Clamp01(dt * turnRate * 0.35f); pose.face += turned; }
+                        bool dig = pose.idle == IdDig;              // gathering for a home: brisk turns from side to side
+                        if (Mathf.Abs(d) > (dig ? 0.2f : 0.6f)) { turned = d * Mathf.Clamp01(dt * turnRate * (dig ? 1.1f : 0.35f)); pose.face += turned; }
                     }
                 }
                 float dist = a.speed * Mathf.Abs(dtTicks);
@@ -721,11 +765,12 @@ namespace EvolutionReplay
                 float sway = onLand ? Mathf.Sin(pose.gait * Mathf.PI * 2f) * 2.2f * pose.stepAmt * (1f - fold) : 0f;
                 // a fluked swimmer rocks its body against each beat of the tail (a dolphin kick)
                 float kick = swimming && flukes ? -Mathf.Sin(pose.swim) * 4f : 0f;
+                var life = studioLife != null && a.id == watchId ? studioLife : null;
                 var bodyRot = spot.q * rot * Quaternion.AngleAxis(pose.pitch - pose.lean + kick + pose.idlePitch + pose.fightPitch + pose.flinchPitch, Vector3.forward)
-                            * Quaternion.AngleAxis(pose.roll + sway + pose.fightRoll + pose.flinchRoll, Vector3.right);
+                            * Quaternion.AngleAxis(pose.roll + sway + pose.fightRoll + pose.flinchRoll + (life != null ? life.roll : 0f), Vector3.right);
                 var body = Matrix4x4.TRS(world.At(spot, lift) + spot.q * rot * (Vector3.right * pose.lunge + Vector3.forward * pose.fightSide) + pose.flinchOff,
-                                         bodyRot, Vector3.one * birthScale);
-                if (a.id == watchId) { watchBody = body; watchFrame = Time.frameCount; }
+                                         bodyRot, Vector3.one * birthScale * (life != null ? life.pop : 1f));
+                if (a.id == watchId) { watchBody = body; watchFrame = Time.frameCount; watchSlot = a.species; watchS = tr.S; }
                 pose.drawn = body;
                 // up on the hind legs for a high fruit, or down at the front in a stretch / a growl (turning about the hips)
                 float hindTilt = rearNow + pose.idleBow + pose.fightTilt;
@@ -760,7 +805,12 @@ namespace EvolutionReplay
                     if (pose.ikSeen < drawCount - 1) for (int f = 0; f < pose.feet.Length; f++) pose.feet[f].init = false;   // new up close, or scrubbed
                     pose.ikSeen = drawCount;
                 }
-                if (headInfo != null)
+                if (headInfo != null && rest && life != null)
+                {   // the den studio: the head as built, turned toward your hand (StudioLook)
+                    headInfo.shinLocal = StudioLook(life, pose, headInfo, body);
+                    headInfo.shinSet = true;
+                }
+                else if (headInfo != null)
                 {
                     headInfo.shinLocal = BendAt(headInfo.pivot) * HeadLocal(headInfo, ctx, body, a.id);
                     headInfo.shinSet = true;
@@ -770,8 +820,11 @@ namespace EvolutionReplay
                 if (landIdle) RecordNear(a, pose, tr, world.At(spot, spot.ground), body, list, headInfo != null);
                 // breathing (panting after a run), and hackles up in a growl: the trunk swells a little
                 float hackles = pose.hackle + 0.05f * pose.fightW;
-                if (!restHere && (pose.breath != 0f || hackles > 0f))
-                    trunkScale = Vector3.Scale(trunkScale, new Vector3(1f, 1f + pose.breath + hackles, 1f + 0.7f * pose.breath + 0.3f * hackles));
+                if ((!restHere || life != null) && (pose.breath != 0f || hackles > 0f))
+                {
+                    float br = pose.breath * (life != null ? EvoStudioLife.BreathBoost : 1f);
+                    trunkScale = Vector3.Scale(trunkScale, new Vector3(1f, 1f + br + hackles, 1f + 0.7f * br + 0.3f * hackles));
+                }
                 // the arm grasping the player's fruit: where its segments are drawn, to bend them to the fruit after
                 Arm grasping = null;
                 if (playerEating && pose.grasp && pose.armIdx >= 0)
@@ -782,9 +835,14 @@ namespace EvolutionReplay
                 bool hidden = soloId >= 0 && a.id != soloId;   // checks: only one animal drawn (the rest still pose and are seen)
                 Arm holding = a.id == heldId && heldItem.Valid && !rest ? HoldingArm(list, grasping) : null;
                 if (holding != null) Array.Clear(heldPart, 0, heldPart.Length);
+                bool watched = a.id == watchId;
+                Matrix4x4 watchInv = watched ? watchBody.inverse : Matrix4x4.identity;
+                if (watched && watchMats.Length != list.Count) watchMats = new Matrix4x4[list.Count];
+                int pi = -1;
                 foreach (var p in list)
                 {
                     var info = p.info;
+                    pi++;
                     if (holding != null)
                     {
                         int hi = Array.IndexOf(holding.segs, info);
@@ -798,12 +856,13 @@ namespace EvolutionReplay
                     bool isLeg = info.kind == "leg" || info.kind == "shin";
                     if (isLeg && fold >= 0.995f) continue;
                     Matrix4x4 m = body;
-                    if (info.kind == "body" && !rest && trunkScale != Vector3.one)
+                    if (info.kind == "body" && (!rest || life != null) && trunkScale != Vector3.one)
                     {   // its own proportions: the trunk stretched about its middle (head, limbs and tail stay where they're fixed)
                         var c = p.mesh.bounds.center;
                         m = body * Matrix4x4.Translate(c) * Matrix4x4.Scale(trunkScale) * Matrix4x4.Translate(-c);
                     }
-                    if (rest) { }                          // the den studio: as built, so the nodes sit on what you see
+                    if (rest && life != null) m = StudioPart(life, info, m, body);   // the den studio, alive (watchMats keeps the handles on it)
+                    else if (rest) { }                     // the den studio: as built, so the nodes sit on what you see
                     else if (info.kind == "leg" && info.ik)
                     {   // the hip rides on the bending spine: the leg is solved from there (feet still plant on the ground)
                         var bend = BendAt(info.pivot);
@@ -830,6 +889,7 @@ namespace EvolutionReplay
                         if (info.kind == "leg" && fold > 0f) m *= FoldAt(info.pivot, fold);
                     }
                     else if (info.kind != "body" && flexOn) m = body * BendAt(p.mesh.bounds.center);
+                    if (watched && pi < watchMats.Length) watchMats[pi] = watchInv * m;
                     if (hidden) continue;
                     if (p.count == p.matrices.Length) { Array.Resize(ref p.matrices, p.matrices.Length * 2); Array.Resize(ref p.recol, p.matrices.Length); Array.Resize(ref p.flexA, p.matrices.Length); Array.Resize(ref p.flexB, p.matrices.Length); }
                     var tint = a.id == watchId && partTint != null ? partTint(info) : Vector4.zero;
@@ -837,6 +897,11 @@ namespace EvolutionReplay
                     bool isBody = info.kind == "body", isHead = info.kind == "head";
                     p.flexA[p.count] = isBody ? bodyFlexA : isHead ? jawFlexA : Vector4.zero;
                     p.flexB[p.count] = isBody ? bodyFlexB : isHead ? jawFlexB : Vector4.zero;
+                    if (watched && partHi != null)
+                    {   // the studio's glow and strain, packed in the free z: strain in hundredths (whole part), glow the fraction
+                        var hi = partHi(info);
+                        if (hi.x > 0f || hi.y > 0f) p.flexB[p.count].z = Mathf.Floor(Mathf.Clamp01(hi.y) * 100f) + Mathf.Clamp01(hi.x) * 0.99f;
+                    }
                     p.matrices[p.count++] = m;
                 }
                 foreach (var p in list) if (p.info.kind == "leg" || p.info.kind == "head" || CreatureBuilder.IsChainSegment(p.info.kind)) p.info.shinSet = false;
@@ -895,6 +960,7 @@ namespace EvolutionReplay
                     bool morph = s >= MorphBase;
                     bool personal = s >= ns && !morph;
                     bool wanted = lod == 0 ? (visibleCounts[s] > 0 || builtGenes[s][0] == null) : nearCounts[s] > 0 || (personal && visibleCounts[s] > 0);
+                    if (keepBuilt.Count > 0 && keepBuilt.Contains(s)) wanted = true;
                     if (personal && studioFast && lod == 1) continue;          // the detailed body waits until you let go
                     if (!wanted || forge.IsBuilding(s, lod)) continue;
                     if (!GenomeFor(s, tick, genomeTmp)) continue;
@@ -1226,7 +1292,8 @@ namespace EvolutionReplay
             {
                 // idle: this hind foot comes up to scratch at the flank, raking quickly once it's there
                 float sw = pose.scratchW, e = sw * sw * (3f - 2f * sw), r = a + b, osc = Mathf.Sin(pose.clock * 44f);
-                var at = pose.scratchLocal + new Vector3(osc * 0.1f * r, Mathf.Abs(osc) * 0.05f * r, 0f) * Smooth(0.6f, 1f, sw);
+                var at = pose.idle == IdDig ? pose.scratchLocal         // digging: the stroke is the motion (EvoCreatures.Idle)
+                       : pose.scratchLocal + new Vector3(osc * 0.1f * r, Mathf.Abs(osc) * 0.05f * r, 0f) * Smooth(0.6f, 1f, sw);
                 footW = Vector3.Lerp(footW, body.MultiplyPoint3x4(at), e);
             }
             ft.init = true;
@@ -1428,8 +1495,20 @@ namespace EvolutionReplay
             return p;
         }
 
+        /// <summary>A light from outside the animals (EvoFire: flames, lava), for this frame: at pos (Unity, unbent),
+        /// reaching radius, in col (its brightness folded in). priority under 1 wins over animals the same distance away.
+        /// Call before Draw.</summary>
+        public void AddGlow(Vector3 pos, float radius, Color col, float priority = 1f)
+        {
+            if (glowCands.Count >= 1024) return;
+            glowCands.Add(new GlowCand { d2 = (pos - lastCamPos).sqrMagnitude * priority, pos = new Vector4(pos.x, pos.y, pos.z, radius),
+                                         col = new Vector4(col.r, col.g, col.b, 0) });
+        }
+        Vector3 lastCamPos;
+
         void UploadGlow(Vector3 camPos)
         {
+            lastCamPos = camPos;
             // alarm calls: a bright flash that fades through the ring effect
             foreach (var p in puffs)
             {
@@ -1573,6 +1652,7 @@ namespace EvolutionReplay
             {
                 int id = data.deathIds[k], died = data.deathTicks[k];
                 int cause = data.cause[id];
+                if (cause == Sim.SimRun.CAUSE_REMADE) continue;      // remade at the den: it lives on in its new body, no corpse
                 bool killed = cause == 3;
                 float dur = killed ? KillTicks : NaturalTicks;
                 float u = (tick - died) / dur;
