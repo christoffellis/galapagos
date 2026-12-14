@@ -203,7 +203,7 @@ namespace EvolutionReplay.Trees
         {
             var run = new TreeRunFiles(evo);
             run.SnapshotFinal();
-            string dir = run.Write(Path.Combine(Application.dataPath, "..", "EvoRuns"));
+            string dir = run.Write(Application.isEditor ? Path.Combine(Application.dataPath, "..", "EvoRuns") : Path.Combine(Application.persistentDataPath, "EvoRuns"));
             UnityEngine.Debug.Log($"Evolved trees exported to {dir}");
             return "Saved to " + Path.GetFileName(dir);
         }

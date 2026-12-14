@@ -31,7 +31,7 @@ namespace EvolutionReplay
         public int liveRampTicks = 60000;
         [Tooltip("Live: some bushes and trees bear poisonous fruit in a violet warning colour. Off = no toxic plants. With them on, they kill about half the plant eaters early on, and the hunters starve with them.")]
         public bool livePlantPoison = true;
-        [Tooltip("The live sim's working folder (empty: EvoRuns next to Assets). Live runs are not saved for replay: the bulky files are deleted when play stops; census.csv and events.log are kept.")]
+        [Tooltip("The live sim's working folder (empty: EvoRuns next to Assets in the editor, persistentDataPath/EvoRuns in a build). Live runs are not saved for replay: the bulky files are deleted when play stops; census.csv and events.log are kept.")]
         public string liveRunsFolder = "";
         [Tooltip("How often the species are re-analysed (ticks of sim time).")]
         public int liveRefreshTicks = 2000;
@@ -383,7 +383,10 @@ namespace EvolutionReplay
         {
             Phase("Preparing a new world");
             yield return null;
-            string root = string.IsNullOrEmpty(liveRunsFolder) ? System.IO.Path.Combine(System.IO.Directory.GetParent(Application.dataPath).FullName, "EvoRuns") : liveRunsFolder;
+            // editor: EvoRuns next to Assets; build: the user data folder (on a Mac the parent of dataPath is the .app bundle)
+            string root = !string.IsNullOrEmpty(liveRunsFolder) ? liveRunsFolder
+                        : Application.isEditor ? System.IO.Path.Combine(System.IO.Directory.GetParent(Application.dataPath).FullName, "EvoRuns")
+                        : System.IO.Path.Combine(Application.persistentDataPath, "EvoRuns");
             string dir = System.IO.Path.Combine(root, $"live_seed{liveSeed}_{System.DateTime.Now:yyyyMMdd_HHmmss}");
             var cfg = new SimConfig { seed = liveSeed, ticks = liveTicks, parallel = !liveSerial, predators = livePredators, outDir = dir, live = true,
                                       rampTicks = liveRampTicks, toxins = livePlantPoison };
