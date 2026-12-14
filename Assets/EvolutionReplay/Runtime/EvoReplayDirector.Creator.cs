@@ -18,10 +18,14 @@ namespace EvolutionReplay
     ///   drag a token from the tray (hand, claw, club, feeler, foot) onto a limb: that's its end now
     ///   double-click a node: that limb (or the spine) back as it was · Ctrl+Z: undo · drag the room: turn it · scroll the
     ///     room: closer / further
-    /// Lengths, thickness, sockets, joints and ends are genes (they change what the young can do); bends and the spine's
-    /// shape are looks only (CreatureBlueprint), passed down the line. Each limb wears a bar at its root: its points (spent,
-    /// this change, free, and red past what it has) over the way to its next level; the spine is paid from what the limbs
-    /// have spare. K or Esc goes back; whatever can pay is kept (EvoCreatorDesign: paid when a young is born with it).
+    /// Lengths, thickness, joints and ends are genes (they change what the young can do) and cost the limb's points; bends
+    /// and the spine's shape are looks only (CreatureBlueprint), passed down the line, and free (creativity costs nothing).
+    /// The animal is alive under your hand (EvoStudioLife): it breathes, looks at your hand, twitches when you touch a limb,
+    /// wobbles when you let go, and the budget is in its flesh: the limb you work on glows warmer as it spends, and past
+    /// what it can pay for it goes taut and red, resists (the node lags your hand on an elastic) and springs back to what it
+    /// can afford when you let go. Your hand is a pool of light on its skin (the shader's _EvoTouch), a socket a lit ring.
+    /// K or Esc goes back; the design is paid for and you are remade in it at once: your old body dies and the new one
+    /// stands where you stood, pops up and shakes itself, yours to play (EvoPossession.Remake, SimRun.Remake).
     /// Away from the den, a swirl of the den's colour shows the way (EvoGameHud.Scent).</summary>
     public sealed partial class EvoReplayDirector
     {
@@ -42,19 +46,36 @@ namespace EvolutionReplay
         // this frame's prices (worked out once a frame) and the design's limbs as drawn
         readonly int[] costNow = new int[LimbChains.MAXC], owedNow = new int[LimbChains.MAXC];
         readonly bool[] overNow = new bool[LimbChains.MAXC];
-        int spineCostNow, spineOwedNow, spinePool; bool spineOver;
         List<EvoStudio.Limb> limbsNow = new List<EvoStudio.Limb>();
         float lastEdit;
         bool shapeStale; int limbsVersion = -1;
         public EvoPaper paper;
-        const float WaveFar = 320f, WaveIn = 0.8f, WaveOut = 0.6f;
+        const float WaveFar = 320f, WaveIn = 0.8f;
+        float waveOut = 0.6f;                 // the wipe back (longer when remade: you watch the new body pop and shake)
+
+        // the living body and your hand on it
+        EvoStudioLife life;
+        Vector3 touchW; bool touchOn; float touchLight, touchPress, touchRing, pokeDent;
+        Matrix4x4 grabFrameInv = Matrix4x4.identity;   // the held limb's base as drawn (a head-borne limb turns with the head), undone
+        Vector2 lastPointer; float lastPointerMove;
+        int twitchChain = -1;                 // the limb last touched (it twitched)
+        float orbitV;                         // the room's turn, carrying on a moment after you let go (deg/s)
+        readonly float[] strainShow = new float[LimbChains.MAXC], strainFlash = new float[LimbChains.MAXC];
+        // the limb in hand against its budget: the fraction of the wanted change it can pay for, that change, and whether
+        // the hand is past it (the limb drawn a little beyond, strained, until you let go)
+        double grabAfford = 1; EvoCreatorDesign.Edit grabAffordEdit; bool grabOver, wasOver;
+        bool greetPending, songPending; float pendingUntil;
+        static readonly int TouchId = Shader.PropertyToID("_EvoTouch"), TouchKId = Shader.PropertyToID("_EvoTouchK");
 
         // on screen, this frame: each limb side's nodes (GUI pixels, root first) and the same in body space
         sealed class SideScr
         {
             public int chain; public float sign; public bool leg; public float depth;
-            public readonly List<Vector2> pts = new List<Vector2>();
-            public readonly List<Vector3> body = new List<Vector3>();
+            public readonly List<Vector2> pts = new List<Vector2>();      // as drawn (the living body), GUI pixels, z distance
+            public readonly List<Vector3> body = new List<Vector3>();     // as built (rest pose, body space): the drag's maths
+            public readonly List<Vector3> world = new List<Vector3>();    // as drawn, world
+            public readonly List<float> dist = new List<float>();         // as drawn, distance from the camera
+            public readonly List<int> parts = new List<int>();            // each node's part (EvoCreatures.watchMats)
         }
         readonly List<SideScr> screenLimbs = new List<SideScr>();
         readonly Vector2[] spineScr = new Vector2[CreatureBlueprint.SpineK];
@@ -113,7 +134,14 @@ namespace EvolutionReplay
             savedDist = rig.distance; savedPitch = rig.pitch; savedTilt = tiltShift; savedSun = lighting.fullSun;
             SetTiltShift(false); lighting.fullSun = true;
             rig.pitch = 22f;
-            creatures.watchId = possess.id; creatures.partTint = RecolFor; creatures.exactPersonal = true; creatures.watchRest = true;
+            creatures.watchId = possess.id; creatures.partTint = null; creatures.exactPersonal = true; creatures.watchRest = true;
+            // alive: its own colours, lit where you touch it (HiFor), breathing, looking, on springs (EvoStudioLife)
+            life ??= new EvoStudioLife(); life.Reset();
+            creatures.studioLife = life; creatures.partHi = HiFor;
+            System.Array.Clear(strainShow, 0, strainShow.Length); System.Array.Clear(strainFlash, 0, strainFlash.Length);
+            grabOver = wasOver = false; touchOn = false; touchLight = touchPress = touchRing = pokeDent = 0f; orbitV = 0f; twitchChain = -1;
+            greetPending = true; songPending = false; pendingUntil = Time.realtimeSinceStartup + 4f;   // it looks up at you and chirps
+            lastPointerMove = Time.realtimeSinceStartup; waveOut = 0.6f;
             possess.showShape = draftShape;
             limbsNow.Clear(); limbsVersion = -1; shapeStale = true;
             if (paper != null) { paper.enabled = true; paper.wave = 0f; }
@@ -124,24 +152,37 @@ namespace EvolutionReplay
         void CloseCreator()
         {
             // keep every limb (and the spine) that can pay; the rest go back to what they were
-            var d = possess.design; var lv = possess.levels;
+            var d = possess.design;
             Prices();
-            int kept = 0, dear = 0;
+            int dear = 0;
             for (int c = 0; c < LimbChains.MAXC; c++)
             {
                 if (!d.Present(c)) continue;
                 if (overNow[c]) { draft[c] = d.edits[c].Clone(); draftShape.CopyChain(d.shape, c); dear++; continue; }
-                if (costNow[c] != d.Cost(c, d.edits[c], d.shape)) kept++;
                 d.edits[c] = draft[c].Clone();
             }
             Prices();
-            if (spineOver) { draftShape.CopySpine(d.shape); dear++; }
-            else if (spineCostNow != d.SpineCost(d.shape)) kept++;
             d.shape.CopyFrom(draftShape); d.shape.line = true;
+            // you as kept (limbs that couldn't pay back as they were): what the studio draws until the paper is gone
+            designedRow = d.Designed(d.edits, designedRow);
+            possess.showAs = designedRow;
+            creatorDirty = false;
+            // a changed design: you are remade in it now, your old body gone (EvoPossession.Remake). The body the studio
+            // built is the new one's, so it carries straight on (EvoCreatures.RenamePersonal); its stride and pose are
+            // worked out afresh for it once the paper is gone
+            int old = possess.Remake(liveRun, data);
+            if (old >= 0)
+            {
+                creatures.RenamePersonal(old, possess.id);
+                rig.followId = possess.id;
+                for (int c = 0; c < draft.Length; c++) draft[c] = d.edits[c].Clone();   // nothing left to pay against the new body
+                // the new body pops up to size, shakes itself and sings while the paper clears
+                life?.Pop(); songPending = true; pendingUntil = Time.realtimeSinceStartup + 2f; waveOut = 0.95f;
+            }
             if (dear > 0) Notify("Some changes couldn't be paid for: they stay as they were");
-            else if (kept > 0) Notify(d.AnyChange ? "Your young will be born with the new design" : "Design cleared");
-            studioPhase = StudioPhase.WipeOut; studioT = 0f;
-            grabKind = Node.None; grabChain = trayDrag = -1; orbiting = false; trayArmed = false;
+            if (old >= 0) Notify("Your old body is gone: you live on in the new one");
+            studioPhase = StudioPhase.WipeOut; studioT = 0f; Cursor.visible = true;
+            grabKind = Node.None; grabChain = trayDrag = -1; orbiting = false; trayArmed = false; grabOver = false;
         }
 
         void StudioOff()
@@ -150,7 +191,13 @@ namespace EvolutionReplay
             playing = creatorWasPlaying;
             if (paper != null) paper.enabled = false;
             possess.showAs = null; possess.showShape = null;
-            if (creatures != null) { creatures.watchId = -1; creatures.partTint = null; creatures.exactPersonal = false; creatures.studioFast = false; creatures.watchRest = false; }
+            if (creatures != null)
+            {
+                creatures.watchId = -1; creatures.partTint = null; creatures.exactPersonal = false; creatures.studioFast = false; creatures.watchRest = false;
+                creatures.studioLife = null; creatures.partHi = null;
+            }
+            Shader.SetGlobalVector(TouchKId, Vector4.zero);
+            Cursor.visible = true;
             rig.distance = savedDist; rig.pitch = savedPitch;
             lighting.fullSun = savedSun; SetTiltShift(savedTilt);
         }
@@ -193,11 +240,15 @@ namespace EvolutionReplay
             {
                 case StudioPhase.WipeIn:
                     wave = WaveFar * Mathf.Pow(Mathf.Clamp01(studioT / WaveIn), 2f);
-                    if (studioT >= WaveIn) { studioPhase = StudioPhase.Up; studioT = 0f; hintUntil = Time.realtimeSinceStartup + 9f; }
+                    if (studioT >= WaveIn)
+                    {
+                        studioPhase = StudioPhase.Up; studioT = 0f; hintUntil = Time.realtimeSinceStartup + 9f;
+                        Cursor.visible = false;        // your hand is the light on its skin (or a small dot off it)
+                    }
                     break;
                 case StudioPhase.WipeOut:
-                    wave = WaveFar * Mathf.Pow(1f - Mathf.Clamp01(studioT / WaveOut), 2f);
-                    if (studioT >= WaveOut) { StudioOff(); return; }
+                    wave = WaveFar * Mathf.Pow(1f - Mathf.Clamp01(studioT / waveOut), 2f);
+                    if (studioT >= waveOut) { StudioOff(); return; }
                     break;
             }
             float now = Time.realtimeSinceStartup;
@@ -235,13 +286,167 @@ namespace EvolutionReplay
                 paper.keepHeight = b.max.y * sc + 0.6f;
                 paper.wave = wave;
                 if (studioPhase == StudioPhase.WipeIn && studioT < dt * 1.5f)
-                    rig.distance = Mathf.Clamp(b.extents.magnitude * sc * 4.2f, 2.5f, 30f);
+                    rig.distance = Mathf.Clamp(b.extents.magnitude * sc * 2.7f, 1.8f, 30f);   // close: it fills half the view
             }
             Prices();
             // while you edit, only the quick, rough body is rebuilt and drawn; the detailed one once you let go a moment
             creatures.studioFast = Grabbing || Time.realtimeSinceStartup - lastEdit < 0.35f;
             ScreenNodes();
+            LifeFrame(dt);
             if (studioPhase == StudioPhase.Up && studioT > 0.1f) StudioInput();
+        }
+
+        // ------------------------------------------------------------ the living body (EvoStudioLife) and your hand on it
+        void LifeFrame(float dt)
+        {
+            if (life == null) return;
+            float now = Time.realtimeSinceStartup;
+            life.Step(dt);
+            creatures.PrewarmCalls();
+            // calls waiting for their voice to be made (the first of a kind renders in the background)
+            if (greetPending && (now > pendingUntil || creatures.Call(CallKind.Greet, life.Rnd01))) greetPending = false;
+            if (songPending && (now > pendingUntil || creatures.Call(CallKind.Song, life.Rnd01))) songPending = false;
+            // strain: the limb in hand past its budget, or a refused scroll / end (a flash)
+            for (int c = 0; c < LimbChains.MAXC; c++)
+            {
+                float want = Grabbing && grabChain == c && grabOver ? Mathf.Clamp01(0.35f + (float)(1.0 - grabAfford) * 2f) : 0f;
+                want = Mathf.Max(want, strainFlash[c]);
+                strainShow[c] = Mathf.MoveTowards(strainShow[c], want, dt * (want > strainShow[c] ? 6f : 2.5f));
+                strainFlash[c] = Mathf.Max(0f, strainFlash[c] - dt * 2.2f);
+                life.SetStrain(c, strainShow[c]);
+            }
+            // the hand on the limb holds it still (its spring can only shiver)
+            // the hand on the limb holds it exactly where the drag puts it (its strain shows in the skin, not as a swing)
+            if (Grabbing && grabChain >= 0) life.Hold(grabChain, 0f);
+            life.headHeld = Grabbing;
+            if (grabOver && !wasOver && grabChain >= 0)
+            {   // it just went past what it can pay for: a wince and a growl
+                creatures.Poke(possess.id, cam.transform.forward, 0.18f);
+                if (life.Ready(CallKind.Threat, now)) creatures.Call(CallKind.Threat, life.Rnd01);
+            }
+            else if (grabOver && strainShow[grabChain] > 0.6f && life.Ready(CallKind.Threat, now)) creatures.Call(CallKind.Threat, life.Rnd01);
+            wasOver = grabOver;
+            Touch(dt);
+            Look(now, dt);
+            // the room keeps turning a moment after you let go of it
+            if (!orbiting && !Grabbing && Mathf.Abs(orbitV) > 0.5f) { rig.yaw += orbitV * dt; orbitV *= Mathf.Exp(-dt * 5f); }
+        }
+
+        /// <summary>Where your hand is on the body (world), for the shader: the node in hand, the node or limb under the
+        /// pointer, else the skin of the trunk under it; a socket (a root) shows as a lit ring.</summary>
+        void Touch(float dt)
+        {
+            bool up = studioPhase == StudioPhase.Up && creatures.watchFrame >= Time.frameCount - 2;
+            float sc = up ? creatures.watchBody.lossyScale.x : 1f;
+            float rT = 0.07f * Mathf.Max(0.3f, studio.bounds.extents.magnitude) * sc;
+            bool on = false, ring = false; Vector3 at = touchW;
+            if (up && trayDrag < 0 && !orbiting)
+            {
+                if (Grabbing && grabKind != Node.Spine && grabSide >= 0 && grabSide < screenLimbs.Count && grabJoint >= 0 && grabJoint < screenLimbs[grabSide].world.Count)
+                { at = screenLimbs[grabSide].world[grabJoint]; on = true; ring = grabKind == Node.Root; }
+                else if (Grabbing && grabKind == Node.Spine && studio.shapeNow?.spineCtl != null)
+                { at = creatures.watchBody.MultiplyPoint3x4(studio.shapeNow.spineCtl[grabSpine]); on = true; }
+                else if (!Grabbing && hoverKind == Node.Spine && studio.shapeNow?.spineCtl != null)
+                { at = creatures.watchBody.MultiplyPoint3x4(studio.shapeNow.spineCtl[hoverSpine]); on = true; }
+                else if (!Grabbing && hoverSide >= 0 && hoverSide < screenLimbs.Count && (hoverKind == Node.Root || hoverKind == Node.Joint || hoverKind == Node.End))
+                { at = screenLimbs[hoverSide].world[hoverJoint]; on = true; ring = hoverKind == Node.Root; }
+                else if (!Grabbing && hoverKind == Node.Shaft && hoverSide >= 0 && hoverSide < screenLimbs.Count)
+                    on = ShaftPoint(screenLimbs[hoverSide], MouseGui(), out at);
+                else if (!Grabbing && SkinHit(Mouse.current.position.ReadValue(), out var hit)) { at = hit; on = true; }
+            }
+            touchOn = on;
+            if (on) touchW = at;
+            float k = Mathf.Clamp01(dt * 12f);
+            touchLight = Mathf.Lerp(touchLight, on ? 1f : 0f, k);
+            touchPress = Mathf.Lerp(touchPress, on && Grabbing ? 1f : 0f, k);
+            touchRing = Mathf.Lerp(touchRing, on && ring ? 1f : 0f, k);
+            pokeDent = Mathf.Max(0f, pokeDent - dt * 4f);
+            float rim = studioPhase == StudioPhase.Up ? 1f : studioPhase == StudioPhase.WipeIn ? Mathf.Clamp01(studioT / WaveIn) : 1f - Mathf.Clamp01(studioT / waveOut);
+            Shader.SetGlobalVector(TouchId, new Vector4(touchW.x, touchW.y, touchW.z, rT * (1f + 0.7f * touchRing)));
+            Shader.SetGlobalVector(TouchKId, new Vector4(0.55f * touchLight, Mathf.Max(touchPress * 0.6f, pokeDent), touchRing, rim));
+        }
+
+        /// <summary>The point along a limb (drawn, world) nearest the pointer on screen.</summary>
+        static bool ShaftPoint(SideScr sd, Vector2 m, out Vector3 at)
+        {
+            at = default; float best = 1e9f;
+            for (int j = 0; j + 1 < sd.pts.Count && j + 1 < sd.world.Count; j++)
+            {
+                Vector2 a = sd.pts[j], b = sd.pts[j + 1]; var ab = b - a;
+                float t = ab.sqrMagnitude > 1e-6f ? Mathf.Clamp01(Vector2.Dot(m - a, ab) / ab.sqrMagnitude) : 0f;
+                float dd = (a + ab * t - m).magnitude;
+                if (dd < best) { best = dd; at = Vector3.Lerp(sd.world[j], sd.world[j + 1], t); }
+            }
+            return best < 1e8f;
+        }
+
+        /// <summary>The trunk's skin under a screen point (world): of its surface points (the sockets grid) the pointer's ray
+        /// passes through, the nearest the camera.</summary>
+        bool SkinHit(Vector2 screen, out Vector3 world)
+        {
+            world = default;
+            var grid = studio.shapeNow?.sockets;
+            if (grid == null || creatures.watchFrame < Time.frameCount - 2) return false;
+            var ray = cam.ScreenPointToRay(screen);
+            var body = creatures.watchBody; var inv = body.inverse;
+            Vector3 o = inv.MultiplyPoint3x4(ray.origin), dir = inv.MultiplyVector(ray.direction).normalized;
+            float eps = 0.035f * Mathf.Max(0.2f, studio.bounds.extents.magnitude);
+            float hitT = 1e9f; bool hit = false; Vector3 hp = default;
+            for (int i = 0; i < grid.Length; i++)
+                for (int sd = 0; sd < 2; sd++)
+                {
+                    var v = grid[i]; if (sd == 1) { if (Mathf.Abs(v.z) < 1e-5f) continue; v.z = -v.z; }
+                    var w = v - o; float t = Vector3.Dot(w, dir);
+                    if (t <= 0 || t >= hitT) continue;
+                    if ((w - dir * t).magnitude < eps) { hitT = t; hit = true; hp = v; }
+                }
+            if (hit) world = body.MultiplyPoint3x4(hp);
+            return hit;
+        }
+
+        /// <summary>Where it looks: your hand on it (or the limb in hand); the pointer out in the room; you, once the pointer
+        /// has rested a while.</summary>
+        void Look(float now, float dt)
+        {
+            var mp = Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
+            if ((mp - lastPointer).sqrMagnitude > 9f) { lastPointer = mp; lastPointerMove = now; }
+            Vector3 look;
+            if (Grabbing || (touchOn && now - lastPointerMove < EvoStudioLife.IdleGlance)) look = touchW;
+            else if (now - lastPointerMove >= EvoStudioLife.IdleGlance || studioPhase != StudioPhase.Up) look = cam.transform.position;
+            else
+            {   // the pointer out in the room: a point along its ray as far off as the animal
+                var ray = cam.ScreenPointToRay(mp);
+                float depth = Vector3.Dot(creatures.watchBody.GetPosition() - cam.transform.position, cam.transform.forward);
+                look = ray.origin + ray.direction * (depth / Mathf.Max(0.05f, Vector3.Dot(ray.direction, cam.transform.forward)));
+            }
+            life.lookAt = Vector3.Lerp(life.lookAt, look, life.lookW <= 0.01f ? 1f : Mathf.Clamp01(dt * 10f));
+            life.lookW = Mathf.MoveTowards(life.lookW, studioPhase == StudioPhase.WipeOut ? 0f : 1f, dt * 2f);
+        }
+
+        /// <summary>Each part's light (EvoCreatures.partHi): the limb under your hand glows warm, warmer the more of its
+        /// points this change spends; a limb past its budget is strained (flushed, taut, shivering); the back glows when
+        /// its spine is under your hand.</summary>
+        Vector2 HiFor(PartInfo p)
+        {
+            if (draft == null || studioPhase == StudioPhase.Off) return default;
+            int c = p.chain;
+            float strain = c >= 0 && c < strainShow.Length ? strainShow[c] : 0f;
+            float glow = 0f;
+            if (studioPhase == StudioPhase.Up)
+            {
+                if (SpineActive) glow = p.kind == "body" ? 0.3f : 0f;
+                else if (c >= 0 && c == ActiveChain) glow = 0.4f + 0.5f * Spent(c);
+            }
+            return new Vector2(glow, strain);
+        }
+
+        /// <summary>How much of what limb c can spend this change uses (0 free .. 1 all of it).</summary>
+        float Spent(int c)
+        {
+            var lv = possess.levels;
+            if (lv.unlimited) return owedNow[c] > 0 ? 0.3f : 0f;
+            int pts = lv.Points(c);
+            return pts <= 0 ? (owedNow[c] > 0 ? 1f : 0f) : Mathf.Clamp01(owedNow[c] / (float)pts);
         }
 
         Vector3 ToGui(Vector3 bodyPoint) => ToGui(bodyPoint, creatures.watchBody);
@@ -255,12 +460,20 @@ namespace EvolutionReplay
         {
             screenLimbs.Clear(); spineSeen = false;
             if (creatures == null || creatures.watchFrame < Time.frameCount - 2) return;
+            var mats = creatures.watchMats; var wb = creatures.watchBody;
             foreach (var l in limbsNow)
                 for (int si = 0; si < l.sides.Count; si++)
                 {
                     var sd = new SideScr { chain = l.chain, sign = l.sideSign[si], leg = l.leg };
                     float z = 0;
-                    foreach (var p in l.sides[si]) { var g = ToGui(p); sd.pts.Add(g); sd.body.Add(p); z += g.z; }
+                    var side = l.sides[si]; var ids = si < l.parts.Count ? l.parts[si] : null;
+                    for (int j = 0; j < side.Count; j++)
+                    {   // where the node is drawn: on its part as the living body moves it (EvoCreatures.watchMats)
+                        var p = side[j];
+                        int pi = ids != null && j < ids.Count ? ids[j] : -1;
+                        var drawn = pi >= 0 && pi < mats.Length ? mats[pi].MultiplyPoint3x4(p) : p;
+                        var g = ToGui(drawn); sd.pts.Add(g); sd.dist.Add(g.z); sd.body.Add(p); sd.parts.Add(pi); sd.world.Add(wb.MultiplyPoint3x4(drawn)); z += g.z;
+                    }
                     sd.depth = z / Mathf.Max(1, sd.pts.Count);
                     screenLimbs.Add(sd);
                 }
@@ -377,7 +590,7 @@ namespace EvolutionReplay
             var ray = cam.ScreenPointToRay(Mouse.current.position.ReadValue());
             float along = Vector3.Dot(ray.direction, cam.transform.forward);
             var w = ray.origin + ray.direction * (grabDepth / Mathf.Max(0.05f, along));
-            return grabBodyInv.MultiplyPoint3x4(w);
+            return grabFrameInv.MultiplyPoint3x4(grabBodyInv.MultiplyPoint3x4(w));
         }
 
         void TakeHold(Node kind, Vector3 bodyNode)
@@ -388,8 +601,22 @@ namespace EvolutionReplay
             grabShape0 = draftShape.Clone();
             grabBody = creatures.watchBody; grabBodyInv = grabBody.inverse;
             grabNode0 = bodyNode;
-            grabDepth = Vector3.Dot(grabBody.MultiplyPoint3x4(bodyNode) - cam.transform.position, cam.transform.forward);
-            grabPts.Clear(); grabMoved = false;
+            // the limb's base as drawn: a limb on the head turns with it (the head holds still while you hold the limb), so
+            // the pointer is taken into that frame and the node lands under it; on the trunk it's the body itself
+            grabFrameInv = Matrix4x4.identity;
+            var drawnNode = bodyNode;
+            if (kind != Node.Spine && hoverSide >= 0 && hoverSide < screenLimbs.Count)
+            {
+                var sdh = screenLimbs[hoverSide]; var mats = creatures.watchMats;
+                int bp = sdh.parts.Count > 0 ? sdh.parts[0] : -1;
+                if (bp >= 0 && bp < mats.Length) grabFrameInv = mats[bp].inverse;   // (Drag mirrors a left limb's point after)
+                if (hoverJoint >= 0 && hoverJoint < sdh.world.Count) drawnNode = grabBodyInv.MultiplyPoint3x4(sdh.world[hoverJoint]);
+            }
+            grabDepth = Vector3.Dot(grabBody.MultiplyPoint3x4(drawnNode) - cam.transform.position, cam.transform.forward);
+            grabPts.Clear(); grabMoved = false; grabOver = wasOver = false; grabAfford = 1;
+            orbitV = 0f;                           // the room stops: nothing moves under your hand but the limb
+            // it feels your hand: now and then a chirp (no flinch: the body must stay put under the node you hold)
+            if (life != null && life.Rnd01 < 0.35f && life.Ready(CallKind.Greet, Time.realtimeSinceStartup)) creatures.Call(CallKind.Greet, life.Rnd01);
             if (grabSide >= 0 && grabSide < screenLimbs.Count)
             {   // the limb's nodes, seen from its right side (the left mirrors it)
                 var sd = screenLimbs[grabSide];
@@ -415,6 +642,9 @@ namespace EvolutionReplay
             }
 
             if (!Grabbing && trayDrag < 0 && !orbiting) Pick(m);
+            // a limb first touched twitches under your hand
+            if (!Grabbing && hoverChain >= 0 && hoverChain != twitchChain && life != null) life.Twitch(hoverChain, 0.6f);
+            if (!Grabbing) twitchChain = hoverChain;
 
             // press
             if (down)
@@ -447,7 +677,18 @@ namespace EvolutionReplay
                 }
                 else if (hoverKind == Node.Shaft && Time.realtimeSinceStartup - lastClickT < 0.35f && lastClickKey == hoverChain)
                 { ResetLimb(hoverChain); lastClickKey = -99; }
-                else { if (hoverKind == Node.Shaft) { lastClickKey = hoverChain; lastClickT = Time.realtimeSinceStartup; } orbiting = true; }
+                else
+                {
+                    if (hoverKind == Node.Shaft) { lastClickKey = hoverChain; lastClickT = Time.realtimeSinceStartup; }
+                    if (touchOn && life != null)
+                    {   // a poke on its skin: it gives under your finger and flinches; it may chirp
+                        pokeDent = 1f;
+                        creatures.Poke(possess.id, cam.transform.forward, 0.22f);
+                        if (hoverChain >= 0) life.Twitch(hoverChain, 1.2f);
+                        if (life.Rnd01 < 0.6f && life.Ready(CallKind.Greet, Time.realtimeSinceStartup)) creatures.Call(CallKind.Greet, life.Rnd01);
+                    }
+                    orbiting = true; orbitV = 0f;
+                }
             }
             if (mouse.rightButton.wasPressedThisFrame && !Grabbing && trayDrag < 0) orbiting = true;
 
@@ -456,6 +697,7 @@ namespace EvolutionReplay
             if (orbiting && (held || mouse.rightButton.isPressed))
             {
                 rig.yaw += delta.x * 0.3f;
+                orbitV = Mathf.Clamp(Mathf.Lerp(orbitV, delta.x * 0.3f / Mathf.Max(0.008f, Time.unscaledDeltaTime), 0.5f), -240f, 240f);
                 rig.pitch = Mathf.Clamp(rig.pitch - delta.y * 0.22f, 3f, 80f);
             }
             if (trayDrag >= 0) DropTarget(m);
@@ -471,6 +713,7 @@ namespace EvolutionReplay
                 }
                 if (Grabbing && grabKind == Node.Joint || Grabbing && grabKind == Node.End)
                     if (grabMoved && grabSide >= 0 && grabSide < screenLimbs.Count && screenLimbs[grabSide].leg) SettleLeg();
+                if (Grabbing && grabChain >= 0) LetGoOfLimb();
                 if (Grabbing) creatorDirty = true;            // the last shape at full rate
                 grabKind = Node.None; grabChain = -1; orbiting = false;
                 if (!trayArmed) { trayDrag = -1; dropChain = -1; }
@@ -536,8 +779,85 @@ namespace EvolutionReplay
                     }
                 }
                 draft[grabChain] = e;
+                if (changed) Budget(d);
             }
             if (changed) creatorDirty = true;
+        }
+
+        int Owes(int c, in EvoCreatorDesign.Edit e) => Mathf.Max(0, possess.design.Cost(c, e) - possess.design.paid[c]);
+        bool CanPay(int c, in EvoCreatorDesign.Edit e) => Owes(c, e) <= possess.levels.Points(c);
+
+        /// <summary>Part of the way from a to b (every gene-carrying number; the joint count from b).</summary>
+        static EvoCreatorDesign.Edit LerpEdit(in EvoCreatorDesign.Edit a, in EvoCreatorDesign.Edit b, double t)
+        {
+            var r = b.Clone();
+            r.lenMul = a.lenMul + (b.lenMul - a.lenMul) * t; r.radMul = a.radMul + (b.radMul - a.radMul) * t;
+            r.u = a.u + (b.u - a.u) * t; r.th = a.th + (b.th - a.th) * t;
+            for (int i = 0; i < r.tip.Length; i++) r.tip[i] = a.tip[i] + (b.tip[i] - a.tip[i]) * t;
+            for (int i = 0; i < r.segLen.Length; i++) { r.segLen[i] = a.segLen[i] + (b.segLen[i] - a.segLen[i]) * t; r.segRad[i] = a.segRad[i] + (b.segRad[i] - a.segRad[i]) * t; }
+            return r;
+        }
+
+        /// <summary>The farthest part of the way from the grab's start to `want` the limb can pay for (bends are free, so
+        /// they always go all the way: only its genes are held back).</summary>
+        double Affordable(int c, in EvoCreatorDesign.Edit want, out EvoCreatorDesign.Edit afford)
+        {
+            afford = want;
+            if (CanPay(c, want)) return 1;
+            double lo = 0, hi = 1;
+            if (!CanPay(c, grab0)) { afford = grab0.Clone(); return 0; }
+            for (int i = 0; i < 12; i++)
+            {
+                double mid = 0.5 * (lo + hi);
+                if (CanPay(c, LerpEdit(grab0, want, mid))) lo = mid; else hi = mid;
+            }
+            afford = LerpEdit(grab0, want, lo);
+            return lo;
+        }
+
+        /// <summary>The limb in hand against its points: past them it gives only a little beyond what it can pay for (an
+        /// elastic: the further you pull, the less it comes), strained, until you let go (LetGoOfLimb).</summary>
+        void Budget(EvoCreatorDesign d)
+        {
+            int c = grabChain;
+            var want = draft[c];
+            grabAfford = Affordable(c, want, out grabAffordEdit);
+            grabOver = grabAfford < 1;
+            if (!grabOver) return;
+            double rest = 1 - grabAfford;
+            draft[c] = LerpEdit(grab0, want, grabAfford + rest * 0.25 * (1 - System.Math.Exp(-rest * 4)));
+        }
+
+        /// <summary>Let go of a limb: past its budget it springs back to what it can pay for; either way it wobbles and settles
+        /// (harder the further you pulled it), and a good change that cost something may get a contented purr.</summary>
+        void LetGoOfLimb()
+        {
+            int c = grabChain;
+            if (c < 0 || draft == null) return;
+            bool back = !CanPay(c, draft[c]);
+            if (back) { Affordable(c, draft[c], out var a); draft[c] = a; strainFlash[c] = 0.5f; }
+            if (life == null) return;
+            float S = Mathf.Max(0.05f, studio.shapeNow != null ? studio.shapeNow.S : 1f);
+            Vector3 axis = Vector3.zero; float pulled = 0.3f;
+            if (grabMoved && grabJoint >= 1 && grabJoint < grabPts.Count)
+            {
+                var pull = grabTarget - grabPts[grabJoint];
+                pulled = pull.magnitude / S;
+                axis = Vector3.Cross(grabPts[grabJoint] - grabPts[0], pull);
+            }
+            life.Wobble(c, back ? Mathf.Max(0.8f, pulled) : pulled, axis);
+            if (!back && possess.design.Cost(c, draft[c]) > possess.design.paid[c] && life.Rnd01 < 0.5f && life.Ready(CallKind.Rest, Time.realtimeSinceStartup))
+                creatures.Call(CallKind.Rest, life.Rnd01);
+            grabOver = false;
+        }
+
+        /// <summary>A change refused (a scroll or an end the limb can't pay for): it strains a moment and winces.</summary>
+        void Refuse(int c)
+        {
+            if (c >= 0 && c < strainFlash.Length) strainFlash[c] = 1f;
+            life?.Twitch(c, 1.6f);
+            creatures.Poke(possess.id, cam.transform.forward, 0.12f);
+            if (life != null && life.Ready(CallKind.Threat, Time.realtimeSinceStartup)) creatures.Call(CallKind.Threat, life.Rnd01);
         }
 
         /// <summary>A leg's design pins its foot to the ground and sets the body's height from the leg's length, so its knee
@@ -580,7 +900,7 @@ namespace EvolutionReplay
                 return;
             }
             if (hoverChain < 0) return;
-            var e = draft[hoverChain];
+            var e = draft[hoverChain].Clone();
             bool leg = hoverSide >= 0 && hoverSide < screenLimbs.Count && screenLimbs[hoverSide].leg;
             if (hoverKind == Node.End && (shift || leg))
             {   // a stronger or weaker end
@@ -595,7 +915,10 @@ namespace EvolutionReplay
             else if ((hoverKind == Node.Joint || hoverKind == Node.Root) && !leg && hoverJoint >= 0 && hoverJoint < LimbChains.MAXS)
                 e.segRad[hoverJoint] = System.Math.Round(Clamp(e.segRad[hoverJoint] * (1 + 0.06 * steps), 0.4, 2.5), 3);
             else e.radMul = System.Math.Round(Clamp(e.radMul * (1 + 0.05 * steps), EvoCreatorDesign.MIN_MUL, EvoCreatorDesign.MAX_MUL), 3);
+            // a step it can't pay for doesn't happen (going back toward what it was always can)
+            if (!CanPay(hoverChain, e) && Owes(hoverChain, e) > Owes(hoverChain, draft[hoverChain])) { Refuse(hoverChain); return; }
             draft[hoverChain] = e; creatorDirty = true;
+            life?.Twitch(hoverChain, 0.35f);
         }
 
         /// <summary>A limb's kind (0 leg, 1 tail, 2 head, 3 arm: the sim's roles, LimbChains.Measure) with its root at (u, th).</summary>
@@ -681,48 +1004,36 @@ namespace EvolutionReplay
 
         void DropTip(EvoCreatorDesign d)
         {
-            PushUndo();
-            var e = draft[dropChain];
+            var e = draft[dropChain].Clone();
             int o = LimbChains.Off(dropChain);
             for (int t = 0; t < 5; t++) baseTip[t] = d.baseRow[o + LimbChains.GRIP + t];
             double strength = System.Math.Max(0.5, e.tip[trayDrag]);
             EvoCreatorDesign.SetTipKind(e.tip, baseTip, trayDrag, strength);
+            if (!CanPay(dropChain, e)) { Refuse(dropChain); return; }
+            PushUndo();
             draft[dropChain] = e; creatorDirty = true;
+            if (life != null)
+            {   // it tries its new end: a flex, and maybe a pleased chirp
+                life.Twitch(dropChain, 1.4f);
+                if (life.Ready(CallKind.Greet, Time.realtimeSinceStartup)) creatures.Call(CallKind.Greet, life.Rnd01);
+            }
         }
 
         static double Clamp(double v, double lo, double hi) => v < lo ? lo : v > hi ? hi : v;
-
-        bool OverBudget(int c) => c >= 0 && c < overNow.Length && overNow[c];
 
         void Prices()
         {
             if (draft == null) return;
             var d = possess.design; var lv = possess.levels;
-            spinePool = 0;
             for (int c = 0; c < LimbChains.MAXC; c++)
             {
                 costNow[c] = d.Present(c) ? d.Cost(c, draft[c], draftShape) : 0;
                 owedNow[c] = Mathf.Max(0, costNow[c] - d.paid[c]);
                 overNow[c] = owedNow[c] > lv.Points(c);
-                spinePool += Mathf.Max(0, lv.Points(c) - owedNow[c]);
             }
-            spineCostNow = d.SpineCost(draftShape);
-            spineOwedNow = Mathf.Max(0, spineCostNow - d.paidSpine);
-            spineOver = spineOwedNow > spinePool;
         }
         int ActiveChain => Grabbing ? grabChain : trayDrag >= 0 ? dropChain : hoverChain;
         bool SpineActive => (Grabbing && grabKind == Node.Spine) || (!Grabbing && hoverKind == Node.Spine);
-
-        /// <summary>Each part's tint: the limb in hand lit up, the rest pale; a limb that can't pay greyed.</summary>
-        Vector4 RecolFor(PartInfo p)
-        {
-            int a = ActiveChain, c = p.chain;
-            if (draft != null && OverBudget(c)) return new Vector4(0f, 0.2f, 0.78f, 1f);
-            if (SpineActive) return c < 0 ? (spineOver ? new Vector4(0f, 0.2f, 0.78f, 1f) : new Vector4(0f, 1.2f, 1.15f, 1f)) : new Vector4(0f, 0.45f, 1.06f, 1f);
-            if (a < 0) return Vector4.zero;
-            if (c == a) return new Vector4(0f, 1.25f, 1.2f, 1f);
-            return new Vector4(0f, 0.45f, 1.06f, 1f);
-        }
 
         static int TipKindOf(double[] tip)
         {
@@ -740,54 +1051,55 @@ namespace EvolutionReplay
             {
                 var d = possess.design; var lv = possess.levels;
                 var m = MouseGui();
+                var warm = new Color(1f, 0.78f, 0.45f);
+                int act = ActiveChain;
+                int showSide = Grabbing ? grabSide : trayDrag >= 0 ? dropSide : hoverSide;
+                float bodyZ = creatures.watchFrame >= Time.frameCount - 2 ? ToGui(studio.bounds.center).z : 0f;
+                float ext = Mathf.Max(0.2f, studio.bounds.extents.magnitude) * creatures.watchBody.lossyScale.x;
                 if (EvoGL.Begin())
                 {
-                    // old shapes of changed limbs, dashed
-                    foreach (var l in limbsBase)
-                    {
-                        if (costNow[l.chain] == 0) continue;
-                        foreach (var side in l.sides)
+                    // the limb you work on, as it was: a faint dashed ghost (only while its genes have changed)
+                    if (act >= 0 && costNow[act] > 0 && !SpineActive)
+                        foreach (var l in limbsBase)
                         {
-                            var pts = new List<Vector2>(side.Count); bool ok = true;
-                            foreach (var p in side) { var g = ToGui(p); if (g.z <= 0) ok = false; pts.Add(g); }
-                            if (ok) EvoGL.Dashed(pts, 2f, new Color(ink.r, ink.g, ink.b, 0.38f));
+                            if (l.chain != act) continue;
+                            foreach (var side in l.sides)
+                            {
+                                var pts = new List<Vector2>(side.Count); bool ok = true;
+                                foreach (var p in side) { var g = ToGui(p); if (g.z <= 0) ok = false; pts.Add(g); }
+                                if (ok) EvoGL.Dashed(pts, 1.5f, new Color(ink.r, ink.g, ink.b, 0.28f));
+                            }
                         }
-                    }
-                    // the spine's nodes, when the pointer is near them (or one is in hand)
+                    // the spine's nodes, when the pointer is near the back (or one is in hand): small warm vertebrae
                     if (spineSeen && spineShow > 0.02f)
-                    {
-                        float a = spineShow;
                         for (int k = 0; k < spineScr.Length; k++)
                         {
                             bool hot = (Grabbing && grabKind == Node.Spine && grabSpine == k) || (!Grabbing && hoverKind == Node.Spine && hoverSpine == k);
-                            var p = hot && Grabbing ? m : spineScr[k];
-                            float r = hot ? 7.5f : 5f;
-                            EvoGL.Disc(p, r, new Color(1f, 1f, 1f, 0.95f * a));
-                            EvoGL.Ring(p, r, 2f, new Color(ink.r, ink.g, ink.b, 0.8f * a));
+                            EvoGL.Glow(spineScr[k], hot ? 6.5f : 4f, warm, spineShow * (hot ? 1f : 0.7f));
                         }
-                        if (SpineActive || spineCostNow > 0) Bar(spineScr[spineScr.Length / 2] + new Vector2(0, -30f), -1, SpineActive, now);
-                    }
-                    // budgets at every root (on the side nearer the camera)
-                    var drawn = new HashSet<int>();
-                    int act = ActiveChain;
-                    var order = new List<SideScr>(screenLimbs); order.Sort((x, y) => x.depth.CompareTo(y.depth));
-                    foreach (var sd in order)
-                    {
-                        if (drawn.Contains(sd.chain) || sd.pts.Count < 2 || sd.depth <= 0) continue;
-                        drawn.Add(sd.chain);
-                        Bar(sd.pts[0] + new Vector2(0, 22f), sd.chain, sd.chain == act, now);
-                    }
-                    // the limb under the pointer (or in hand): its nodes
-                    int showSide = Grabbing ? grabSide : hoverSide;
-                    if (act >= 0 && trayDrag < 0 && showSide >= 0 && showSide < screenLimbs.Count && !SpineActive)
+                    // the limb under your hand (or in it): its joints and end as beads of light on the body; the root is
+                    // the lit ring on the skin (the shader), so only a faint bead; nodes behind the body dimmer
+                    if (act >= 0 && showSide >= 0 && showSide < screenLimbs.Count && !SpineActive)
                     {
                         var sd = screenLimbs[showSide];
+                        float pulse = 0.85f + 0.15f * Mathf.Sin(now * 5f);
                         for (int j = 0; j < sd.pts.Count; j++)
                         {
-                            bool hot = Grabbing ? j == grabJoint : j == hoverJoint;
-                            var p = hot && Grabbing ? m : sd.pts[j];
-                            if (j == 0) RootRing(p, hot, ink);
-                            else Knob(p, hot, ink, j == sd.pts.Count - 1 ? 1f : 0.7f);
+                            bool hot = trayDrag < 0 && (Grabbing ? j == grabJoint : j == hoverJoint);
+                            bool end = j == sd.pts.Count - 1;
+                            float behind = j < sd.dist.Count && sd.dist[j] > bodyZ + 0.3f * ext ? 0.45f : 1f;
+                            float r = j == 0 ? 3.5f : hot ? 7f : end ? 5f : 4f;
+                            var col = strainShow[act] > 0.05f ? Color.Lerp(warm, new Color(1f, 0.25f, 0.2f), strainShow[act]) : warm;
+                            EvoGL.Glow(sd.pts[j], r * (hot ? pulse : 1f), col, behind * (trayDrag >= 0 && !end ? 0.4f : 1f));
+                        }
+                        // past its budget: an elastic from your hand to the node that won't come all the way
+                        if (Grabbing && grabOver && grabJoint >= 0 && grabJoint < sd.pts.Count)
+                        {
+                            float st = strainShow[act];
+                            var to = sd.pts[grabJoint];
+                            float len = ((Vector2)to - m).magnitude;
+                            var col = new Color(0.9f, 0.2f + 0.3f * (1f - st), 0.15f, 0.35f + 0.5f * st);
+                            EvoGL.Line(m, to, Mathf.Lerp(3f, 1.2f, Mathf.Clamp01(len / 160f)), col);
                         }
                     }
                     // the tray of ends
@@ -830,22 +1142,39 @@ namespace EvolutionReplay
                     var kc = new Vector2(Screen.width - 46f, 40f);
                     EvoGL.Disc(kc + new Vector2(0, 3), 20f, new Color(ink.r, ink.g, ink.b, 0.1f));
                     EvoGL.Disc(kc, 19f, Color.white);
+                    // your hand: on the body it is the light on the skin, with a fine point for aiming; off it a soft dot
+                    if (trayDrag < 0)
+                    {
+                        float r = touchOn ? 2.2f : 4f;
+                        EvoGL.Disc(m, r + 2.5f, new Color(1f, 1f, 1f, 0.6f));
+                        EvoGL.Disc(m, r, new Color(ink.r, ink.g, ink.b, 0.8f));
+                    }
                     EvoGL.End();
                 }
                 GUI.Label(new Rect(Screen.width - 66f, 20f, 40f, 40f), "K", new GUIStyle(EvoUI.heading) { alignment = TextAnchor.MiddleCenter });
                 DeathsPictures(m, now, false);
+                // while you pull a limb that costs: its points left, by your hand (red past them)
+                if (Grabbing && grabChain >= 0 && !lv.unlimited && (owedNow[grabChain] > 0 || grabOver))
+                {
+                    int left = lv.Points(grabChain) - owedNow[grabChain];
+                    var st = new GUIStyle(EvoUI.small) { fontSize = 13, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleLeft,
+                                                         normal = { textColor = grabOver || left < 0 ? new Color(0.85f, 0.12f, 0.1f) : new Color(ink.r, ink.g, ink.b, 0.8f) } };
+                    GUI.Label(new Rect(m.x + 16f, m.y + 6f, 120f, 20f), $"{Mathf.Max(0, left)} left", st);
+                }
                 // tooltips: the tray token, a way back, or the node under the pointer
                 int t = trayDrag >= 0 ? -1 : TrayAt(m);
                 int rh = ResetAt(m);
                 if (rh >= 0) Tip(m + new Vector2(0, 70f), ResetWords[rh]);
                 else if (t >= 0) Tip(m, EvoCreatorDesign.TipKinds[t] + "  ·  " + EvoCreatorDesign.TipAbout[t]);
                 else if (!Grabbing && trayDrag < 0 && hoverKind == Node.Spine)
-                    Tip(m, "the spine  ·  looks only  ·  paid from the limbs' spare points" + (spineOver ? "  ·  not enough spare" : ""));
+                    Tip(m, "the spine  ·  its shape is yours: free");
                 else if (hoverChain >= 0 && !Grabbing && trayDrag < 0)
                 {
                     string name = EvoLimbLevels.LimbName(d.baseRow, hoverChain);
                     string use = lv.MainUse(hoverChain);
-                    Tip(m, $"{char.ToUpper(name[0])}{name.Substring(1)}  ·  level {lv.Level(hoverChain)}" + (use != null ? $"  ·  {use}" : ""));
+                    int free = lv.Points(hoverChain) - owedNow[hoverChain];
+                    string pts = lv.unlimited ? "" : $"  ·  {Mathf.Max(0, free)} point{(free == 1 ? "" : "s")} free";
+                    Tip(m, $"{char.ToUpper(name[0])}{name.Substring(1)}  ·  level {lv.Level(hoverChain)}{pts}" + (use != null ? $"  ·  {use}" : ""));
                 }
                 // a first-time hint, then gone
                 if (now < hintUntil)
@@ -853,64 +1182,9 @@ namespace EvolutionReplay
                     float a = Mathf.Clamp01((hintUntil - now) / 1.5f);
                     var st = new GUIStyle(EvoUI.small) { alignment = TextAnchor.MiddleCenter, fontSize = 12, normal = { textColor = new Color(ink.r, ink.g, ink.b, 0.55f * a) } };
                     GUI.Label(new Rect(0, Screen.height - 112f, Screen.width, 20f),
-                        "drag any node: it goes where you point  ·  near the back: the spine's nodes  ·  scroll on a node  ·  drop an end from the tray  ·  double-click: undo it  ·  drag the room to turn", st);
+                        "take hold of a limb anywhere: bending is free, growing costs its points  ·  near the back: the spine  ·  scroll on it  ·  drop an end from the tray  ·  double-click: undo it  ·  drag the room to turn", st);
                 }
             }
-        }
-
-        /// <summary>A budget as a bar under a limb's root (chain -1: the spine, against what the limbs have spare): dark,
-        /// spent before; coral, this change; white, free; red, past what it has. A thin bar under it: the way to the limb's
-        /// next level.</summary>
-        void Bar(Vector2 c, int chain, bool big, float now)
-        {
-            var lv = possess.levels; var ink = EvoUI.Ink;
-            int cap, used, owe;
-            if (chain < 0) { cap = spinePool + Mathf.Min(spineOwedNow, spinePool); used = 0; owe = spineOwedNow; cap = Mathf.Max(cap, spinePool); }
-            else { cap = lv.Cap(chain); used = lv.spent[chain]; owe = owedNow[chain]; }
-            if (lv.unlimited) cap = Mathf.Min(cap, used + owe + 20);            // testing: a bar with room, not 999 ticks
-            float W = big ? 84f : 52f, H = big ? 8f : 6f;
-            int total = Mathf.Max(1, Mathf.Max(cap, used + owe));
-            float x0 = c.x - W * 0.5f, unit = W / total;
-            EvoGL.Line(new Vector2(x0, c.y + 1.5f), new Vector2(x0 + W, c.y + 1.5f), H + 3f, new Color(ink.r, ink.g, ink.b, 0.12f));   // shadow
-            EvoGL.Line(new Vector2(x0, c.y), new Vector2(x0 + W, c.y), H + 2f, new Color(ink.r, ink.g, ink.b, 0.5f));                  // rim
-            EvoGL.Line(new Vector2(x0, c.y), new Vector2(x0 + W, c.y), H, Color.white);
-            if (cap == 0 && used + owe == 0) EvoGL.Line(new Vector2(x0, c.y), new Vector2(x0 + W, c.y), H * 0.4f, new Color(ink.r, ink.g, ink.b, 0.12f));
-            float x = x0;
-            if (used > 0) { EvoGL.Line(new Vector2(x, c.y), new Vector2(x + used * unit, c.y), H, new Color(ink.r, ink.g, ink.b, 0.55f)); x += used * unit; }
-            if (owe > 0)
-            {
-                int inCap = Mathf.Clamp(cap - used, 0, owe);
-                if (inCap > 0) { EvoGL.Line(new Vector2(x, c.y), new Vector2(x + inCap * unit, c.y), H, EvoUI.Coral); x += inCap * unit; }
-                if (owe > inCap)
-                {
-                    float pulse = 1f + 0.25f * Mathf.Sin(now * 9f);
-                    EvoGL.Line(new Vector2(x, c.y), new Vector2(x + (owe - inCap) * unit, c.y), H * pulse, new Color(0.85f, 0.1f, 0.12f));
-                }
-            }
-            for (int i = 1; i < total && unit >= 5f; i++)                       // a tick per point
-                EvoGL.Line(new Vector2(x0 + i * unit, c.y - H * 0.5f), new Vector2(x0 + i * unit, c.y + H * 0.5f), 1f, new Color(ink.r, ink.g, ink.b, 0.18f));
-            if (chain >= 0)
-            {
-                float yb = c.y + H * 0.5f + 4f;
-                EvoGL.Line(new Vector2(x0, yb), new Vector2(x0 + W, yb), 2f, new Color(ink.r, ink.g, ink.b, 0.1f));
-                float pr = Mathf.Clamp01(lv.Progress(chain));
-                if (pr > 0.01f) EvoGL.Line(new Vector2(x0, yb), new Vector2(x0 + W * pr, yb), 2f, EvoUI.Sun);
-            }
-        }
-
-        static void Knob(Vector2 p, bool hot, Color ink, float size)
-        {
-            float r = (hot ? 9f : 7f) * size;
-            EvoGL.Disc(p, r, Color.white);
-            EvoGL.Ring(p, r, 2f, new Color(ink.r, ink.g, ink.b, 0.85f));
-        }
-
-        static void RootRing(Vector2 p, bool hot, Color ink)
-        {
-            float r = hot ? 12f : 10f;
-            EvoGL.Ring(p, r, 2f, new Color(ink.r, ink.g, ink.b, 0.85f));
-            for (int i = 0; i < 4; i++)                                   // four little ticks: it moves
-                EvoGL.Line(EvoGL.At(p, r + 3f, i * 90f), EvoGL.At(p, r + 8f, i * 90f), 2f, new Color(ink.r, ink.g, ink.b, 0.7f));
         }
 
         void Tip(Vector2 m, string text)

@@ -13,7 +13,7 @@ namespace EvolutionReplay
     ///   - Leaves, Grass, Bark, Fruit are tinted: they take the colour the builder passes (the plant's genes, the
     ///     climate), keeping the palette ramp's light and shade as a soft painted gradient;
     ///   - every other role keeps its own palette colour (flowers, rock, crystal, fungi, litter, moss...);
-    ///   - Glow glows at night (vertex alpha), Shine and Lichen faintly.
+    ///   - Glow glows at night (vertex alpha), Shine and Lichen faintly; Flame (fire and lava) glows fully.
     /// Each part keeps the size and origin it was authored with: crowns, lobes and fruit in the unit sphere,
     /// trunks in the unit cylinder (y -1..1), conifer tiers in the unit cone, everything else at real size on y = 0.
     /// Names ending in _Far are the cheap versions drawn far off (plants past EvoPlants.NearDist; nests, eggs, homes and
@@ -33,7 +33,20 @@ namespace EvolutionReplay
 
         static bool Tinted(string role) => role == "Leaves" || role == "Grass" || role == "Bark" || role == "Fruit";
 
-        static float GlowOf(string role) => role == "Glow" ? 0.75f : role == "Lichen" ? 0.35f : role == "Shine" ? 0.22f : 0f;
+        /// <summary>The surface detail a material role gets in the shader (EvoWorld.MeshBuilder.Surface*; 0 plain).</summary>
+        static byte SurfaceOf(string role) => role switch
+        {
+            "Bark" or "Twig" or "Trunk" => EvoWorld.MeshBuilder.SurfaceBark,
+            "Wood" => EvoWorld.MeshBuilder.SurfaceWood,
+            "Rock" or "Stone" => EvoWorld.MeshBuilder.SurfaceRock,
+            "Litter" => EvoWorld.MeshBuilder.SurfaceLitter,
+            "Moss" => EvoWorld.MeshBuilder.SurfaceMoss,
+            "Straw" => EvoWorld.MeshBuilder.SurfaceStraw,
+            "Earth" => EvoWorld.MeshBuilder.SurfaceEarth,
+            _ => 0,
+        };
+
+        static float GlowOf(string role) => role == "Flame" ? 1f : role == "Glow" ? 0.75f : role == "Lichen" ? 0.35f : role == "Shine" ? 0.22f : 0f;
 
         /// <summary>"Leaves_31" (glTFast may add " (Instance)" etc.) -> role "Leaves", palette index 31, its colour;
         /// "Rock_h8a7f9c" -> role "Rock", a free colour (idx -2). No colour: idx -1, grey.</summary>
@@ -80,7 +93,7 @@ namespace EvolutionReplay
                 v[i] = node.MultiplyPoint3x4(src[i]);
                 n[i] = srcN != null && srcN.Length == nv ? nodeN.MultiplyVector(srcN[i]).normalized : Vector3.up;
             }
-            var col = new Color[nv]; var shade = new float[nv]; var glow = new float[nv]; var chan = new byte[nv];
+            var col = new Color[nv]; var shade = new float[nv]; var glow = new float[nv]; var chan = new byte[nv]; var kind = new byte[nv];
             for (int i = 0; i < nv; i++) { col[i] = Color.magenta; shade[i] = -1f; }
 
             // which material each vertex belongs to, and the reference colour per tinted role: the role's most used shade
@@ -112,8 +125,8 @@ namespace EvolutionReplay
                 var c = subCol[s];
                 bool tint = Tinted(subRole[s]) && refLuma.ContainsKey(subRole[s]);
                 float sh = tint ? EvoPalette.Luma(c) / refLuma[subRole[s]] : -1f, gl = GlowOf(subRole[s]);
-                byte cb = subRole[s] == "Bark" ? (byte)1 : (byte)0;
-                foreach (int k in t) { col[k] = c; shade[k] = sh; glow[k] = gl; chan[k] = cb; }
+                byte cb = subRole[s] == "Bark" ? (byte)1 : (byte)0, sk = SurfaceOf(subRole[s]);
+                foreach (int k in t) { col[k] = c; shade[k] = sh; glow[k] = gl; chan[k] = cb; kind[k] = sk; }
             }
             // soften the painted bands of tinted surfaces: average the shade where split vertices meet (material seams)
             var acc = new Dictionary<Vector3Int, (float sum, int count)>();
@@ -132,7 +145,7 @@ namespace EvolutionReplay
             // which way it reaches along the ground (authored along +x in Blender; the importer may mirror it)
             var reach = new Vector3(mean.x, 0f, mean.z);
             reach = reach.sqrMagnitude > 1e-8f ? reach.normalized : Vector3.right;
-            return new Prim { v = v, n = n, t = tris.ToArray(), c = col, tint = shade, glow = glow, ch = chan, y0 = y0, y1 = y1, reach = reach, smooth = true };
+            return new Prim { v = v, n = n, t = tris.ToArray(), c = col, tint = shade, glow = glow, ch = chan, mat = kind, y0 = y0, y1 = y1, reach = reach, smooth = true };
         }
     }
 }

@@ -9,7 +9,9 @@ namespace EvolutionReplay.Editor
     /// <summary>Batch mode: the base plants (TreeGenome.Bush, SmallTree, JungleTree) stood in a row beside a founding
     /// animal, to scale, in a recorded run's world at its first snapshot (the plants round them cleared). Needs graphics.
     /// Unity.exe -batchmode -projectPath ... -executeMethod EvolutionReplay.Editor.TreeLineup.Run
-    ///   -evoRun "D:\...\run" -evoOut "D:\...\shots" [-evoW 1600] [-evoH 900]</summary>
+    ///   -evoRun "D:\...\run" -evoOut "D:\...\shots" [-evoW 1600] [-evoH 900]
+    ///   [-evoSpiky 0.8]: thorns and seed fluff on every base plant (wood and fruit spikiness) [-evoGrow 0.5]: how grown
+    ///   their features are drawn (EvoPlants.previewGrow)</summary>
     public static class TreeLineup
     {
         public static void Run()
@@ -45,6 +47,15 @@ namespace EvolutionReplay.Editor
                     float spread = 0f;
                     foreach (var o in new[] { t1, -t1, t2, -t2 }) spread = Mathf.Max(spread, Mathf.Abs(world.HeightP((p + o * 4f).normalized * R) - world.HeightP(p)));
                     if (spread > 0.6f) continue;
+                    // dry land all round, out to where the row and the camera stand (no river or dam in the shot)
+                    bool wet = false;
+                    for (int k = 0; k < 12 && !wet; k++)
+                    {
+                        float a = k * 0.5236f;
+                        foreach (float rr in new[] { 6f, 12f, 20f })
+                            if (world.HeightP((p + (t1 * Mathf.Cos(a) + t2 * Mathf.Sin(a)) * rr).normalized * R) < 0.8f) { wet = true; break; }
+                    }
+                    if (wet) continue;
                     A = p; who = i;
                 }
                 if (who < 0) throw new Exception("no animal on level land");
@@ -59,6 +70,19 @@ namespace EvolutionReplay.Editor
                 cam.targetTexture = rt;
                 cam.aspect = w / (float)h;
                 var genomes = new[] { ("bush", Trees.TreeGenome.Bush(), 1.6f), ("small", Trees.TreeGenome.SmallTree(), 4.5f), ("jungle", Trees.TreeGenome.JungleTree(), 10.5f) };
+                string spiky = EvoReplaySetup.Arg("-evoSpiky"), grow = EvoReplaySetup.Arg("-evoGrow");
+                if (spiky != null)
+                {
+                    double sp = double.Parse(spiky, System.Globalization.CultureInfo.InvariantCulture);
+                    foreach (var (_, g, _) in genomes) { g.traits[0].spikiness = sp; g.traits[1].spikiness = sp; g.traits[3].spikiness = sp; }
+                }
+                if (grow != null) plants.previewGrow = float.Parse(grow, System.Globalization.CultureInfo.InvariantCulture);
+                // -evoLeafDis 0.05: the leaf discolour gene (luminous leaves below ~0.22); -evoNight 1: midnight
+                string ldis = EvoReplaySetup.Arg("-evoLeafDis");
+                if (ldis != null) foreach (var (_, g, _) in genomes) g.traits[2].discolour = double.Parse(ldis, System.Globalization.CultureInfo.InvariantCulture);
+                if (EvoReplaySetup.Arg("-evoNight") == "1") d.lighting.forceNight = true;
+                string full = EvoReplaySetup.Arg("-evoFull");                    // fruit on the trees (0: in flower)
+                if (full != null) plants.previewFull = float.Parse(full, System.Globalization.CultureInfo.InvariantCulture);
 
                 void Place(Vector3 right)
                 {

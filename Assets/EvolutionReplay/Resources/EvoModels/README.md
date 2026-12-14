@@ -19,17 +19,25 @@ read better up close. The base name is the detailed mesh and `_Far` the cheap on
 |---|---|---|---|
 | EvoTreeParts.glb | Crown_Round, Crown_Lobe, Crown_Flat, Crown_Conifer; Trunk_Broadleaf, Trunk_Conifer, Trunk_Parasol, Trunk_Bottle; each with `_Far` | crowns <= 600 / 250, trunks <= 400 / 80 | crowns: unit sphere; conifer tier: unit cone (base y = 0, tip y = 1); trunks: unit cylinder (y -1..1); bottle: unit sphere |
 | EvoBushes.glb | Bush_A (dome), Bush_B (upright), Bush_C (spreading); each with `_Far` | <= 800 / 150 | ground at y = 0, ~2.4 m wide |
-| EvoGroundPlants.glb | Grass_A/B/C, Reeds, Fronds, BladderPods, Flowers_A/B, Mushrooms_A/B | grass <= 120, flowers <= 150, others <= 200 | real size, ground at y = 0 |
-| EvoGroundObjects.glb | Stone_Small/Medium/Large, Log_A/B, Twigs_A/B, Litter_A/B, Crystals_A/B, Coral_A/B | stones 150 / 280 / 400, logs 600, twigs 100, litter 150, crystal and coral 300 | real size, ground at y = 0 |
-| EvoFruit.glb | Fruit, Nut, SeedPod; each with `_Far` | <= 480 / 60 (detailed within EvoPlants.FruitCloseDist, 18 m) | unit sphere, stem up |
-| EvoGroundBiomes.glb | heights: Scree, AlpineCushion, Tussock; beaches: Shells, Driftwood, DuneGrass; snow: SnowRock, IceShards, FrostTuft | <= 120 (grass) to 300 | real size, ground at y = 0 |
+| EvoGroundPlants.glb | Grass_A/B/C, Reeds, Fronds, BladderPods, Flowers_A/B, Mushrooms_A/B, MossMound, Shrublet, Puffballs, Nubs, LichenPlates, Sprout | grass <= 120, flowers, puffballs, nubs, pods <= 600, reeds, fronds <= 800, lichen 500, moss 360, shrublet 420, sprout 300, mushrooms <= 200 | real size, ground at y = 0 |
+| EvoGroundObjects.glb | Stone_Small/Medium/Large, Log_A/B, Twigs_A/B, Litter_A/B, Crystals_A/B, Coral_A/B, Bones, BurrowMound, Bedding, Eggshell, Down | stones 300 / 400 / 600, logs 800, twigs 220, litter 600, crystal and coral 300, bones 900, mound and bedding 700, eggshell 450, down 320 | real size, ground at y = 0 |
+| EvoFruit.glb | Fruit, Nut, SeedPod, Blossom (plants in flower, facing up; petals take the flower colour); each with `_Far` | <= 480 / 60 (Blossom 480 / 120) (detailed within EvoPlants.FruitCloseDist, 18 m) | unit sphere, stem up |
+| EvoGroundBiomes.glb | heights: Scree, AlpineCushion, Tussock; beaches: Shells, Driftwood, DuneGrass; snow: SnowRock, IceShards, FrostTuft | <= 120 (grass) to 420; AlpineCushion 720 | real size, ground at y = 0 |
+| EvoFire.glb | Fire_Smoke, Fire_Ember in use (flames, lava and char are drawn by the shaders, EvoBurn.hlsl; volcanoes are shaped into the ground; Fire_Flame, Fire_Lava, Fire_Ash, Fire_Crust, Volcano_Crater are spares); each with `_Far` | flame 484 / 96, smoke 310 / 80, ember 80 / 20, lava 386 / 146, ash 442 / 90, crust 404 / 112, crater 2012 / 284 (detailed within EvoFire.closeDist, 45 m) | real size, ground at y = 0; flame ~1 m, pools ~2.4 m, crater ~6 m (x3 in game) |
 | EvoNests.glb | Nest_Den, Nest_Mound, Nest_Spawn, Nest_Cup; Egg, Spawn_Eggs (Fruit role: tinted with the parent's colour); each with `_Far` | nests <= 2800 / 500, egg 1200 / 130, spawn 800 / 160 (detailed within EvoNests.closeDist, 30 m) | real size, ground at y = 0; Egg 1 m tall (scaled in game) |
 | EvoHome.glb | Home_Bed (trampled bedding patch, ~2.4 m), Home_Stone (ring stone, ~0.45 m), Home_Standing (standing stone, ~1.1 m), Home_Cairn (stacked stones, ~0.9 m); each with `_Far` | bed 2600 / 400, stone 420 / 90, standing 800 / 160, cairn 2200 / 400 | real size, ground at y = 0; EvoNests.DrawSite lays them out by the home's or colony's stage |
 | EvoPlantMods.glb | Thorn, SeedPuff, BroadLeaf, Vine, StiltRoot, Runner (gene mods); Cactus (+ `_Far`), PricklyPad (succulent bodies) | <= 100 (Cactus 400 / 120) | origin where it attaches; leaves, roots and runners reach along the ground (the loader finds which way) |
 
+**The soft-CG ground cover (since 2026-12-08, Inspo/STYLE.md):** stones, logs, twigs, litter, flowers, moss and
+shrublets, scree, snow rocks and the alpine cushion come from object-gen's `models\evo\ground_cg.py`. They are smooth
+and rounded, in one or two flat colours each (moss and snow are layers draped over the rock). The gradient is painted in
+game: `EvoGroundCover` builds them with `MeshBuilder.contact`/`topLift`, dark where they meet the ground and lighter
+toward the top, so there are no stepped colour bands. The older faceted builders stay in those scripts for reference.
+In game, tussock, stubble, dune grass and frost tufts are drawn as `EvoGrassMesh` clumps instead of these grass parts.
+
 To regenerate a file (from the object-gen folder), then copy it here:
 ```
-py run.py models/evo/tree_parts.py --out out/evo/glb/EvoTreeParts.glb      # nests: models/evo/nests.py -> EvoNests.glb; home: models/evo/home.py -> EvoHome.glb
+py run.py models/evo/tree_parts.py --out out/evo/glb/EvoTreeParts.glb      # nests: models/evo/nests.py -> EvoNests.glb; home: models/evo/home.py -> EvoHome.glb; fire: models/evo/fire.py -> EvoFire.glb
 py run.py models/evo/tree_parts.py --params '{"preview": true}' --render out/evo/trees.png --views iso,front --engine eevee
 ```
 The second command renders trees assembled the way the game builds them, for checking.

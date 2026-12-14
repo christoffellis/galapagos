@@ -24,6 +24,9 @@ namespace EvolutionReplay.Editor
                 int after = int.Parse(EvoReplaySetup.Arg("-evoAfter") ?? "4000");
                 int w = int.Parse(EvoReplaySetup.Arg("-evoW") ?? "1280"), h = int.Parse(EvoReplaySetup.Arg("-evoH") ?? "720");
                 float dist = float.Parse(EvoReplaySetup.Arg("-evoDist") ?? "1.6", System.Globalization.CultureInfo.InvariantCulture);
+                // CG skin debug view (EvoVertexLit): 1 cavity, 2 surface kind (red skin, blue eye, white hard, green thin), 3 spot colour
+                CreatureForge.cavitySteps = int.Parse(EvoReplaySetup.Arg("-evoCavSteps") ?? "5");
+                Shader.SetGlobalFloat("_EvoCgDebug", float.Parse(EvoReplaySetup.Arg("-evoCgDebug") ?? "0", System.Globalization.CultureInfo.InvariantCulture));
                 Directory.CreateDirectory(outDir);
                 foreach (var f in Directory.GetFiles(outDir, "*.png")) File.Delete(f);
 
@@ -32,6 +35,7 @@ namespace EvolutionReplay.Editor
                 if (!d.Init()) throw new Exception("could not load run " + run);
                 d.creatures.synchronous = true;
                 d.lighting.fullSun = true;
+                if (EvoReplaySetup.Arg("-evoNight") == "1") d.lighting.forceNight = true;   // midnight over the shots
                 var cam = Camera.main;
                 var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32) { antiAliasing = 4 };
                 cam.targetTexture = rt; cam.aspect = w / (float)h;
@@ -269,7 +273,7 @@ namespace EvolutionReplay.Editor
                 var all = All();
                 void Tick()
                 {
-                    try { if (all.MoveNext()) return; Debug.Log("[IdleShots] done"); }
+                    try { if (all.MoveNext()) return; Debug.Log("[IdleShots] done; " + d.creatures.BuildStats); }
                     catch (Exception e) { Debug.LogError($"[IdleShots] failed: {e}"); code = 1; }
                     EditorApplication.update -= Tick;
                     EditorApplication.Exit(code);

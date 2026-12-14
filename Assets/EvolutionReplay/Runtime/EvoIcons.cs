@@ -6,14 +6,14 @@ using Unity.VectorGraphics;
 namespace EvolutionReplay
 {
     /// <summary>The game's icons: water, food, the three journal pillars (Social, Hands, Range), and breeding (a heart:
-    /// ready; a little one: expecting). Each is a thick rounded line in one colour on a white disc (StreamingAssets/EvolutionReplay/Icons), so it reads on any ground or sky. They're parsed and
+    /// ready; a little one: expecting), and the lifespan (an hourglass, once it is getting old). Each is a thick rounded line in one colour on a white disc (StreamingAssets/EvolutionReplay/Icons), so it reads on any ground or sky. They're parsed and
     /// tessellated with Unity's vector graphics module and filled on the CPU (4x supersampled, mipmapped) into a texture
     /// once, the first time each is drawn: no importer settings or vector shaders involved, so the .svg files are the
     /// source to edit.</summary>
     public static class EvoIcons
     {
-        public enum Icon { Water, Food, Social, Hands, Range, Breed, Child }
-        static readonly string[] Files = { "water", "food", "social", "hands", "range", "breed", "child" };
+        public enum Icon { Water, Food, Social, Hands, Range, Breed, Child, Age }
+        static readonly string[] Files = { "water", "food", "social", "hands", "range", "breed", "child", "age" };
         static readonly Texture2D[] tex = new Texture2D[Files.Length];
         static readonly bool[] tried = new bool[Files.Length];
         /// <summary>Texture size (pixels); the HUD draws them smaller, through the mipmaps.</summary>

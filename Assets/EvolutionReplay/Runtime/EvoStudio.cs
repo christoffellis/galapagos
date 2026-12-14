@@ -43,6 +43,10 @@ namespace EvolutionReplay
             public bool leg;
             public readonly List<List<Vector3>> sides = new List<List<Vector3>>();
             public readonly List<float> sideSign = new List<float>();    // +1 the right (+z) side, -1 the left (mirrored)
+            // for each side, each point's part (an index into the list the limb was read from: EvoCreatures.watchMats moves
+            // it as drawn): a segment's pivot is on that segment, the end on the last; a leg's hip and knee on the thigh, its
+            // foot on the shin
+            public readonly List<List<int>> parts = new List<List<int>>();
         }
 
         /// <summary>Every limb chain in a shape, with its points (legs: hip, knee, foot; other limbs: each joint, then the end).</summary>
@@ -54,8 +58,14 @@ namespace EvolutionReplay
             var list = new List<Limb>();
             if (groups == null) return list;
             var byKey = new Dictionary<(int, float), List<PartInfo>>();
+            var index = new Dictionary<PartInfo, int>();
+            var shinOf = new Dictionary<PartInfo, int>();
+            int gi = 0;
             foreach (var g in groups)
             {
+                int at = gi++;
+                index[g] = at;
+                if (g.kind == "shin" && g.parent != null) shinOf[g.parent] = at;
                 if (g.chain < 0 || g.kind == "shin") continue;
                 var key = g.kind == "leg" ? (g.chain, g.side * 10f + g.pair) : (g.chain, g.side);
                 if (!byKey.TryGetValue(key, out var l)) byKey[key] = l = new List<PartInfo>();
@@ -66,16 +76,21 @@ namespace EvolutionReplay
                 int c = kv.Key.Item1;
                 var limb = list.Find(x => x.chain == c);
                 if (limb == null) { limb = new Limb { chain = c }; list.Add(limb); }
-                var pts = new List<Vector3>();
+                var pts = new List<Vector3>(); var ids = new List<int>();
                 var segs = kv.Value;
-                if (segs[0].kind == "leg") { pts.Add(segs[0].pivot); pts.Add(segs[0].knee); pts.Add(segs[0].foot); limb.leg = true; }
+                if (segs[0].kind == "leg")
+                {
+                    int th = index[segs[0]];
+                    pts.Add(segs[0].pivot); pts.Add(segs[0].knee); pts.Add(segs[0].foot); limb.leg = true;
+                    ids.Add(th); ids.Add(th); ids.Add(shinOf.TryGetValue(segs[0], out int sh) ? sh : th);
+                }
                 else
                 {
                     segs.Sort((a, b) => a.pair.CompareTo(b.pair));
-                    foreach (var g in segs) pts.Add(g.pivot);
-                    pts.Add(segs[segs.Count - 1].tip);
+                    foreach (var g in segs) { pts.Add(g.pivot); ids.Add(index[g]); }
+                    pts.Add(segs[segs.Count - 1].tip); ids.Add(index[segs[segs.Count - 1]]);
                 }
-                limb.sides.Add(pts); limb.sideSign.Add(segs[0].side < 0 ? -1f : 1f);
+                limb.sides.Add(pts); limb.parts.Add(ids); limb.sideSign.Add(segs[0].side < 0 ? -1f : 1f);
             }
             return list;
         }

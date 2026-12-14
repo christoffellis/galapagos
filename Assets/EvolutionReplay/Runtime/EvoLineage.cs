@@ -37,6 +37,15 @@ namespace EvolutionReplay
             hostId = id;
         }
 
+        /// <summary>The den studio remade you (SimRun.Remake): the new body carries on your place in the line, same
+        /// generation, not counted as a birth.</summary>
+        public void Remade(int oldId, int newId)
+        {
+            gen[newId] = gen.TryGetValue(oldId, out int g) ? g : 0;
+            if (notes.TryGetValue(oldId, out var n)) notes[newId] = n;
+            hostId = newId;
+        }
+
         public void Mated(SimRun run, int mateSlot, string name)
         {
             ref var k = ref run.k;

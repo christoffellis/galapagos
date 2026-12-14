@@ -24,9 +24,10 @@ namespace EvolutionReplay.Sim
     public unsafe partial struct SimKernel
     {
         // ---------------------------------------------------------------- constants (sim.py)
-        public const int MAXN = 16000, NB = 4800, NCAR = 10000, NFC = 55, NCELL = 6 * NFC * NFC, KMAX = 7, KS = 2 * KMAX + 1;
+        // MAXN: the most animals alive at once (the slots); a birth into a full world does not happen (NewAnimal)
+        public const int MAXN = 5000, NB = 4800, NCAR = 10000, NFC = 55, NCELL = 6 * NFC * NFC, KMAX = 7, KS = 2 * KMAX + 1;
         public const int NBR_W = KS * KS, NWW = 248;
-        public const int NG = SimTables.NG, NS = 35, NPG = 12, NSOC = 7, NI = 53, NH = 16, NO = 5, NW = NI * NH + NH * NO;
+        public const int NG = SimTables.NG, NS = 35, NPG = 12, NSOC = 7, NI = 55, NH = 16, NO = 5, NW = NI * NH + NH * NO;
         const double CELL = 10.0, BERRY_MAX = 8.0;
         const double COMFORT = 0.2, THERM = 0.07, THIRST = 1.0 / 1200, DRINK = 0.08, DRINK_RANGE = 3.0, DEHYD = 0.02, WATER_SMELL = 60.0;
         const double BUSH_TRAMPLE = 1.0 / 350, BUSH_HEAL = 1.0 / 2500; const long BUSH_FALLOW = 3000;
@@ -34,6 +35,7 @@ namespace EvolutionReplay.Sim
         const int PG_H = 0, PG_TH = 1, PG_SU = 2, PG_CO = 3, PG_FH = 7, PG_WR = 8, PG_BL = 9, PG_SC = 10;
         const double SWALLOW = 0.02; const long GUT_MIN = 350, GUT_VAR = 550;
         public const double KIN_CD = 0.2; const double KIN_NEAR = 15.0; public const long YOUNG = 500;
+        public const long MAX_AGE = 4000;                 // dies of old age past this many ticks
         const double NURSE = 0.03; const long CALL_TICKS = 12, CALL_CD = 150; const double CALL_COST = 0.4, CALL_HEAR = 25.0;
         const double CONFUSE_PER = 0.035, PACK_BONUS = 0.35;
         // meat in a carcass per unit of body mass. Eating it gives 4 * diet energy per unit, so a carcass is worth at most
@@ -76,11 +78,13 @@ namespace EvolutionReplay.Sim
         const double SHALLOW_FULL = 4.0, SHALLOW_END = 6.0, SHALLOW_MUL = 2.0;
         const long EV_BIRTH = 1, EV_STARVE = 2, EV_OLD = 3, EV_KILLED = 4, EV_INK = 5, EV_ALARM = 6, EV_CONFUSE = 7, EV_PACK = 8, EV_AMBUSH = 9, EV_LITTER = 10;
         // nests: a = nest slot. NEST b = owner slot; HATCH b = how many; EGGS (one eaten or trampled) b = raider slot or -1;
-        // NEST_LOST b = cause (1 too cold, 2 the water left, 3 its tree died)
+        // NEST_LOST b = cause (1 too cold, 2 the water left, 3 its tree died, 4 burnt)
         const long EV_NEST = 11, EV_HATCH = 12, EV_EGGS = 13, EV_NEST_LOST = 14;
         // a mating (a = the breeder, b = its mate: matings.bin, for telling species apart); deaths by thirst, by heat or
         // cold (exposure) and by poison, told apart from plain starving by what drained the most energy lately (drain)
         const long EV_MATE = 15, EV_THIRST = 16, EV_EXPOSURE = 17, EV_POISON = 18;
+        // a death by fire (burnt drained it most: see DeathCause)
+        const long EV_BURN = 19;
 
         // ---------------------------------------------------------------- young, gestation and nests
         // Young are weak: speed and bite grow with them (Grown). A hatchling starts smaller than a live-born young.
@@ -177,6 +181,35 @@ namespace EvolutionReplay.Sim
         // pattern, as in nature. mimicImmune (SimConfig, off) restores the old rule: any look-alike was immune.
         public bool mimicImmune; public const double KIN_DIET = 0.3;
         public bool shapeMating;                  // SimConfig.shapeMating: mate choice weighs the body plan too (ShapeMatch)
+        // Crowded kinds mutate faster (SimConfig.crowdN, crowdMut): a young whose parent's kind has more than crowdN living
+        // animals gets its genes mutated crowdMut times as often. The kernel knows no species (the analysis finds them
+        // afterwards), so a kind is what the root species and mate choice go by: the same diet class (grazer, mixed,
+        // hunter) and a signal hue within CROWD_HUE. Counted once a tick, at the grids (CountCrowds).
+        public int crowdN; public double crowdMut;
+        public const int HUEB = 50, CROWD_W = 5;                  // hue bins; a kind spans +-CROWD_W bins (CROWD_HUE = 0.1)
+        public const int CROWD_BOOSTED = 3 * HUEB;                // crowd[]: per diet class and hue bin the kind's size; then the boosted births
+        [NativeDisableParallelForRestriction] public NativeArray<int> crowd;
+        static int DietClass(double d) => d < 0.35 ? 0 : d > 0.65 ? 2 : 1;
+        static int HueBin(double h) => math.min(HUEB - 1, math.max(0, (int)math.floor((((h % 1.0) + 1.0) % 1.0) * HUEB)));
+
+        /// <summary>How many living animals there are of each kind (diet class, hue bin +-CROWD_W), for CrowdOf.</summary>
+        void CountCrowds()
+        {
+            int* cnt = stackalloc int[3 * HUEB];
+            for (int q = 0; q < 3 * HUEB; q++) cnt[q] = 0;
+            for (int i = 0; i < MAXN; i++)
+                if (alive[i]) cnt[DietClass(genes[i * NG + 7]) * HUEB + HueBin(genes[i * NG + SimTables.G_SIG_HUE])]++;
+            for (int d = 0; d < 3; d++)
+                for (int b = 0; b < HUEB; b++)
+                {
+                    int s = 0;
+                    for (int o = -CROWD_W; o <= CROWD_W; o++) s += cnt[d * HUEB + (b + o + HUEB) % HUEB];
+                    crowd[d * HUEB + b] = s;
+                }
+        }
+
+        /// <summary>How many living animals (at the start of the tick) are of the kind of an animal with this hue and diet.</summary>
+        int CrowdOf(double hue, double diet) => crowd[DietClass(diet) * HUEB + HueBin(hue)];
         public bool satiation; public const double SATED = 0.9;
         // (since the mating signal: "looks alike" is the signal hue, the glow the animals court with, not the coat colour)
         bool SameKind(int a, int b, double colourDist) => HueDist(genes[a * NG + SimTables.G_SIG_HUE], genes[b * NG + SimTables.G_SIG_HUE]) < KIN_HUE
@@ -280,7 +313,7 @@ namespace EvolutionReplay.Sim
         [NativeDisableParallelForRestriction] public NativeArray<double> storeEaten;
         public double storeKeep;                 // per tick: 0.5 ^ (1 / STORE_HALF) (set by the driver: no pow in a struct default)
         const double SCENT_ANT = 20.0, ROT_START = 300.0, ROT_SPAN = 600.0, ROT_LOSS = 0.5, ROT_TOX = 2.0, ROT_TOL = 0.6;
-        [NativeDisableParallelForRestriction] public NativeArray<float> mateBrain;   // brains are stored as float (memory: 16k slots x 928 weights)
+        [NativeDisableParallelForRestriction] public NativeArray<float> mateBrain;   // brains are stored as float (memory: MAXN slots x 928 weights)
         [NativeDisableParallelForRestriction] public NativeArray<long> mateWait, cborn;
         // [0] breedings with a mate, [1] breedings alone, [2] rotten meat eaten (rot > 0.5), [3] of it by the toxin tolerant
         [NativeDisableParallelForRestriction] public NativeArray<double> xstat;
@@ -291,6 +324,7 @@ namespace EvolutionReplay.Sim
         // gain from returning (nests guarded together, a known patch) evolve the pull and others lose it. Colonies, if any,
         // form on their own.
         public bool siteFid;
+        public double homeRange;      // SimConfig.homeRange: leash to the site (0 = roam free)
         const double SITE_W = 0.5;
         [NativeDisableParallelForRestriction] public NativeArray<double> site;
         const double LIVE_GROWN = 0.35;      // birthChoice: how grown a live-born young is (hatchlings: HatchGrown)
@@ -443,20 +477,76 @@ namespace EvolutionReplay.Sim
         // used up in the animal's own PhaseA.
         [NativeDisableParallelForRestriction] public NativeArray<double> held;
         // what has drained each animal lately (decaying sums, ~200 ticks): [0] running costs (upkeep, moving), [1] thirst,
-        // [2] heat or cold, [3] poison. When it runs out of energy, the cause is the biggest extra drain if it was a real
-        // share of the running costs, else plain starving (DeathCause)
+        // [2] heat or cold, [3] poison, [4] fire. When it runs out of energy, the cause is the biggest extra drain if it was
+        // a real share of the running costs, else plain starving (DeathCause)
         [NativeDisableParallelForRestriction] public NativeArray<double> drain;
+        public const int DR = 5;                          // drain entries per animal
         const double DRAIN_KEEP = 0.995, DRAIN_SHARE = 0.5;
         // the environment's pressure (SimConfig.rampTicks): 0 at the start, up to SimConfig.rampMax; heat and cold bite
         // harder (narrower comfort band, bigger cost) and plants regrow more slowly. Set by the driver each tick.
         public double ramp;
 
+        // ---------------------------------------------------------------- fire (SimRun.Fire.cs lights, spreads and puts it out)
+        // fire: per water cell (the NWW grid, ~2 units) what burns there: 0 nothing, FIRE_GRASS a grass fire, FIRE_WOOD
+        // burning bushes and trees (hotter, longer), FIRE_LAVA lava (a flow, or a volcano's crater). Then, from FIRE_NEAR
+        // on, one byte per NFC cell: 1 when something burns within sensing range of it, so everyone else skips the look.
+        // The driver writes it between ticks; during a tick it is read only.
+        // Standing in it hurts (a share of the store a tick, so big and small last as long), less flying over it (heat
+        // and smoke) or dug in (a den: only lava gets in), not at all in the water. It burns nests (not spawn in the water,
+        // and a den only to lava). Animals smell and see it: inputs FIRE_IN (fire in front: the closest within the
+        // forward cone, 0..1 by closeness) and FIRE_IN + 1 (fire to the left +, to the right -), from FireSense.
+        public bool fireOn;
+        [NativeDisableParallelForRestriction] public NativeArray<byte> fire;
+        public const byte FIRE_GRASS = 1, FIRE_WOOD = 2, FIRE_LAVA = 3;
+        public const int FIRE_NEAR = 6 * NWW * NWW, FIRE_IN = 53;
+        public const double FIRE_SENSE = 14.0;
+        const double FIRE_HURT_GRASS = 0.05, FIRE_HURT_WOOD = 0.09, FIRE_HURT_LAVA = 0.4, FIRE_HURT_FLY = 0.3, FIRE_HURT_DEN = 0.15;
+
+        /// <summary>How much of its store fire takes from animal i this tick where it stands (cell wc): 0 if nothing burns.</summary>
+        double FireHurt(int i, int wc, bool wet, bool fly)
+        {
+            byte f = fire[wc];
+            if (f == 0 || wet) return 0.0;
+            double h = f == FIRE_LAVA ? FIRE_HURT_LAVA : f == FIRE_WOOD ? FIRE_HURT_WOOD : FIRE_HURT_GRASS;
+            if (fly) h *= FIRE_HURT_FLY;
+            else if (burrowed[i] && f != FIRE_LAVA) h *= FIRE_HURT_DEN;
+            return h * stats[i * NS + 3];
+        }
+
+        /// <summary>Fire near animal i (in NFC cell ci), as it would feel the heat and smell the smoke: it looks at 15
+        /// points on three rings out to FIRE_SENSE across a wide fan ahead. ahead: the closest fire within the forward cone
+        /// (1 = at its feet); side: fire to its left (+) against its right (-). Only for animals with fire near them.</summary>
+        void FireSense(int ci, int wc, double px, double py, double pz, double hx, double hy, double hz, double lx, double ly, double lz,
+                       out double ahead, out double side)
+        {
+            ahead = 0.0; side = 0.0;
+            if (fire[FIRE_NEAR + ci] == 0) return;
+            if (fire[wc] != 0) ahead = 1.0;
+            for (int ring = 0; ring < 3; ring++)
+            {
+                double r = ring == 0 ? 2.5 : ring == 1 ? 6.0 : 11.0;
+                double close = 1.0 - r / FIRE_SENSE;
+                for (int q = -2; q <= 2; q++)
+                {
+                    double b = q * 0.6;                                    // bearings -1.2 .. 1.2 rad
+                    math.sincos(b, out double sb, out double cb);
+                    double x = px + (hx * cb + lx * sb) * r, y = py + (hy * cb + ly * sb) * r, z = pz + (hz * cb + lz * sb) * r;
+                    byte f = fire[CellOf(x, y, z, NWW)];
+                    if (f == 0) continue;
+                    double w = close * (f == FIRE_GRASS ? 0.8 : 1.0);
+                    if (q >= -1 && q <= 1 && w > ahead) ahead = w;
+                    side += w * sb;
+                }
+            }
+            side = math.clamp(side, -1.0, 1.0);
+        }
+
         long DeathCause(int i)
         {
-            int o = i * 4;
-            double extra = math.max(drain[o + 1], math.max(drain[o + 2], drain[o + 3]));
+            int o = i * DR;
+            double extra = math.max(math.max(drain[o + 1], drain[o + 4]), math.max(drain[o + 2], drain[o + 3]));
             if (extra < DRAIN_SHARE * drain[o]) return EV_STARVE;
-            return extra == drain[o + 1] ? EV_THIRST : extra == drain[o + 2] ? EV_EXPOSURE : EV_POISON;
+            return extra == drain[o + 4] ? EV_BURN : extra == drain[o + 1] ? EV_THIRST : extra == drain[o + 2] ? EV_EXPOSURE : EV_POISON;
         }
         [ReadOnly] public NativeArray<double> partMass, partUpkeep, lo, hi;
 
@@ -621,14 +711,15 @@ namespace EvolutionReplay.Sim
         /// <summary>The limb chains of a newborn at gene row gs mutate (LimbChains): a segment added or dropped, segment
         /// sizes nudged, tip values nudged; an empty slot can sprout a one-segment stub with a tip near nothing; a chain
         /// whose thinnest segment wastes away is lost. Absent chains keep drifting socket genes, so a sprout can come up
-        /// anywhere.</summary>
-        void MutateChains(int gs)
+        /// anywhere. mf: how many times as often as usual each change happens (a crowded kind's young, CrowdOf).</summary>
+        void MutateChains(int gs, double mf)
         {
+            double mp = math.min(1.0, MUT_P * mf);
             for (int k = 0; k < LimbChains.MAXC; k++)
             {
                 int b = gs + LimbChains.Off(k);
                 int n = (int)math.clamp(math.floor(genes[b] + 0.5), 0, LimbChains.MAXS);
-                if (n > 0 && rng.Random() < SEG_P)
+                if (n > 0 && rng.Random() < SEG_P * mf)
                 {
                     if ((n == 1 || rng.Random() < 0.5) && n < LimbChains.MAXS)
                     {
@@ -638,27 +729,27 @@ namespace EvolutionReplay.Sim
                     }
                     else { n--; genes[b + LimbChains.LEN + n] = 0.0; genes[b + LimbChains.RAD + n] = 0.0; }
                 }
-                else if (n == 0 && rng.Random() < CHAIN_SPROUT)
+                else if (n == 0 && rng.Random() < CHAIN_SPROUT * mf)
                 {
                     n = 1;
                     genes[b + LimbChains.LEN] = 0.15 + 0.15 * rng.Random();
                     genes[b + LimbChains.RAD] = 0.04 + 0.03 * rng.Random();
                     for (int t = 0; t < 5; t++) genes[b + LimbChains.GRIP + t] = 0.02 + 0.04 * rng.Random();
                 }
-                if (rng.Random() < MUT_P) genes[b + LimbChains.U] += rng.Normal() * 0.02;
-                if (rng.Random() < MUT_P) genes[b + LimbChains.TH] += rng.Normal() * 0.02;
-                if (rng.Random() < MUT_P) genes[b + LimbChains.PAIR] += rng.Normal() * 0.05;
+                if (rng.Random() < mp) genes[b + LimbChains.U] += rng.Normal() * 0.02;
+                if (rng.Random() < mp) genes[b + LimbChains.TH] += rng.Normal() * 0.02;
+                if (rng.Random() < mp) genes[b + LimbChains.PAIR] += rng.Normal() * 0.05;
                 double rmin = double.MaxValue;
                 for (int s = 0; s < n; s++)
                 {
                     int ql = b + LimbChains.LEN + s, qr = b + LimbChains.RAD + s;
-                    if (rng.Random() < MUT_P) genes[ql] += rng.Normal() * (0.02 + 0.06 * genes[ql]);
-                    if (rng.Random() < MUT_P) genes[qr] += rng.Normal() * (0.004 + 0.06 * genes[qr]);
+                    if (rng.Random() < mp) genes[ql] += rng.Normal() * (0.02 + 0.06 * genes[ql]);
+                    if (rng.Random() < mp) genes[qr] += rng.Normal() * (0.004 + 0.06 * genes[qr]);
                     rmin = math.min(rmin, genes[qr]);
                 }
                 if (n > 0)
                     for (int t = 0; t < 5; t++)
-                        if (rng.Random() < MUT_P) genes[b + LimbChains.GRIP + t] += rng.Normal() * 0.04;
+                        if (rng.Random() < mp) genes[b + LimbChains.GRIP + t] += rng.Normal() * 0.04;
                 if (n > 0 && rmin < LimbChains.RAD_LOSE) n = 0;   // wasted away
                 if (n == 0)
                     for (int f = LimbChains.LEN; f < LimbChains.PER; f++) genes[b + f] = 0.0;
@@ -877,6 +968,7 @@ namespace EvolutionReplay.Sim
                 }
                 newborn[i] = false;
             }
+            CountCrowds();
         }
 
         /// <summary>Parallel mode, Grids' per-item work side by side (index q: animal q and carcass q): bitten reset, cells,
@@ -924,6 +1016,7 @@ namespace EvolutionReplay.Sim
                 }
             for (int i = 0; i < MAXN; i++)
                 if (alive[i]) { int c = (int)acell[i]; grid_next[i] = grid_head[c]; grid_head[c] = i; }
+            CountCrowds();
         }
 
         // ---------------------------------------------------------------- one animal: look, think, move, costs
@@ -931,11 +1024,11 @@ namespace EvolutionReplay.Sim
         {
             int gi = i * NG, si = i * NS, so = i * NSOC;
             double diet = genes[gi + 7];
-            for (int q = 0; q < 4; q++) drain[i * 4 + q] *= DRAIN_KEEP;
+            for (int q = 0; q < DR; q++) drain[i * DR + q] *= DRAIN_KEEP;
             if (poison[i] > 0.0)
             {
                 double dp = math.min(poison[i], 0.06);
-                poison[i] -= dp; energy[i] -= dp; drain[i * 4 + 3] += dp;
+                poison[i] -= dp; energy[i] -= dp; drain[i * DR + 3] += dp;
             }
             double px_ = pos[i * 3], py_ = pos[i * 3 + 1], pz_ = pos[i * 3 + 2];
             double hx = hdir[i * 3], hy = hdir[i * 3 + 1], hz = hdir[i * 3 + 2];
@@ -1261,6 +1354,11 @@ namespace EvolutionReplay.Sim
                 int ga_ = aa * NG;
                 inp[35] = 2.0 * genes[ga_ + 12] - 1.0; inp[36] = 2.0 * genes[ga_ + 13] - 1.0; inp[37] = 2.0 * genes[ga_ + 14] - 1.0;
             }
+            if (fireOn)
+            {   // fire in front, and on which side
+                FireSense(ci, wc, px_, py_, pz_, hx, hy, hz, lx_, ly_, lz_, out double fa_, out double fs_);
+                inp[FIRE_IN] = fa_; inp[FIRE_IN + 1] = fs_;
+            }
             if (learnOn && fb >= 0 && (tgtB[i] != fb || tgtU[i] != buid[fb]))
             {   // a new plant in its sights: remember what it sensed as it set off for it
                 tgtB[i] = fb; tgtU[i] = buid[fb]; tgtUsed[i] = false;
@@ -1342,6 +1440,17 @@ namespace EvolutionReplay.Sim
                 Local(px_, py_, pz_, hx, hy, hz, homeX, homeY, homeZ, out double hdx_, out double hdy_, out double hd_);
                 if (hd_ > 12.0) turn += math.max(-0.15, math.min(0.15, math.atan2(hdy_, hdx_)));
             }
+            else if (homeRange > 0.0 && !ctrl)
+            {   // home range: past homeRange from its site it's turned back, harder the further out. The site moves with each
+                // nest, so a lineage still spreads, but a nest at a time: isolation by distance, so local kinds can split
+                Local(px_, py_, pz_, hx, hy, hz, site[i * 3], site[i * 3 + 1], site[i * 3 + 2], out double rdx_, out double rdy_, out double rd_);
+                double hr = homeRange * (1.0 + 2.0 * math.saturate(diet));      // meat eaters follow prey: up to 3x the range
+                if (rd_ > hr)
+                {
+                    double w = math.min(1.0, (rd_ - hr) / (0.5 * hr));
+                    turn += math.max(-0.3, math.min(0.3, math.atan2(rdy_, rdx_))) * w;
+                }
+            }
             if (carry[i] > 0.0 && !ctrl)
             {   // carrying food home: a pull toward its site, as strong as its urge to hoard
                 StoreTarget(i, out double tx_, out double ty_, out double tz_);
@@ -1409,11 +1518,16 @@ namespace EvolutionReplay.Sim
             burrowed[i] = still[i] >= BURROW_AFTER && genes[gi + 25] >= BURROW_DIG;
             double need = ctrlOn && i == ctrlSlot && ids[i] == ctrlId ? (genes[gi + 7] > 0.5 ? CTRL_NEED_MEAT : CTRL_NEED_PLANT) : 1.0;
             double running = (stats[si + 2] * (burrowed[i] ? 0.67 : 1.0) + cost + TURN_COST * math.abs(turn) * st0) * need;
-            energy[i] -= running; drain[i * 4] += running;
+            energy[i] -= running; drain[i * DR] += running;
             // a harsher world (ramp): a narrower comfort band, and what's outside it costs more
             double stress = math.max(0.0, math.abs(temp_i - pref) - COMFORT * (1.0 - 0.25 * ramp)) * (burrowed[i] ? 0.5 : 1.0);
             double therm = THERM * (1.0 + 0.5 * ramp) * stress * st0 * need;     // (full ramp: 0.4 / x2 killed off the hunters, big and few, by ~30k ticks on 3 seeds of 3)
-            energy[i] -= therm; drain[i * 4 + 2] += therm;
+            energy[i] -= therm; drain[i * DR + 2] += therm;
+            if (fireOn)
+            {   // burning where it stood (the player too: fire is no gameplay need)
+                double burn = FireHurt(i, wc, wetA, fly_now);
+                if (burn > 0.0) { energy[i] -= burn; drain[i * DR + 4] += burn; }
+            }
             tstat[i] = temp_i;
             hyd[i] -= THIRST * need;
             // a body built for the water (fins or a filter mouth) living in it takes its water from the water and its food,
@@ -1425,7 +1539,7 @@ namespace EvolutionReplay.Sim
                 if (hyd[i] < 0.92) Act(i, ACT_DRINK, 12 + (long)((1.0 - hyd[i]) * 220));   // the thirstier, the longer it drinks
                 hyd[i] = math.min(1.0, hyd[i] + DRINK);
             }
-            if (hyd[i] < 0.0) { hyd[i] = 0.0; energy[i] -= DEHYD * st0; drain[i * 4 + 1] += DEHYD * st0; }
+            if (hyd[i] < 0.0) { hyd[i] = 0.0; energy[i] -= DEHYD * st0; drain[i * DR + 1] += DEHYD * st0; }
             // filter feeding: from the plankton in its cell (see PLANK_*), taken away in PhaseB
             filtTake[i] = 0.0;
             if (stats[si + 26] > 0.0 && in_water && !wants_fly && wsd[wc] > 0.0)
@@ -1604,7 +1718,7 @@ namespace EvolutionReplay.Sim
                                         if (toxOn && bpg[bi * NPG + PG_TX] > 0.0 && gain_ > 0.0)
                                         {
                                             tox_ = toxHarm * TOX_PLANT * bpg[bi * NPG + PG_TX] * gain_ * (1.0 - Tolerance(gi));
-                                            energy[i] -= tox_; intake[i] -= tox_; toxTaken[i] += tox_; drain[i * 4 + 3] += tox_;
+                                            energy[i] -= tox_; intake[i] -= tox_; toxTaken[i] += tox_; drain[i * DR + 3] += tox_;
                                             xstat[4] += gain_; xstat[5] += tox_;          // toxic food eaten, poison taken
                                         }
                                         if (learnOn && learnMeals && gain_ > 0.0 && tgtB[i] == bi && tgtU[i] == buid[bi] && !tgtUsed[i])
@@ -1769,7 +1883,7 @@ namespace EvolutionReplay.Sim
             energy[i] = math.min(energy[i], stats[si + 3] * (1.0 + meatStore * Carnivore(gi)));
             age[i] += 1;
             // --- die
-            if (energy[i] <= 0 || age[i] > 4000)
+            if (energy[i] <= 0 || age[i] > MAX_AGE)
             {
                 alive[i] = false; dead_tick[i] = tick;
                 if (gut[i * 3] >= 0) DropSeed(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], i);
@@ -1901,6 +2015,14 @@ namespace EvolutionReplay.Sim
             freeFrom = slot < 0 ? MAXN : slot + 1;
             if (slot < 0) return -1;
             int gs = slot * NG, gsrc = src * NG;
+            // a crowded kind (its mother's, or the clutch's): mutations crowdMut times as often
+            double mf = 1.0;
+            if (crowdMut != 1.0)
+            {
+                var pg = fromNest ? ngenes : genes;
+                if (CrowdOf(pg[gsrc + SimTables.G_SIG_HUE], pg[gsrc + 7]) > crowdN) { mf = crowdMut; crowd[CROWD_BOOSTED]++; }
+            }
+            double mutP = math.min(1.0, MUT_P * mf);
             long cmask = !fromNest && pregMate[src] ? ChainMask() : 0;
             for (int q = 0; q < NG; q++)
             {
@@ -1916,23 +2038,23 @@ namespace EvolutionReplay.Sim
                 {
                     if (v <= 0.0)
                     {
-                        if (rng.Random() < SPROUT_P) v = SPROUT_SIZE * (0.7 + 0.6 * rng.Random());
+                        if (rng.Random() < SPROUT_P * mf) v = SPROUT_SIZE * (0.7 + 0.6 * rng.Random());
                     }
-                    else if (rng.Random() < MUT_P)
+                    else if (rng.Random() < mutP)
                     {
                         v += rng.Normal() * (MUT_PART_A + MUT_PART_B * v);
                         if (v < LOSE_BELOW) v = 0.0;
                     }
                 }
-                else if (rng.Random() < MUT_P)
+                else if (rng.Random() < mutP)
                     v += rng.Normal() * (isColour[q] == 1 ? MUT_COLOUR : MUT_BODY) * (hi[q] - lo[q]);
                 if (q == SimTables.G_SIG_HUE || q == SimTables.G_PREF_HUE) v = ((v % 1.0) + 1.0) % 1.0;   // hues go round the wheel
                 else v = math.min(hi[q], math.max(lo[q], v));
                 if (unlock_mask[q] == 0) v = 0.0;
                 genes[gs + q] = v;
             }
-            MutateChains(gs);
-            for (int q = 0; q < 4; q++) drain[slot * 4 + q] = 0.0;
+            MutateChains(gs, mf);
+            for (int q = 0; q < DR; q++) drain[slot * DR + q] = 0.0;
             held[slot] = 0.0;
             int bs = slot * NW, bsrc = src * NW;
             long um = !fromNest && pregMate[src] ? UnitMask() : 0;     // a mated pregnancy: each hidden unit from one parent
@@ -2191,6 +2313,7 @@ namespace EvolutionReplay.Sim
                 bool here = OwnerHere(k, out int os);
                 double rate = 1.0 / Incubation(t);
                 int wc = CellOf(x, y, z, NWW);
+                if (fireOn && t != N_SPAWN && fire[wc] != 0 && (t != N_DEN || fire[wc] == FIRE_LAVA)) { LoseNest(k, 4); continue; }   // burnt
                 if (t == N_DEN)
                 {
                     if (here && still[os] >= BURROW_AFTER && Dist3(pos[os * 3], pos[os * 3 + 1], pos[os * 3 + 2], x, y, z) < 2.5) rate *= 2.0;

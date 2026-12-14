@@ -56,11 +56,11 @@ namespace EvolutionReplay
             Add(0, "call", "Call your kind", $"Tap Q near your kind: {Answers} must answer", Answers, 1);
             Add(0, "young", "Have young", "Press B when you're well fed (beside a willing partner, you mate)", 1, 1);
             Add(0, "home", "Make a home", "Hold Q, standing still, on dry flat ground", 1, 2);
-            Add(0, "den", "Shape your kind", "At your den, press K: design your young", 1, 0);
+            Add(0, "den", "Shape your kind", "At your den, press K: reshape your body", 1, 0);
             // wave 2: the bloodline and the home
             Add(1, "back", "Back your heir", "Tab near your young to pick one out: it carries on your line if you die", 1, 1);
             Add(1, "limb", "Grow a limb", "Use your body (walk, bite, reach, dig): a limb levels up", 1, 1);
-            Add(1, "design", "Born to your design", "Shape a limb at your den, then breed", 1, 1);
+            Add(1, "design", "Remade", "Shape a limb at your den and close it (K): you live on in the new body", 1, 1);
             Add(1, "niche", "", "", 1, 1);
             Add(1, "nestground", "A nesting ground", "Breed at your den: 2 broods there", 1, 1);
             Add(1, "become", "Become your young", "Hold Tab on one of your grown young", 1, 1);

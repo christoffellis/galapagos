@@ -112,6 +112,7 @@ namespace EvolutionReplay
         public EvoPlants plants;
         public EvoGroundCover cover;
         public EvoNests nests;                  // nests and eggs (planet runs with nests.bin)
+        public EvoFire fire;                    // wildfires, lava and volcanoes (planet runs with fire.bin, or live)
         public EvoParts parts;                  // authored parts (Resources/EvoModels) the plants and ground cover are built from
 
         /// <summary>The slow part of Build, safe on a worker thread (no Unity objects): the ground, water and river
@@ -135,7 +136,7 @@ namespace EvolutionReplay
                 b.grid = BuildGridP(b.sd, b.surf, b.still, b.rivers);
                 b.terrain = TerrainArraysP(b.grid, b.still, b.rivers);
                 b.water = WaterArraysP(b.sd, b.surf, b.still, b.rivers, b.grid);
-                b.riverArrays = b.rivers != null ? RiverArraysP(b.rivers, b.still) : null;
+                b.riverArrays = b.rivers != null ? RiverArraysP(b.rivers, b.still, b.grid) : null;
             }
             else
             {
@@ -148,7 +149,7 @@ namespace EvolutionReplay
 
         /// <summary>Make the world's meshes and objects (main thread). prepared: from Prepare (on a worker, so this is
         /// quick); null works it out here.</summary>
-        public void Build(Material ground, Material plantMat, Material water, float tick = 0, Material river = null, WaterBuild prepared = null)
+        public void Build(Material ground, Material plantMat, Material water, float tick = 0, Material river = null, WaterBuild prepared = null, Material grass = null)
         {
             var r = prepared ?? Prepare(tick);
             builtFrame = r.frame; builtSd = r.sd; builtSurf = r.surf; builtStill = r.still; builtRivers = r.rivers; grid = r.grid;
@@ -169,7 +170,7 @@ namespace EvolutionReplay
                 }
             }
             root = new GameObject("Evo World");
-            var decor = Planet ? BuildDecorMeshP() : BuildDecorMesh();
+            var decor = Planet ? BuildDecorMeshP(grass == null) : BuildDecorMesh();
             if (Planet)
             {
                 // one planet at the origin (no tiling: it doesn't wrap, it's round)
@@ -190,9 +191,10 @@ namespace EvolutionReplay
                 }
             parts = EvoParts.Load();
             plants = new EvoPlants(data, this, plantMat) { parts = parts.Count > 0 ? parts : null };
-            if (Planet) cover = new EvoGroundCover(data, this, plantMat);     // grass, flowers and pebbles near the camera
+            if (Planet) cover = new EvoGroundCover(data, this, plantMat, grass);     // grass, flowers and pebbles near the camera
             if (parts.Count > 0) cover?.UseParts(parts);
             if (Planet && parts.Get("Nest_Mound") != null) nests = new EvoNests(data, this, plantMat, parts);
+            if (Planet && parts.Get("Fire_Smoke") != null) fire = new EvoFire(data, this, plantMat, parts);
         }
 
         // ------------------------------------------------------------ moving water
@@ -536,9 +538,11 @@ namespace EvolutionReplay
             return Quaternion.FromToRotation(up, Vector3.Slerp(up, n, want / a));
         }
 
-        public float HeightP(Vector3 pU)
+        public float HeightP(Vector3 pU) => HeightP(grid, pU);
+
+        /// <summary>As above, on a given ground grid (one being built).</summary>
+        float HeightP(float[] g, Vector3 pU)
         {
-            var g = grid;
             int f = EvoPlanet.FaceCoords(EvoPlanet.ToSim(pU), PG, out float fi, out float fj);
             int i = Mathf.Clamp(Mathf.FloorToInt(fi), 0, PG - 1), j = Mathf.Clamp(Mathf.FloorToInt(fj), 0, PG - 1);
             float u = Mathf.Clamp01(fi - i), v = Mathf.Clamp01(fj - j);
@@ -880,7 +884,8 @@ namespace EvolutionReplay
         }
 
         /// <summary>Planet: grass tufts, pebbles and boulders over the whole globe (not on the ice, not on moving banks).</summary>
-        Mesh BuildDecorMeshP()
+        /// <summary>tufts: the old 3-blade cone tufts too (off with the CG grass: EvoGroundCover draws the grass then).</summary>
+        Mesh BuildDecorMeshP(bool tufts = true)
         {
             var mb = new MeshBuilder();
             var rng = new System.Random(7);
@@ -903,7 +908,7 @@ namespace EvolutionReplay
                 }
                 else if (q % 5 == 0 || icy)
                     mb.Add(gem, Matrix4x4.TRS(At(0f), frame * Quaternion.Euler(q, q * 3, 0), new Vector3(0.3f, 0.16f, 0.26f)), EvoPalette.Get(7), rng, 0.15f, 0.2f);
-                else
+                else if (tufts)
                 {
                     var tint = EvoPlanet.MeanTemperature(p) > 0.86f ? EvoPalette.Get(26) : EvoPalette.Get(30);
                     for (int b = 0; b < 3; b++)
@@ -921,6 +926,33 @@ namespace EvolutionReplay
             public readonly List<Color32> c = new List<Color32>();
             public readonly List<int> t = new List<int>();
             public float glow;                       // vertex alpha for what is added next: glow (night-only on plants)
+            // surface detail for what is added next where a part does not say (TEXCOORD1: kind, grain direction)
+            public const byte SurfaceBark = 1, SurfaceWood = 2, SurfaceRock = 3, SurfaceLitter = 4, SurfaceMoss = 5, SurfaceStraw = 6, SurfaceEarth = 7;
+            public byte surface;
+            public List<Vector4> uv1;
+            void PadUV1(int to) { uv1 ??= new List<Vector4>(v.Count + 1024); while (uv1.Count < to) uv1.Add(Vector4.zero); }
+
+            /// <summary>Write the surface kind and grain (plant space) of the vertices added since b0 (from prim p).</summary>
+            void SurfaceData(Prim p, Matrix4x4 m, int b0)
+            {
+                bool own = p.IsPart && p.mat != null && v.Count - b0 == p.v.Length;
+                if (surface == 0 && !own) return;
+                PadUV1(b0);
+                var axes = own || (p.IsPart && v.Count - b0 == p.v.Length) ? p.Axes() : null;
+                var up = m.MultiplyVector(Vector3.up).normalized;
+                for (int i = b0; i < v.Count; i++)
+                {
+                    int src = i - b0;
+                    byte k = own && p.mat[src] != 0 ? p.mat[src] : surface;
+                    var a = axes != null ? m.MultiplyVector(axes[src]).normalized : up;
+                    uv1.Add(k == 0 ? Vector4.zero : new Vector4(k, a.x, a.y, a.z));
+                }
+            }
+
+            // authored parts set on the ground (EvoGroundCover): a soft dark band where they meet it (contact: how dark,
+            // 0..1; over the lowest contactH metres, or less of a small part) and a lift toward the top (topLift), a
+            // smooth gradient in place of stepped colour bands (Inspo/STYLE.md: contact darkening, gradients not fills)
+            public float contact, contactH = 0.12f, topLift;
             public Color tint2;                      // parts: the colour for their second tint channel (bark); a = 0: use the main colour
 
             /// <summary>Add a primitive flat-shaded (low poly): every triangle gets its own vertices,
@@ -928,6 +960,34 @@ namespace EvolutionReplay
             public void Add(Prim p, Matrix4x4 m, Color col, System.Random rng, float jitter = 0.06f, float wobble = 0f)
             {
                 if (p.IsPart) { AddPart(p, m, col, rng, jitter); return; }
+                int sb0 = v.Count;
+                AddPrim(p, m, col, rng, jitter, wobble);
+                SurfaceData(p, m, sb0);
+                EmergeData(p, m, sb0);
+            }
+
+            /// <summary>Growth data (TEXCOORD2, EvoVertexLit _EVO_FOLIAGE): xyz the point (object space) a vertex grows
+            /// out of, w the share of its plant's growth (_EvoGrow) at which it starts to (0: always there). Null until a
+            /// prim with emerge data is added.</summary>
+            public List<Vector4> uv2;
+            /// <summary>Added to w so the shader knows this is growth data (EvoVertexLit EvoEmerge), not some other mesh's UV2.</summary>
+            public const float EmergeTag = 16f;
+            void PadUV2(int to) { uv2 ??= new List<Vector4>(v.Count + 1024); while (uv2.Count < to) uv2.Add(Vector4.zero); }
+            void EmergeData(Prim p, Matrix4x4 m, int b0)
+            {
+                bool own = p.emerge != null && v.Count - b0 == p.emerge.Length;
+                if (!own) { if (uv2 != null) PadUV2(v.Count); return; }
+                PadUV2(b0);
+                for (int i = 0; i < p.emerge.Length; i++)
+                {
+                    var e = p.emerge[i];
+                    var q = m.MultiplyPoint3x4(new Vector3(e.x, e.y, e.z));
+                    uv2.Add(new Vector4(q.x, q.y, q.z, e.w + EmergeTag));
+                }
+            }
+
+            void AddPrim(Prim p, Matrix4x4 m, Color col, System.Random rng, float jitter, float wobble)
+            {
                 var w = new Vector3[p.v.Length];
                 for (int i = 0; i < p.v.Length; i++)
                 {
@@ -986,16 +1046,80 @@ namespace EvolutionReplay
                     var tc = p.ch != null && p.ch[i] == 1 && tint2.a > 0f ? tint2 : col;
                     Color vc = tint && p.tint[i] >= 0f ? tc * p.tint[i] : p.c[i];
                     vc *= k0 * (0.9f + 0.12f * up01);
+                    if (contact > 0f || topLift > 0f)
+                    {
+                        float y = m.MultiplyPoint3x4(p.v[i]).y - m.MultiplyPoint3x4(new Vector3(0f, p.y0, 0f)).y;
+                        float hh = Mathf.Min(contactH, 0.45f * span * m.lossyScale.y), e = Mathf.Clamp01(y / Mathf.Max(1e-4f, hh));
+                        vc *= Mathf.Lerp(1f - contact, 1f, e * e * (3f - 2f * e)) * (1f + topLift * up01);
+                    }
                     vc.a = Mathf.Max(glow, p.glow[i]);
                     v.Add(m.MultiplyPoint3x4(p.v[i])); n.Add(nm.MultiplyVector(p.n[i]).normalized); c.Add((Color32)vc);
                 }
                 for (int i = 0; i < p.t.Length; i++) t.Add(b0 + p.t[i]);
+                SurfaceData(p, m, b0);
+                EmergeData(p, m, b0);
             }
+
+            /// <summary>Per-vertex foliage data (TEXCOORD0, EvoVertexLit _EVO_FOLIAGE): on a leaf card xy its corner (-1..1), z its
+            /// size (0: not a card), w a random; elsewhere x 0.3 marks a crown's core. Null until foliage is added;
+            /// everything added before or after gets zeros.</summary>
+            public List<Vector4> uv;
+            void PadUV() { uv ??= new List<Vector4>(v.Count + 1024); while (uv.Count < v.Count) uv.Add(Vector4.zero); }
+
+            /// <summary>Fill a crown piece (m maps the unit sphere onto it) with painterly leaf cards: the shader turns each
+            /// to face the viewer and cuts it into a scalloped, brushed clump of leaves (Inspo/STYLE.md, the painted tree).
+            /// They crowd toward the surface, and every card takes the crown's own normal where it sits, so the piece
+            /// shades as one soft ball (lime in the sun, deep and cool away from it) with a feathery outline. The cards are
+            /// brighter than the piece's colour (bright) and lighter toward its top. sizeK: a card's half-width as a share
+            /// of the piece's mean radius.</summary>
+            public void AddLeafCards(Matrix4x4 m, Color col, System.Random rng, int cards, float sizeK = 0.42f, float bright = 1.4f, bool cone = false)
+            {
+                PadUV();
+                var nm = m.inverse.transpose;
+                Vector3 ax = m.GetColumn(0), ay = m.GetColumn(1), az = m.GetColumn(2);
+                float avgR = (ax.magnitude + ay.magnitude + az.magnitude) / 3f;
+                var up = ay.normalized;
+                float R() => (float)rng.NextDouble();
+                for (int q = 0; q < cards; q++)
+                {
+                    // spread evenly over directions (a golden spiral), crowding toward the surface
+                    float y = 1f - 2f * (q + 0.5f) / cards, rr = Mathf.Sqrt(Mathf.Max(0f, 1f - y * y)), a = q * 2.39996f;
+                    var u = (new Vector3(Mathf.Cos(a) * rr, y, Mathf.Sin(a) * rr) + new Vector3(R() - 0.5f, R() - 0.5f, R() - 0.5f) * 0.25f).normalized;
+                    float depth = 1f - 0.45f * R() * R();
+                    var P = m.MultiplyPoint3x4(u * depth * 0.97f);
+                    var N = nm.MultiplyVector(u).normalized;
+                    if (cone)
+                    {   // a conifer tier (unit cone: base ring radius 1 at y 0, tip at y 1): over its sloping side, more
+                        // toward the wide base, the normal leaning out and up off the slope
+                        float hh = 1f - Mathf.Sqrt((q + 0.5f) / cards);
+                        var d = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+                        P = m.MultiplyPoint3x4(d * (1f - hh) * depth * 0.95f + Vector3.up * (hh * 0.95f));
+                        N = nm.MultiplyVector(d + Vector3.up * 0.7f).normalized;
+                    }
+                    float size = sizeK * avgR * (0.8f + 0.4f * R()), rnd = R();
+                    float lift = 0.78f + 0.36f * (Vector3.Dot(N, up) * 0.5f + 0.5f), val = (0.9f + 0.2f * R()) * (0.85f + 0.15f * depth);
+                    var cc = col * (bright * lift * val); cc.a = glow;     // alpha is glow (as on every other prim): not the colour's
+                    int i0 = v.Count;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        v.Add(P); n.Add(N); c.Add(cc);
+                        uv.Add(new Vector4(k < 2 ? -1f : 1f, k == 1 || k == 2 ? 1f : -1f, size, rnd));
+                    }
+                    t.Add(i0); t.Add(i0 + 1); t.Add(i0 + 2); t.Add(i0); t.Add(i0 + 2); t.Add(i0 + 3);
+                }
+            }
+
+            /// <summary>Mark the vertices added since index `from` with foliage data (a crown's core: x 0.3).</summary>
+            public void MarkUV(int from, Vector4 d) { PadUV(); for (int i = from; i < uv.Count; i++) uv[i] = d; }
 
             public Mesh ToMesh(string name)
             {
                 var m = new Mesh { name = name, indexFormat = IndexFormat.UInt32 };
-                m.SetVertices(v); m.SetNormals(n); m.SetColors(c); m.SetTriangles(t, 0); m.RecalculateBounds();
+                m.SetVertices(v); m.SetNormals(n); m.SetColors(c);
+                if (uv != null) { PadUV(); m.SetUVs(0, uv); }
+                if (uv1 != null) { PadUV1(v.Count); m.SetUVs(1, uv1); }
+                if (uv2 != null) { PadUV2(v.Count); m.SetUVs(2, uv2); }
+                m.SetTriangles(t, 0); m.RecalculateBounds();
                 return m;
             }
         }
@@ -1042,6 +1166,58 @@ namespace EvolutionReplay
         public float y0, y1;
         public Vector3 reach = Vector3.right;   // which way a directional part (leaf, root, runner) points, flat on the ground
         public bool IsPart => c != null;
+        // surface detail (EvoVertexLit _EVO_FOLIAGE): what each vertex is (MeshBuilder.Surface* kinds, 0: plain) and the
+        // way its grain runs (along a branch, log or twig); null: none / worked out from the mesh (Axes)
+        public byte[] mat;
+        public Vector3[] ax;
+        /// <summary>Per vertex (null: none): xyz the point it grows out of, w the share of the plant's growth at which it
+        /// starts to (MeshBuilder.uv2); for features that grow in as an L-tree grows (thorns, aerial roots).</summary>
+        public Vector4[] emerge;
+
+        /// <summary>Per vertex, the way the surface's grain runs: the longest direction of the connected piece it belongs to
+        /// (a log, a stub, each twig of a bundle: pieces are joined, not welded), laid flat on the surface.</summary>
+        public Vector3[] Axes()
+        {
+            if (ax != null) return ax;
+            // pieces: union-find over the triangles, with corners at the same spot counted as one (split normals)
+            var parent = new int[v.Length];
+            for (int i = 0; i < v.Length; i++) parent[i] = i;
+            int Find(int x) { while (parent[x] != x) x = parent[x] = parent[parent[x]]; return x; }
+            void Join(int a, int b) { a = Find(a); b = Find(b); if (a != b) parent[a] = b; }
+            for (int k = 0; k + 2 < t.Length; k += 3) { Join(t[k], t[k + 1]); Join(t[k], t[k + 2]); }
+            var same = new Dictionary<Vector3Int, int>();
+            for (int i = 0; i < v.Length; i++)
+            {
+                var key = new Vector3Int(Mathf.RoundToInt(v[i].x * 2000f), Mathf.RoundToInt(v[i].y * 2000f), Mathf.RoundToInt(v[i].z * 2000f));
+                if (same.TryGetValue(key, out int o)) Join(i, o); else same[key] = i;
+            }
+            // each piece's spread, and its longest direction (power iteration)
+            var sums = new Dictionary<int, (Vector3 s, int n)>();
+            for (int i = 0; i < v.Length; i++) { int r = Find(i); sums.TryGetValue(r, out var a); sums[r] = (a.s + v[i], a.n + 1); }
+            var cov = new Dictionary<int, float[]>();
+            for (int i = 0; i < v.Length; i++)
+            {
+                int r = Find(i); var (ss, nn) = sums[r]; var d = v[i] - ss / nn;
+                if (!cov.TryGetValue(r, out var c6)) cov[r] = c6 = new float[6];
+                c6[0] += d.x * d.x; c6[1] += d.x * d.y; c6[2] += d.x * d.z; c6[3] += d.y * d.y; c6[4] += d.y * d.z; c6[5] += d.z * d.z;
+            }
+            var lng = new Dictionary<int, Vector3>();
+            foreach (var kv in cov)
+            {
+                var c6 = kv.Value; var x = new Vector3(0.3f, 1f, 0.2f);
+                for (int it = 0; it < 16; it++)
+                    x = new Vector3(c6[0] * x.x + c6[1] * x.y + c6[2] * x.z, c6[1] * x.x + c6[3] * x.y + c6[4] * x.z, c6[2] * x.x + c6[4] * x.y + c6[5] * x.z).normalized;
+                lng[kv.Key] = x.sqrMagnitude > 0.5f ? x : Vector3.up;
+            }
+            ax = new Vector3[v.Length];
+            for (int i = 0; i < v.Length; i++)
+            {
+                var l = lng[Find(i)];
+                var d = l - n[i] * Vector3.Dot(l, n[i]);
+                ax[i] = d.sqrMagnitude > 1e-4f ? d.normalized : l;
+            }
+            return ax;
+        }
 
         public Prim Smooth() { smooth = true; return this; }
 

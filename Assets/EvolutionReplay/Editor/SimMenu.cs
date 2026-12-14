@@ -53,7 +53,7 @@ namespace EvolutionReplay.Editor
         ///   [-simSync 0|1] [-simSyncRate 0.25] [-simSyncDist 0.6]
         ///   [-simPreyNonKin 0|1] [-simMeatSmell 0] [-simMeatBreed 0] [-simMeatStore 0.25] [-simMeatValue 0.25]
         ///   [-simMating 1|0] [-simScavenge 1|0] [-simSite 1|0] (all on by default)
-        ///   [-simEtho 0] (ethogram every N ticks) [-simToxin 1|0] [-simToxinShare 0.3] [-simToxinOff 0] [-simToxinHarm 1] [-simLearn 1|0] [-simImitate 1|0] [-simLearnBase 1|0] [-simSeeDiet 0|1] [-simImitateOff 0] [-simLife 0] [-simLTrees 1|0] [-simOnlyTrees 1|0] -quit
+        ///   [-simEtho 0] (ethogram every N ticks) [-simToxin 1|0] [-simToxinShare 0.3] [-simToxinOff 0] [-simToxinHarm 1] [-simLearn 1|0] [-simImitate 1|0] [-simLearnBase 1|0] [-simSeeDiet 0|1] [-simImitateOff 0] [-simLife 0] [-simLTrees 1|0] [-simOnlyTrees 1|0] [-simFire 1|0] [-simFireEvery 1500] [-simVolcanoes 3] [-simEruptEvery 9000] -quit
         ///   or: -simBatchFile queue.txt -simOutRoot dir (one run per line: name args..., all in this one process)</summary>
         public static void RunBatch()
         {
@@ -104,6 +104,7 @@ namespace EvolutionReplay.Editor
                                       predators = 0.07, live = true, rampTicks = 60000, toxins = true, swimmers = 0,
                                       scavengers = double.Parse(Arg("-simScav", "0"), System.Globalization.CultureInfo.InvariantCulture),
                                       parallelInteract = Arg("-simParB", "1") == "1", mateEvery = int.Parse(Arg("-simMateEvery", "0")), eyes = Arg("-simEyes", "0") != "0", nbrSense = Arg("-simNbr", "1") == "1", founderBase = Arg("-simFounderBase", "1") == "1", halfSense = Arg("-simHalfSense", "1") == "1", waterAhead = Arg("-simWaterAhead", "1") == "1", alignConfuse = Arg("-simAlignConfuse", "1") == "1", fovea = Arg("-simEyes", "0") == "2",
+                                      fire = Arg("-simFire", "1") == "1", fireEvery = double.Parse(Arg("-simFireEvery", "1500"), System.Globalization.CultureInfo.InvariantCulture), volcanoes = int.Parse(Arg("-simVolcanoes", "3")),
                                       outDir = Arg("-simOut", Path.Combine(DefaultRunsDir, "prof_live")) };
             if (Directory.Exists(cfg.outDir)) Directory.Delete(cfg.outDir, true);
             double frameMs = double.Parse(Arg("-profFrameMs", "250"), System.Globalization.CultureInfo.InvariantCulture);
@@ -204,8 +205,11 @@ namespace EvolutionReplay.Editor
                 reviveBody = Arg("-simReviveBody", "1") == "1",
                 shapeMating = Arg("-simShapeMate", "1") == "1",
                 shapeWidth0 = double.Parse(Arg("-simShapeW", "2"), System.Globalization.CultureInfo.InvariantCulture),
+                crowdN = int.Parse(Arg("-simCrowdN", "1000")),
+                crowdMut = double.Parse(Arg("-simCrowdMut", "2"), System.Globalization.CultureInfo.InvariantCulture),
                 scavenge = Arg("-simScavenge", "1") == "1",
                 siteFidelity = Arg("-simSite", "1") == "1",
+                homeRange = double.Parse(Arg("-simRange", "45"), System.Globalization.CultureInfo.InvariantCulture),
                 preyNonKin = Arg("-simPreyNonKin", "1") == "1",
                 mimicImmune = Arg("-simMimicImmune", "0") == "1",
                 satiation = Arg("-simSatiation", "1") == "1",
@@ -231,6 +235,10 @@ namespace EvolutionReplay.Editor
                 learnFear = Arg("-simLearnFear", "1") == "1",
                 learnUpkeep = double.Parse(Arg("-simLearnUpkeep", "1"), System.Globalization.CultureInfo.InvariantCulture),
                 imitateOff = int.Parse(Arg("-simImitateOff", "0")),
+                fire = Arg("-simFire", "1") == "1",
+                fireEvery = double.Parse(Arg("-simFireEvery", "1500"), System.Globalization.CultureInfo.InvariantCulture),
+                volcanoes = int.Parse(Arg("-simVolcanoes", "3")),
+                eruptEvery = double.Parse(Arg("-simEruptEvery", "9000"), System.Globalization.CultureInfo.InvariantCulture),
             };
         }
     }

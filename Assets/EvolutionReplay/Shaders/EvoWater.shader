@@ -15,6 +15,10 @@ Shader "Evolution/Water"
         _Surf ("Surf strength", Range(0, 2)) = 1
         _SurfSize ("Water size for full surf", Range(1, 60)) = 14
         _Plankton ("Plankton glow", Range(0, 3)) = 1
+        _Absorb ("How quickly the water closes over the bed (per unit)", Range(0.05, 4)) = 0.45
+        _Bend ("Refraction", Range(0, 0.2)) = 0.04
+        _Ripple ("Ripples", Range(0, 1)) = 0.2
+        _Rim ("Foam rim where it meets things", Range(0, 0.5)) = 0.12
     }
 
     SubShader
@@ -52,6 +56,7 @@ Shader "Evolution/Water"
                 half4 _Foam;
                 half4 _GlowCol;
                 half _Surf, _SurfSize, _Plankton;
+                half _Absorb, _Bend, _Ripple, _Rim;
             CBUFFER_END
 
 
@@ -111,10 +116,8 @@ Shader "Evolution/Water"
 
             half4 frag(Varyings i) : SV_Target
             {
-                // low poly: one flat normal per triangle, from the screen-space derivatives of the waved surface
-                float3 n = normalize(cross(ddy(i.positionWS), ddx(i.positionWS)));
-                if (dot(n, i.normalWS) < 0) n = -n;               // face up (the local up on the planet)
-                n = normalize(lerp(n, normalize(i.normalWS), 0.15));
+                // smooth, softly rippling (the stylized CG look; it used to be one flat normal per triangle)
+                float3 n = EvoWaterRipple(i.positionWS, normalize(i.normalWS), _Time.y, _Ripple);
                 float3 viewDir = normalize(_WorldSpaceCameraPos - i.positionWS);
                 float big = _EvoPlanetR > 0 ? i.shore.w : 0;
                 // the distance from the shore, per pixel where the field is up (see ShoreSd), wandering a little
@@ -137,9 +140,14 @@ Shader "Evolution/Water"
                     float deep = smoothstep(1.0, 14.0, dS);
                     water = lerp(lerp(_Shallow.rgb, water, 0.5), _Deep.rgb * lerp(1.0, 0.8, big), deep);
                 }
-                half3 color = EvoWaterShade(water, pw, n, light, shadow, fres, 1) + EvoWaterGlint(n, viewDir, light, shadow);
-                half alpha = saturate(_Opacity + fres * 0.3);
+                // seen into: the bed through the shallows, closing over into the lit water as it deepens (it used to be a
+                // flat 78% see-through sheet, the same over a beach as over the deep)
+                EvoUnder under = EvoWaterUnder(i.positionCS, pw, n, _Bend);
+                half3 color = EvoWaterSeen(under, EvoWaterShade(water, pw, n, light, shadow, fres, 1), _Shallow.rgb, _Absorb, fres, light, shadow, _Time.y, up)
+                            + EvoWaterGlint(n, viewDir, light, shadow);
+                half alpha = 1;
                 half3 foamCol = EvoFoamColor(_Foam.rgb, up, light, shadow);
+                color = lerp(color, foamCol, EvoContactFoam(under, pw, _Time.y, _Rim) * 0.9);   // a rim round rocks, legs, the shore
 
                 // surf (sea and big lakes): foam lines rolling in to the beach, breaking up along the shore, and a band of
                 // white where the wash runs up the sand

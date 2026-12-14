@@ -56,8 +56,18 @@ half EvoFlex(inout float3 p, inout float3 n, half3 col)
     }
     return 0;
 }
+
+// The den studio's highlight for this part (EvoCreatures.partHi), packed in _EvoFlexB.z (free in every mode):
+// x the warm glow (the fraction), y the strain (the whole part, in hundredths)
+float2 EvoStudioHi()
+{
+    float z = UNITY_ACCESS_INSTANCED_PROP(EvoFlexProps, _EvoFlexB).z;
+    float s = floor(z);
+    return float2(saturate((z - s) / 0.99), s / 100.0);
+}
 #else
 half EvoFlex(inout float3 p, inout float3 n, half3 col) { return 0; }
+float2 EvoStudioHi() { return float2(0, 0); }
 #endif
 
 #endif

@@ -1,0 +1,221 @@
+# EvolutionReplay: the "stylized CG" look
+
+This doc turns the reference images in this folder into specific changes for our renderer. We take *qualities* from them: how light, colour and surface behave. We never copy characters, assets, logos or level art.
+
+Where we are now: smooth flat-green ground, sparse low-poly tufts sitting on top of it, faceted litter, flat fills. Where we're going: soft, rounded, lit-from-within shapes that sit *in* the world.
+
+---
+
+## 1. What the references have in common
+
+The "CGI feeling" isn't one effect. It comes from these seven habits together:
+
+1. **Gradients, not fills.** Every surface changes along its length. A grass blade is dark at the root, saturated in the middle and pale or yellow at the tip. A creature is darker underneath and lighter on top. Nothing is one flat colour.
+2. **Contact darkening.** Wherever two things meet (grass and soil, a stone and the ground, a leg and the body) there is a soft dark band. Without it, objects look pasted on.
+3. **Light passes through thin things.** Grass tips, ears, petals and fins glow warm when the sun is behind them. This is the strongest single cue in the Savage Planet shot.
+4. **Rim and sheen.** Silhouettes catch a thin bright edge, and long shapes (blades, tails, stems) carry a broad soft highlight along their length.
+5. **Smooth big shapes, fine small detail.** Forms are rounded, with no visible facets. The surface carries fine detail at a much smaller scale: skin mottling, bark fibres, soil grain. Detail is in the *texture*, not the *silhouette*.
+6. **Saturated colour with controlled value.** Colours are rich, but the brightness is planned. Foregrounds are darker and richer, and the eye goes to the brightest, warmest spot.
+7. **Layered depth.** Dark, detailed foreground; a mid-ground in full colour; a hazy, bright, lower-contrast background.
+
+---
+
+## 2. The references, one by one
+
+| Image | Take | Don't take |
+|---|---|---|
+| **Journey to the Savage Planet** (astronaut, pink eye-creatures) | **Main target for grass and ground.** Long, wide, curved blades in clumps; strong sun through the tips; dark roots; warm sandy dirt with clear gaps between grass patches; grass bunching around rocks and paths. | The astronaut, the creature designs, the canyon set. |
+| **Alien forest** (orange creatures, avocado pods) | Creature skin with fine mottling and soft subsurface; bark with deep fibre detail; glowing pods on trunks; coloured rim light; dense ground grass that takes its tone from the scene. | The pod trees, the specific creatures. |
+| **Starship Home plants** | Glossy, rounded plant forms; tips that glow (emissive gradient); soft pastel palette on a dark ground; chunky, readable silhouettes. | The specific plant designs. |
+| **Skylanders Imaginators** (key art) | Distant grass that turns into a soft, painterly field; strong night rim light; magical glow against a dark sky. | Characters, logo, the poster layout. |
+| **Spore** (cover) | Chunky, friendly creature proportions; big readable eyes; bright saturated daylight palette. | Characters, logo. |
+
+---
+
+## 3. Translation table
+
+| Quality | Our system | Change |
+|---|---|---|
+| Soft, wide, curved grass in clumps | `EvoGroundCover` protos (GrassLush/Meadow/Dry/Tussock) | New procedural ribbon-blade clumps (`EvoGrassMesh`), 7–12 blades, rounded normals. **Phase 1.** |
+| Root-to-tip gradient, backlit tips | `EvoVertexLit` + `EvoStyle.hlsl` | `_EVO_GRASS` path: root = ground × 0.55, tip lighter/yellower, view-toward-sun translucency, blade sheen. **Phase 1.** |
+| Grass ripples in wind | `_EVO_SWAY` block | Travelling world-space gust wave; bend about the root so blades keep their length. **Phase 1.** |
+| Grass colour ties into the scene | `EvoCanopy` | Canopy map becomes RGBA: RGB = average leaf colour of nearby trees. Grass leans toward it but **stays green** (hue clamped to a green band). **Phase 1.** |
+| Patches and dirt gaps, density by biome | `EvoGroundCover.Build` | Up to 3 clumps per cell, a patch-noise mask, density chosen by biome. **Phase 1.** |
+| Ground that belongs to the grass | `_EVO_GROUND` | Ground under grass = grass root colour; warm detailed dirt in the gaps; a darker ring at patch edges. **Phase 1.** |
+| Rounded litter that sits in the ground | `EvoGroundCover` litter protos | A/B test: smooth subdivided stones, round twigs, curled leaves, glossy mushrooms vs today's faceted set. **Phase 1, user picks.** |
+| Fine skin mottling, subsurface | `EvoSkin.hlsl`, VertexLit creature path | Later. |
+| Bark fibre, glowing pods, emissive tips | `EvoPlants` / Trees | Later. |
+| Layered depth, rim light, filmic grade | `EvoLighting` volume, `EvoStyle` rim | Later. Tonemapping is Neutral on purpose (ACES greyed the palette). Revisit with the new materials in place. |
+
+---
+
+## 4. Grass spec (Phase 1)
+
+**Clump mesh** (`Runtime/EvoGrassMesh.cs`)
+- 7–12 ribbon blades. Each is 5 segments × 2 verts, 0.05–0.09 m wide at the base and tapering to a point.
+- Quadratic arc and a slight twist. Clump height 0.35–0.9 m. About 150–200 tris.
+- 3 close variants, plus a far LOD of 4 blades × 2 segments, used beyond about 25 m.
+- Normals blended 60% toward the clump's outward/up direction, so a clump shades like a soft volume.
+- UV0.y = height along the blade (0 to 1), UV0.x = side (−1 to 1), vertex alpha = per-blade random.
+
+**Shading**
+- Gradient: root = ground × 0.55, then grass colour, then tip (hue +0.04 toward yellow, value × 1.25).
+- Translucency: warm glow at the tips when looking toward the sun, weighted by height.
+- Sheen: a broad, low highlight along the blade.
+- Per-instance hue/value jitter from a hash of the root position.
+- Far blend: past 60% of reach, blades fade toward the ground's grass colour.
+
+**Colour**
+- `grass = lerp(biomeGreen, treeAvg, 0.35 × saturate(canopy × 3))`
+- Then clamp hue into roughly 0.18–0.42 (HSV), with saturation capped.
+- Result: teal woods give blue-green grass; orange/red woods give olive/yellow-green grass; open ground keeps the biome green.
+
+**Density**
+
+| Ground | Clumps/cell | Patch coverage |
+|---|---|---|
+| Lush / wet / riverbank | 2–3 | ~90 % |
+| Meadow | 1–2 | ~60 % |
+| Dry / hot belt | 0–1 | ~30 % |
+| Under canopy | 1 | ~40 % |
+| Sand / rock / trail / grazed / nest | 0 | — |
+
+**Budget:** at most about 25k clumps drawn, and at most about +2 ms GPU at 1080p.
+
+---
+
+## 5. Later phases (parked)
+
+- **Creatures:** fine mottled skin detail (alien forest), subsurface glow on thin parts, stronger rim.
+- **Trees and plants:** bark fibre normal detail, emissive tips and pods (Starship Home), glossier rounded leaf masses.
+- **Lighting/post:** layered depth (darker foreground, hazier background), coloured rim at dusk and night, revisit tonemapping and grade.
+- **Distance:** painterly far-field grass (Skylanders): the ground shader paints grass-blade texture where the meshes end.
+
+---
+
+## 6. Reference: `contain_1200x630.jpg` (stylized dense-lawn shader)
+
+The grass target is now this image. It shows a stylized grass shader with object interaction (three panels: a sphere pushing the grass, its path, the trail it leaves). The look comes from these things:
+
+| Technique | What it does | Ours |
+|---|---|---|
+| **Carpet of thin single-triangle blades** | No soil shows. Gaps between blades read as deeper grass, not holes. | `EvoGrassMesh.Sheet`: one instance a ground cell holding 9–16 tufts of 11–24 one-triangle blades (see section 7). Coverage is close to full on temperate ground. |
+| **Ground normals** | Every blade is lit like the ground under it, so the field is evenly lit with no per-blade flicker. This is most of the "soft" feel. | `upNormal = 1` in the mesh; the shader lights with the terrain up. |
+| **Colour from height, not light** | A dark olive root, a yellow-green middle and a pale lime tip. The ramp does the AO and the depth. | Root/tip ramp in `EvoGrass.shader`; low wrap contrast, little rim and translucency. |
+| **One narrow hue** | Yellow-green (hue about 0.2–0.25). Variety comes from big soft light and dark blotches, not per-blade randomness. | Base colours moved to yellow-green; the large-scale drift noise is strengthened, per-clump jitter is reduced. |
+| **Tufty silhouettes** | Blades grow in spiky tufts, so the horizon edge is jagged. | Blades in tufts, varied heights. |
+| **Interaction** | Blades bend away from a moving sphere and stay flattened along its path. | Live push: grass leans away from creatures near the camera (`_EvoGrassPushers`). A persistent trail (a render-texture history) is parked for later. |
+| **Soil = root colour** | Where you'd glimpse the ground, it matches the roots. | The ground under grass patches uses the grass root colour. |
+
+### Sheets of tufts
+
+The reference lays its lawn as **sheets**: one mesh holds many tufts and is placed as a single object. Ours does the same:
+
+- One sheet a ground cell (about 0.9 m). Lush has 16 tufts of 20–24 blades, meadow 14 of 18–22, dry 9 of 11–13.
+- The tufts are laid by best-candidate sampling, so the far mesh (the first 6–9 tufts, 4–5 broad blades each) covers the same disk.
+- The shader thins the sheet to the grass patches. Each vertex carries its tuft's centre (uv1). The patch noise is read there, and tufts outside a patch shrink to nothing.
+- The patch threshold rides in the sheet's Y scale. The trees' share comes from the canopy map, as on the ground.
+- Result: patch edges are soft at the tuft scale, and draw calls drop. About 3.8k grass instances in view against about 14k for separate clumps, with roughly twice the blades.
+
+## 7. Reference: `69fb2e392370c.jpeg` (forest-edge lawn, visual reference)
+
+Taken for its look only; the "disabled/enabled" label is not the point. What makes it read:
+
+| What you see | Ours |
+|---|---|
+| **Sun-dappled grass.** Bright lime pools in the sun right beside deep, cool blue-green grass in tree shadow. The shadow colour is saturated, not grey. | The grass receives shadows. Next: shade the grass toward a cool deep green in shadow (not just darker), and check that tree shadows reach the lawn. |
+| **Grass melts into the dirt.** Where it thins onto soil the blades turn tan and sparse, so grass and ground read as one painted surface (the right panel). | `_TerrainBlend`: toward a patch's edge the tufts take the ground's dirt colour (`dirtC`). The patch mask is shared, so no colour map is needed. |
+| **Wildflowers in drifts.** Dense clusters of tiny white daisies, with red dots and purple spikes, scattered through the grass. | Our flowers are sparse and chunky. Parked: small flower clusters (white-dominant) in the CG style, placed in drifts by noise. |
+| **Soft blue-grey rocks.** Low-poly, half sunk, with grass growing up round their feet. | Part of the litter A/B (smooth vs faceted). |
+| **Haze between the trunks.** A blue-green depth haze. | Lighting/post phase (parked). |
+
+---
+
+## 8. Tree leaves: painterly leaf cards (2026-12-08)
+
+References: `1rdxrglzqdn61.gif` (a painted stylized tree) and `alex-akins-shaderdemo-trees.jpg`. In both, each crown is a few big soft balls that shade like spheres: bright on top, deep and cool underneath. Each ball has a leafy, feathery outline made of many overlapping leaves, and you never see the ball's geometry.
+
+How we draw it:
+- **`MeshBuilder.AddLeafCards`:** every leafy crown piece (`Crown_Round`/`Lobe`/`Flat`, the L-tree crown blobs, the `Bush_*` bodies) is filled with 64–110 small cards. They crowd toward the surface of the piece's ellipsoid, and each takes the ellipsoid's normal, so the piece lights as one ball. Cards are 1.4× the leaf colour, lighter toward the top. The piece itself stays inside at 0.78 scale and 0.7 colour, filling gaps with shade.
+- **`EvoVertexLit` `_EVO_FOLIAGE`:**
+  - Each card turns to face the camera (the sun in the shadow pass), rotated by its random and rustling slightly.
+  - The fragment cuts it into a fan of almond leaves, each with its own shade. The leaf edges are soft under MSAA (`AlphaToMask`).
+  - Leaves glow yellow-green when the sun is behind them (`_LeafTrans`), strongest at the card edges. The side away from the sun turns cool blue-green (`_LeafCool`).
+  - Depth, DepthNormals and the shadow pass cut the same shapes, so shadows are leafy too.
+- **Data:** uv0 = corner xy, size z (0: not a card), random w. The crown core is marked with x 0.3.
+
+Conifer tiers get cards spread over their cone (`AddLeafCards(..., cone: true)`). Needle-shaped cards are still to come. Cactus and pad plants keep their smooth shapes.
+
+## 9. Bark, wood, rock, moss and litter: surface detail (2026-12-08)
+
+The leaf cards made the crowns rich, which left the trunks, logs and ground litter looking like plain clay. Plants and ground cover now carry a surface kind and a grain direction per vertex, in uv1 (`MeshBuilder.SurfaceData`).
+- **Parts:** the kind comes from the part's material role (Bark/Twig → bark, Wood, Rock, Litter, Moss, Straw, Earth). The grain is each connected piece's longest direction.
+- **Other wood:** L-tree tubes give their own tube direction. Bark pieces in `EvoPlants` default to bark, with the grain along the piece.
+
+The `_EVO_FOLIAGE` path in `EvoVertexLit` draws, in metres and in the plant's own frame:
+- **Bark:** long grooves along the grain (a contour of noise stretched about 20× along it) between slightly raised plates, with relief. Patchy moss (`_MossCol`, the moss caps' yellow-green) grows on top of branches and logs and round the foot of upright trunks.
+- **Straw:** the same fibres, finer.
+- **Cut wood:** fine grain.
+- **Rock and earth:** soft mottling, a fine grain with relief, and the odd dark fleck.
+- **Fallen leaves:** browning blotches.
+- **Moss:** a velvet fuzz with a soft sheen.
+
+The fine detail fades as a pixel grows past it, so it doesn't shimmer in the distance.
+
+## 10. Water: seen-into toon water (2026-12-08)
+
+The sea, lakes and rivers (`EvoWater.shader` and `EvoRiver.shader`) now look *into* the water instead of laying a flat tint over it. The shared code lives in `EvoWaterStyle.hlsl`. It uses URP's depth texture and opaque texture, which are both on in `PC_RPAsset`.
+
+**`EvoWaterUnder`** reads the scene depth under each water pixel and gets two things from it:
+- **thickness:** how far the view travels through the water;
+- **the bed:** the scene colour, refracted by the ripple normal (`_Bend`). The bend is skipped where it would pull something in front of the water into it.
+
+If the depth texture shows something *in front of* a visible water pixel, the depth and colour buffers disagree. That pixel is treated as deep water ("blind"). Without this, pale rectangles appeared on the sea.
+
+**`EvoWaterSeen`** builds the colour:
+- The bed is tinted toward `_Shallow` as it sinks. Caustics play over it where the sun reaches it.
+- The bed then fades into the lit water body by `1 - exp(-depth × _Absorb)`.
+- That opacity is capped at 0.82, so the bed always shows a little. This is the toon "clear shallow water" read. Fresnel adds up to 0.55 at grazing angles.
+- At full opacity the low camera angles turned into flat teal slabs.
+
+**Other surface terms:**
+- **Ripples:** `EvoWaterRipple` gives a soft procedural normal (`_Ripple`). It replaces the faceted normals.
+- **Contact foam:** `EvoContactFoam` draws a crisp, wobbling rim (`_Rim`) wherever the water touches anything: banks, stones, legs.
+
+**Defaults:**
+
+| Property | Sea/lake | River |
+|---|---|---|
+| `_Absorb` | 0.45 | 0.55 |
+| `_Bend` | 0.04 | 0.04 |
+| `_Ripple` | 0.2 | 0.16 |
+| `_Rim` | 0.12 | 0.1 |
+
+The existing toon streaks, shore lines and glints are kept on top.
+
+## 11. Creatures: CG skin (2026-12-08)
+
+References: the alien-forest creatures (mottled orange skin with purple and teal patches, a dark body with white spots), the Savage Planet eye-creatures and Spore. The shapes stay chunky and cartoon-like; the surfaces become rich and "CG". The one shape change is the eyes: bigger (`ToonEye` 1.4), bulging out of the socket (sunk 0.22 of their radius, not 0.42), with a lighter lid and a clear ring of white round a smaller iris.
+
+**Data per vertex** (`CreatureMesher.ShadeJob`, uploaded in `CreatureForge.Poll`):
+- **UV2:** x is cavity, a soft crease darkening from the body's own SDF. It steps out along the normal (`CreatureForge.cavitySteps`, 5 by default, 0 to turn it off), and counts the neighbour group too. y is the part's spec. z is its pattern.
+- **UV3:** the body's spot colour (sRGB) and spot amount. The spots are painted per pixel now, not baked into the vertex colour.
+- Bodies without this data (prepared meshes) keep the old look.
+
+**Surface kinds**, from the pattern and the spec:
+
+| Kind | How it's chosen | Lighting |
+|---|---|---|
+| Skin | spotted, striped and plain soft parts | Warm subsurface glow (the skin's own hue at the terminator). Wet skin is glossier. Light passes through the silhouette when the sun is behind. |
+| Eye | eye pattern | Wet glass: tight highlight, no wrap, a sky window reflected high in it (always a sparkle). |
+| Hard | shell, or a plain part with spec ≥ about 0.55 (teeth, horn, claws, hooves) | Shiny and crisp, no subsurface. |
+| Thin | membranes, leaves (fins, frills) | Glows warm when lit from behind. |
+
+**Skin detail** (`EvoSkin.hlsl`):
+- **`EvoMottle`:** big soft washes of a third tone (lighter, hue-turned), plus a motif in the spot colour chosen by the lineage variant: blotches with darker rims and freckles, rosettes, or pale speckle on a deeper body.
+- **`EvoPoreH`:** fine pits and bumps on bare skin; less under fur and feathers.
+- Creases are darker and warmer. Pastel skins get a saturation lift; vivid ones don't.
+- All detail fades with the pixel's footprint.
+
+**Knobs** (creature material, `EvoReplayDirector`): `_ChromaCap` 0.7, `_SkinDetail` 1, `_SkinScale` 0.9, `_Rim` 0.35, `_MottleK`, `_PoreK`, `_CavityK`, `_EyeGloss`, `_Transmit`, `_SkinSss`.
+**Debug:** `EvoIdleShots -evoCgDebug 1|2|3` shows cavity, surface kind, or spot colour.

@@ -30,18 +30,20 @@ namespace EvolutionReplay
         {
             StoryEvent.Pack => 10f, StoryEvent.Ambush => 9f, StoryEvent.Ink => 7f, StoryEvent.Confused => 6f,
             StoryEvent.Litter => 5f, StoryEvent.Alarm => 4f, StoryEvent.Raid => 8f, StoryEvent.Hatch => 5f,
-            StoryEvent.PlantFrontier => 4f, StoryEvent.RiverSeed => 3f, StoryEvent.FarSeed => 3f, StoryEvent.PlantForm => 12f, _ => 1.5f,
+            StoryEvent.PlantFrontier => 4f, StoryEvent.RiverSeed => 3f, StoryEvent.FarSeed => 3f, StoryEvent.PlantForm => 12f,
+            StoryEvent.Wildfire => 9f, StoryEvent.Eruption => 14f, _ => 1.5f,
         };
 
         static float Lead(int type) => type switch
         {
             StoryEvent.Litter => 25f, StoryEvent.Alarm => 50f, StoryEvent.Hatch => 30f, StoryEvent.Raid => 60f, StoryEvent.Ink => 90f, StoryEvent.Confused => 90f,
-            StoryEvent.PlantFrontier => 20f, StoryEvent.RiverSeed => 20f, StoryEvent.FarSeed => 20f, StoryEvent.PlantForm => 20f, _ => 140f,
+            StoryEvent.PlantFrontier => 20f, StoryEvent.RiverSeed => 20f, StoryEvent.FarSeed => 20f, StoryEvent.PlantForm => 20f,
+            StoryEvent.Wildfire => 20f, StoryEvent.Eruption => 30f, _ => 140f,
         };
 
         /// <summary>Who the camera follows: the hunter for kills, the one that got away for escapes,
         /// the caller or the parent otherwise.</summary>
-        static int Subject(in StoryEvent e) => e.IsPlant ? -1 : e.type == StoryEvent.Kill || e.type == StoryEvent.Pack || e.type == StoryEvent.Ambush ? e.b : e.a;
+        static int Subject(in StoryEvent e) => e.IsPlace ? -1 : e.type == StoryEvent.Kill || e.type == StoryEvent.Pack || e.type == StoryEvent.Ambush ? e.b : e.a;
 
         public void Start() { active = Available; haveCur = false; caption = null; }
         public void Stop() { active = false; haveCur = false; caption = null; }
@@ -59,6 +61,8 @@ namespace EvolutionReplay
         string Caption(in StoryEvent e, out string sub)
         {
             sub = $"day {e.tick / 600:N0}";
+            if (e.type == StoryEvent.Wildfire) { sub = $"wildfire · {e.extra:N0} patches burning · " + sub; return "Lightning sets the land alight: a wildfire spreads"; }
+            if (e.type == StoryEvent.Eruption) { sub = $"eruption · {e.extra} lava flows · " + sub; return "A volcano erupts, and lava runs down its slopes"; }
             if (e.IsPlant)
             {
                 string kind = "plant";
@@ -131,6 +135,8 @@ namespace EvolutionReplay
             else rig.LookAt(cur.x, cur.y, 10f + (float)rng.NextDouble() * 6f);
             rig.distance = 9f + (float)rng.NextDouble() * 5f;
             rig.pitch = 16f + (float)rng.NextDouble() * 14f;
+            if (cur.type == StoryEvent.Eruption) { rig.distance = 45f + (float)rng.NextDouble() * 15f; rig.pitch = 14f + (float)rng.NextDouble() * 8f; }   // the whole mountain
+            else if (cur.type == StoryEvent.Wildfire) { rig.distance = 18f + (float)rng.NextDouble() * 8f; rig.pitch = 22f + (float)rng.NextDouble() * 10f; }   // the fire front
             rig.yaw = (float)rng.NextDouble() * 360f;
             shotYawSpeed = ((float)rng.NextDouble() < 0.5f ? -1f : 1f) * (4f + 4f * (float)rng.NextDouble());
             return true;
@@ -153,7 +159,7 @@ namespace EvolutionReplay
             float target = rel > -Lead(cur.type) * 0.6f && rel < 110f ? 1f : 0f;
             captionAlpha = Mathf.MoveTowards(captionAlpha, target, dt * 2f);
             // the subject has gone (died off-camera, or never showed up): move on
-            bool seen = cur.IsPlant;                                       // plant shots have no animal to lose
+            bool seen = cur.IsPlace;                                       // plant and fire shots have no animal to lose
             if (!seen) foreach (var a in animals) if (a.id == rig.followId) { seen = true; break; }
             followMissing = seen ? 0 : followMissing + 1;
             if (rel > 140f || (followMissing > 30 && rel < 0f) || (followMissing > 30 && rel > 60f)) { haveCur = false; captionAlpha = 0f; }

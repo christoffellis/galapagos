@@ -11,11 +11,14 @@ namespace EvolutionReplay.Editor
     /// ambushes, kills, hatchings, nest raids. Each is framed where and just before it happened, so the behaviour is on screen.
     /// Needs a run recorded with replay (-simReplay > 0) and graphics (no -nographics).
     /// Unity.exe -batchmode -projectPath ... -executeMethod EvolutionReplay.Editor.EvoStoryShots.Run
-    ///   -evoRun "D:\...\run" -evoOut "D:\...\shots" [-evoPer 2] [-evoW 1600] [-evoH 900] [-evoAfter 5000] [-evoDist 16]</summary>
+    ///   -evoRun "D:\...\run" -evoOut "D:\...\shots" [-evoPer 2] [-evoW 1600] [-evoH 900] [-evoAfter 5000] [-evoDist 16] [-evoKinds wildfire,eruption]</summary>
     public static class EvoStoryShots
     {
         static readonly Dictionary<int, string> Kinds = new Dictionary<int, string>
-        { { 8, "pack_hunt" }, { 6, "alarm_call" }, { 7, "crowd_foils_attack" }, { 9, "ambush" }, { 4, "kill" }, { 15, "hatching" }, { 16, "nest_raid" }, { 10, "litter" } };
+        { { 8, "pack_hunt" }, { 6, "alarm_call" }, { 7, "crowd_foils_attack" }, { 9, "ambush" }, { 4, "kill" }, { 15, "hatching" }, { 16, "nest_raid" }, { 10, "litter" },
+          { 17, "wildfire" }, { 18, "eruption" } };
+        /// <summary>Camera distance for kinds that need more of the land in view (fire fronts, a volcano and its flows).</summary>
+        static float DistFor(int kind, float dist) => kind == 18 ? 70f : kind == 17 ? 30f : dist;
 
         public static void Run()
         {
@@ -27,6 +30,8 @@ namespace EvolutionReplay.Editor
                 int w = int.Parse(EvoReplaySetup.Arg("-evoW") ?? "1600"), h = int.Parse(EvoReplaySetup.Arg("-evoH") ?? "900");
                 int after = int.Parse(EvoReplaySetup.Arg("-evoAfter") ?? "5000");
                 float dist = float.Parse(EvoReplaySetup.Arg("-evoDist") ?? "16", System.Globalization.CultureInfo.InvariantCulture);   // camera distance
+                var kindsArg = EvoReplaySetup.Arg("-evoKinds");                                  // e.g. wildfire,eruption (default: all)
+                var only = kindsArg != null ? new HashSet<string>(kindsArg.Split(',')) : null;
                 Directory.CreateDirectory(outDir);
                 foreach (var f in Directory.GetFiles(outDir, "*.png")) File.Delete(f);
 
@@ -36,19 +41,20 @@ namespace EvolutionReplay.Editor
                 for (int o = 0; o + 32 <= raw.Length; o += 32)
                 {
                     int t = BitConverter.ToInt32(raw, o), ty = BitConverter.ToInt32(raw, o + 4);
-                    if (t < after || !Kinds.ContainsKey(ty)) continue;
+                    if (t < after || !Kinds.ContainsKey(ty) || (only != null && !only.Contains(Kinds[ty]))) continue;
+                    if (ty == 18) t += 150;                 // an eruption's moment is its start: let the lava run a while
                     var p = new Vector3(BitConverter.ToSingle(raw, o + 16), BitConverter.ToSingle(raw, o + 20), BitConverter.ToSingle(raw, o + 24));
                     if (!byKind.TryGetValue(ty, out var l)) byKind[ty] = l = new List<(int, Vector3)>();
                     l.Add((t, p));
                 }
-                var shots = new List<(string name, int t, Vector3 p)>();
+                var shots = new List<(string name, int t, Vector3 p, float dist)>();
                 foreach (var kv in byKind)
                 {
                     var l = kv.Value;
                     for (int k = 0; k < per && k < l.Count; k++)
                     {
                         var e = l[(int)((k + 0.5) / per * l.Count)];
-                        shots.Add(($"{Kinds[kv.Key]}_{k}", e.t, e.p));
+                        shots.Add(($"{Kinds[kv.Key]}_{k}", e.t, e.p, DistFor(kv.Key, dist)));
                     }
                     Debug.Log($"[StoryShots] {Kinds[kv.Key]}: {l.Count} moments");
                 }
@@ -71,9 +77,9 @@ namespace EvolutionReplay.Editor
                 {
                     var target = EvoPlanet.ToUnity(s.p);
                     d.tick = Mathf.Max(0, s.t - 14);
-                    d.rig.LookAt(target, dist);
+                    d.rig.LookAt(target, s.dist);
                     d.rig.pitch = 32f; d.rig.yaw = 35f + 50f * (n % 4);
-                    for (int i = 0; i < 12; i++) { d.tick += 1; d.rig.LookAt(target, dist); d.Step(1f / 30f, 1f, false, i == 11); }
+                    for (int i = 0; i < 12; i++) { d.tick += 1; d.rig.LookAt(target, s.dist); d.Step(1f / 30f, 1f, false, i == 11); }
                     var req = new RenderPipeline.StandardRequest { destination = rt };
                     if (RenderPipeline.SupportsRenderRequest(cam, req)) RenderPipeline.SubmitRenderRequest(cam, req);
                     else cam.Render();
