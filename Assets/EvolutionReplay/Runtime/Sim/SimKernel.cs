@@ -258,6 +258,23 @@ namespace EvolutionReplay.Sim
         }
         /// <summary>A fixed die per pair (0..1, the same both ways and every tick), so whether two animals take to each
         /// other is settled once: retrying every tick can't wear a mismatch down.</summary>
+        /// <summary>The form genes' dice (SimTables.FORM): a hash of the run, a key (a newborn's id, a clutch), the gene and
+        /// a draw number. Not the shared stream: the form genes are neutral, so they must not move anyone else's dice
+        /// (adding them changed no run's results).</summary>
+        double FormDie(ulong key, int q, int draw)
+        {
+            unchecked
+            {
+                ulong h = prSeed ^ key * 0xD6E8FEB86659FD93UL ^ (ulong)(q * 4 + draw + 1) * 0x9E3779B97F4A7C15UL;
+                h ^= h >> 32; h *= 0xD6E8FEB86659FD93UL; h ^= h >> 32; h *= 0xD6E8FEB86659FD93UL; h ^= h >> 32;
+                return (h >> 11) * (1.0 / 9007199254740992.0);
+            }
+        }
+        double FormNormal(ulong key, int q) => math.sqrt(-2.0 * math.log(math.max(1e-12, FormDie(key, q, 2)))) * math.cos(6.283185307179586 * FormDie(key, q, 3));
+        // a form gene's step when it mutates (x its range): faster than the body genes (MUT_BODY) so that, neutral and
+        // unselected, a lineage's look still drifts visibly apart over a game (~0.3-0.5 of the range by 50k ticks)
+        const double FORM_MUT = 0.1;     // (x the range: 10%, so a lineage drifts visibly; neutral, so free)
+
         static double PairDie(long a, long b)
         {
             unchecked
@@ -312,7 +329,7 @@ namespace EvolutionReplay.Sim
         // what animals other than the player have eaten from each store since it was made (the quests: your kind eats)
         [NativeDisableParallelForRestriction] public NativeArray<double> storeEaten;
         public double storeKeep;                 // per tick: 0.5 ^ (1 / STORE_HALF) (set by the driver: no pow in a struct default)
-        const double SCENT_ANT = 20.0, ROT_START = 300.0, ROT_SPAN = 600.0, ROT_LOSS = 0.5, ROT_TOX = 2.0, ROT_TOL = 0.6;
+        const double SCENT_ANT = 20.0, ROT_START = 300.0, ROT_SPAN = 600.0, ROT_LOSS = 0.5, ROT_TOX = 2.0, ROT_TOL = SimTables.POISON_FROM;
         [NativeDisableParallelForRestriction] public NativeArray<float> mateBrain;   // brains are stored as float (memory: MAXN slots x 928 weights)
         [NativeDisableParallelForRestriction] public NativeArray<long> mateWait, cborn;
         // [0] breedings with a mate, [1] breedings alone, [2] rotten meat eaten (rot > 0.5), [3] of it by the toxin tolerant
@@ -325,6 +342,7 @@ namespace EvolutionReplay.Sim
         // form on their own.
         public bool siteFid;
         public double homeRange;      // SimConfig.homeRange: leash to the site (0 = roam free)
+        public double mateSite;       // SimConfig.mateSite: mates' sites must be within this (0 = off)
         const double SITE_W = 0.5;
         [NativeDisableParallelForRestriction] public NativeArray<double> site;
         const double LIVE_GROWN = 0.35;      // birthChoice: how grown a live-born young is (hatchlings: HatchGrown)
@@ -371,6 +389,16 @@ namespace EvolutionReplay.Sim
         /// <summary>Per plant: how high its fruit hangs (planet units), which an animal must reach (FoodEff). Its height
         /// for the old plants; for an L-system tree, the lower quartile of its fruit (TreeForest.Grown.FruitReach).</summary>
         [NativeDisableParallelForRestriction] public NativeArray<double> bfh;
+        /// <summary>Per plant: how hard its fruit is to open, 0..1 (an L-tree's woody fruit, TreeForest.Grown.FruitHard; an
+        /// old nut tree 1). Matters with niches (FoodEff).</summary>
+        [NativeDisableParallelForRestriction] public NativeArray<double> bhard;
+        /// <summary>Per plant, 3 each: the leaves an animal can browse now, the most it holds (its foliage, by its size and
+        /// how grown it is: SimRun.LeafOf), and how high they hang (planet units). See LEAF_*.</summary>
+        [NativeDisableParallelForRestriction] public NativeArray<double> bleaf;
+        /// <summary>Grass per water cell (NWW grid), 3 each: the stock when last touched, the tick it was (-1: never; it
+        /// regrows lazily, on read, as the plankton does), and what the cell holds grown (its climate, less under trees:
+        /// SimRun.GrassCaps). See GRASS_*.</summary>
+        [NativeDisableParallelForRestriction] public NativeArray<double> grass;
         [NativeDisableParallelForRestriction] public NativeArray<long> age, ids, parent, bkind, unlock_mask, next_id, ev_buf, kills,
             grid_head, grid_next, bgrid_head, bgrid_next, car_next, cgrid_head, cgrid_next, dead_tick, jump_cd, hop, ink_cd,
             blind, ink_flash, still, bfallow, soc, glob, acell, buid, gut;
@@ -453,8 +481,15 @@ namespace EvolutionReplay.Sim
         // sees, its r, g, b (each 2c - 1; 0 when none). No colour is special: what violet fruit or a red stranger means is
         // for the brain to learn (SimKernel.Teach, SimRun.Imitation) or evolve. It works the same for food, for prey and for
         // hunters, and it makes mimicry possible (looking like something that bites or poisons).
-        // skinBite (SimConfig): scale on the poison a biter takes from its prey's poison_skin (1.2 x poison_skin a bite; 0 = off, an experiment)
+        // skinBite (SimConfig): scale on the poison a biter takes from its prey's skin toxin (SKIN_BITE x SimTables.SkinToxin a
+        // bite; 0 = off, an experiment). Was 1.2 x poison_skin, so every toxin-tolerant grazer poisoned its hunters.
         public double skinBite;
+        const double SKIN_BITE = 4.0;
+        // leaf colour and the light (LeafLight): leafFit is LeafLight.Table for the run's star and air; a plant grows
+        // (1 - leafSel x (1 - fitness of its leaf_hue)) as fast (leafSel 0: leaf colour neutral)
+        public NativeArray<double> leafFit; public double leafSel;
+        // the air (AirEffects): oxygen against Earth's (animal upkeep) and CO2's effect on plant growth; 1 and 1 for Earth's air
+        public double o2Rel, co2Grow;
         public bool toxOn; public double toxHarm;    // toxHarm 0: the warning hue and cue stay, the poison goes (a control)
         public const int PG_TX = SimTables.PG_TX;
         public const double TOX_PLANT = 2.5, TOX_WARN = SimTables.TOX_HUE;
@@ -569,8 +604,18 @@ namespace EvolutionReplay.Sim
         // ---------------------------------------------------------------- helpers
         /// <summary>Fruit an animal can't reach still falls: a share of it, eaten off the ground by anyone.</summary>
         const double WINDFALL = 0.35;
+        // food niches (SimConfig.niches): less windfall and a steeper cost for reaching down to low fruit, so a reach suits
+        // either low or high fruit; thorny plants and hard fruit are richer (x 1 + NICHE_RICH x how thorny / hard) for an
+        // animal that can get at them, poorer for one that can't
+        public bool niches;
+        const double WINDFALL_N = 0.25, OVER_REACH = 0.5, OVER_REACH_N = 1.0, NICHE_RICH = 0.6, THORN_BAR = 0.9, HARD_BAR = 0.85;
 
-        double FoodEff(long kind, double reach, int gi, bool fly, double h, double thorns)
+        /// <summary>How well animal i gets past thorns (0..1): a shell or a trunk.</summary>
+        double ThornGuard(int gi) => math.min(1.0, 0.8 * genes[gi + 15] + 0.7 * genes[gi + 19]);
+        /// <summary>How well animal i opens hard fruit (0..1): handling (grip), horns, blunt (crushing) tips.</summary>
+        double Cracking(int gi) { int si = gi / NG * NS; return math.min(1.0, stats[si + 32] + 0.5 * genes[gi + 10] + 2.0 * stats[si + 30]); }
+
+        double FoodEff(long kind, double reach, int gi, bool fly, double h, double thorns, double hard)
         {
             double e;
             if (fly)
@@ -581,12 +626,71 @@ namespace EvolutionReplay.Sim
             else
             {
                 e = math.min(1.0, math.max(0.0, 1.0 + (reach - 0.75 * h) * 3.0));
-                e /= 1.0 + 0.5 * math.max(0.0, reach - 1.2 - 1.5 * math.max(0.0, h - 0.6));
-                e = math.max(e, WINDFALL);                  // windfall under it
+                e /= 1.0 + (niches ? OVER_REACH_N : OVER_REACH) * math.max(0.0, reach - 1.2 - 1.5 * math.max(0.0, h - 0.6));
+                e = math.max(e, niches ? WINDFALL_N : WINDFALL);     // windfall under it
             }
-            if (kind == K_NUT) e *= 0.25 + 0.75 * math.min(1.0, stats[gi / NG * NS + 32] + 0.5 * genes[gi + 10]);
-            if (thorns > 0.0) e *= 1.0 - 0.7 * thorns * (1.0 - math.min(1.0, 0.8 * genes[gi + 15] + 0.7 * genes[gi + 19]));
+            if (!niches)
+            {
+                if (kind == K_NUT) e *= 0.25 + 0.75 * math.min(1.0, stats[gi / NG * NS + 32] + 0.5 * genes[gi + 10]);
+                if (thorns > 0.0) e *= 1.0 - 0.7 * thorns * (1.0 - ThornGuard(gi));
+                return e;
+            }
+            if (hard > 0.0) e *= (1.0 + NICHE_RICH * hard) * (1.0 - HARD_BAR * hard * (1.0 - Cracking(gi)));
+            if (thorns > 0.0) e *= (1.0 + NICHE_RICH * thorns) * (1.0 - THORN_BAR * thorns * (1.0 - ThornGuard(gi)));
             return e;
+        }
+
+        // ---- what plant eaters eat (the gut gene, SimTables.G_GUT): grass on the ground (grazers), leaves on bushes and trees
+        // (browsers), fruit on the few plants that bear it (frugivores). Each food has a fibre content and each gut is made
+        // for one: GutEff is 1 for a perfect match, GUT_SPEC less per unit of mismatch, never below DIGEST_MIN.
+        const double FIBRE_FRUIT = 0.0, FIBRE_LEAF = 0.5, FIBRE_GRASS = 1.0, GUT_SPEC = 1.4, DIGEST_MIN = 0.12;
+        // leaves: worth LEAF_VAL of fruit's energy a bite; a grown plant of a bush's foliage holds LEAF_MAX (SimRun.LeafOf)
+        // and grows them back as fast as a plant of the same growth grew fruit. A browsed plant bears less fruit.
+        public const double LEAF_MAX = 6.0;
+        const double LEAF_VAL = 0.5, LEAF_GROW = 0.0156;
+        // grass: a cell (~2 units across) holds up to GRASS_FULL where the climate suits it (SimRun.GrassCaps) and grows back
+        // GRASS_REGROW of the gap a tick (~1,000 ticks to recover). Worth GRASS_VAL of fruit's energy a bite; a grazer crops
+        // GRASS_BITE x its bite a tick from where it stands. Tall animals (reach past GRAZE_TALL) crop less: a long neck is
+        // for browse. GRASS_SENSE: how much a patch of grass seen counts as food, against a plant's fruit or leaves.
+        public const double GRASS_FULL = 1.5;
+        const double GRASS_REGROW = 1.0 / 1000, GRASS_VAL = 0.4, GRASS_BITE = 0.6, GRAZE_TALL = 1.1, GRASS_SENSE = 4.0;
+        public const long ACT_GRAZE = 5;
+
+        /// <summary>How much of a food with this fibre animal i's gut gets (DIGEST_MIN..1).</summary>
+        double GutEff(int gi, double fibre) => math.max(DIGEST_MIN, 1.0 - GUT_SPEC * math.abs(genes[gi + SimTables.G_GUT] - fibre));
+        /// <summary>How well a body crops grass (0..1): fliers can't, a tall reach less.</summary>
+        static double GrazeEff(double reach, bool fly) => fly ? 0.0 : 1.0 / (1.0 + math.max(0.0, reach - GRAZE_TALL));
+        /// <summary>How well animal i gets at leaves hanging at h (0..1): reach as for fruit, but nothing falls; thorns guard
+        /// leaves from all but a guarded browser.</summary>
+        double BrowseEff(double reach, int gi, bool fly, double h, double thorns)
+        {
+            double e;
+            if (fly) { if (h < 1.3) return 0.0; e = 0.7; }
+            else
+            {
+                e = math.saturate(1.0 + (reach - 0.75 * h) * 3.0);
+                e /= 1.0 + OVER_REACH * math.max(0.0, reach - 1.2 - 1.5 * math.max(0.0, h - 0.6));
+            }
+            if (thorns > 0.0) e *= 1.0 - 0.85 * thorns * (1.0 - ThornGuard(gi));
+            return e;
+        }
+        /// <summary>Fleshy fruit (SimTables.Fleshy): 0 for a dry-seeded plant, 1 for a full fruit bearer.</summary>
+        static double Flesh(double sugar) => math.saturate((sugar - SimTables.FLESH_FROM) / SimTables.FLESH_SPAN);
+        /// <summary>Plant bi's worth to animal i as food it sees (fruit units): the better of its fruit and its leaves.</summary>
+        double PlantFood(int bi, int gi, double diet, double reach, bool fly)
+        {
+            double th = bpg[bi * NPG + PG_TH];
+            double f = berries[bi] > 0.0 ? berries[bi] * FoodEff(bkind[bi], reach, gi, fly, bfh[bi], th, bhard[bi]) * bval[bi] * GutEff(gi, FIBRE_FRUIT) : 0.0;
+            double l = bleaf[bi * 3] > 0.0 ? bleaf[bi * 3] * BrowseEff(reach, gi, fly, bleaf[bi * 3 + 2], th) * LEAF_VAL * GutEff(gi, FIBRE_LEAF) : 0.0;
+            return (1.0 - diet) * math.max(f, l);
+        }
+        /// <summary>The grass in water cell wc now: the stock when last touched, grown back toward the cell's full since.</summary>
+        public double Grass(int wc)
+        {
+            int o = wc * 3;
+            double cap = grass[o + 2], t0 = grass[o + 1];
+            if (t0 < 0.0) return cap;
+            return cap - (cap - grass[o]) * math.exp(-GRASS_REGROW * (tick - t0));
         }
 
         public void DerivedPublic(int slot) => Derived(slot);
@@ -663,6 +767,10 @@ namespace EvolutionReplay.Sim
                     upkeep += partUpkeep[k] * math.pow(sz_, UPKEEP_EXP);
                 }
             }
+            // toxin stored in the skin (poison_skin above the tolerance: SimTables.SkinToxin) is dear to make and keep
+            double skinTox = math.max(0.0, genes[gi + 33] - SimTables.POISON_FROM);
+            if (skinTox > 0.0) upkeep += SimTables.POISON_UP * math.pow(skinTox, UPKEEP_EXP);
+            if (o2Rel != 1.0) upkeep *= AirEffects.OxygenUpkeep(o2Rel, size);     // thin or rich oxygen: dearer or cheaper to run, the more so the bigger
             // legs that can't carry the body buckle: speed falls off fast below full support
             double support = legs > 0.0 ? legS / (LimbChains.K_SUP * mass) : 0.0;
             double legpow = (1.0 - math.exp(-legs / 2.0)) * leg_len * math.pow(math.saturate(support), 1.5) * (0.85 + 0.3 * tract) + 0.25 * tent;
@@ -915,10 +1023,20 @@ namespace EvolutionReplay.Sim
                 double lush_ = math.min(1.0, math.max(0.0, (bt_ - 0.55) / 0.3)) * br_ * (1.0 - bdry[b]);
                 g_ *= (1.0 + 0.8 * broad_ * lush_) * (1.0 - 0.5 * broad_ * bdry[b]) * (1.0 - 0.4 * broad_ * (1.0 - warm_));
                 g_ *= (1.0 + 0.3 * wr_ * bnearw[b]) * (1.0 - 0.55 * wr_ * (1.0 - bnearw[b]));
+                if (leafSel > 0.0)                     // its leaves' colour against this world's light (kelp too: the sea's light is the sky's for now)
+                    g_ *= 1.0 - leafSel * (1.0 - LeafLight.Lookup(leafFit, bpg[pg + SimTables.PG_LH], z / SimPlanet.R));
+                g_ *= co2Grow;                         // CO2 to fix (1 for Earth's air)
                 bgrow[b] = g_;
                 bclim[b] = new_ ? math.max(0.15, bgrow[b]) : 0.9975 * bclim[b] + 0.0025 * bgrow[b];
             }
-            berries[b] = math.min(BERRY_MAX, berries[b] + 0.012 * bfert[b] * 1.3 * bgrow[b] * (0.3 + 0.7 * bvig[b]) * bmul[b] * (1.0 - 0.15 * math.min(1.0, ramp)));
+            // fruit only on a fleshy-fruited plant (its sugar), and less on one browsed bare
+            int lo = b * 3; double lmax = bleaf[lo + 1];
+            double leafy = lmax > 0.0 ? bleaf[lo] / lmax : 1.0;
+            double slow = 1.0 - 0.15 * math.min(1.0, ramp);
+            berries[b] = math.min(BERRY_MAX, berries[b] + 0.012 * bfert[b] * 1.3 * bgrow[b] * (0.3 + 0.7 * bvig[b]) * bmul[b] * slow
+                                                          * Flesh(bpg[b * NPG + PG_SU]) * (0.4 + 0.6 * leafy));
+            if (lmax > 0.0 && bleaf[lo] < lmax)
+                bleaf[lo] = math.min(lmax, bleaf[lo] + LEAF_GROW * math.max(0.0, bgrow[b]) * (0.3 + 0.7 * bvig[b]) * (lmax / LEAF_MAX) * slow);
             if (bclim[b] < 0.05)
             {
                 bvig[b] -= 1.0 / 1500;
@@ -1095,7 +1213,7 @@ namespace EvolutionReplay.Sim
                             while (b >= 0)
                             {
                                 int bi = (int)b;
-                                double v = berries[bi] * (1.0 - diet) * FoodEff(bkind[bi], st4, gi, fly_now, bfh[bi], bpg[bi * NPG + PG_TH]) * bval[bi];
+                                double v = PlantFood(bi, gi, diet, st4, fly_now);
                                 if (v > 0.5)
                                 {
                                     Local(px_, py_, pz_, hx, hy, hz, bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], out double dx, out double dy, out double d);
@@ -1210,6 +1328,29 @@ namespace EvolutionReplay.Sim
                         }
                     }
                 }
+                // grass: the pasture where it stands and ahead (here, 4 units ahead and to either side, 8 straight on), seen
+                // as food like a plant's fruit or leaves, and smelt (the scent pull)
+                if (diet < 0.95 && !fly_now && !wetA)
+                {
+                    double ge = (1.0 - diet) * GRASS_VAL * GutEff(gi, FIBRE_GRASS) * GrazeEff(st4, false) * GRASS_SENSE;
+                    for (int q = 0; q < 5 && ge > 0.0; q++)
+                    {
+                        double gd = q == 0 ? 0.0 : q < 4 ? 4.0 : 8.0, ga = q == 1 ? 0.7 : q == 2 ? -0.7 : 0.0;
+                        double ax = gd * math.cos(ga), ay = gd * math.sin(ga);
+                        double qx = px_ + hx * ax + lx_ * ay, qy = py_ + hy * ax + ly_ * ay, qz = pz_ + hz * ax + lz_ * ay;
+                        double v = Grass(CellOf(qx, qy, qz, NWW)) * ge;
+                        if (v <= 0.5) continue;
+                        if (gd > 0.5)
+                        {
+                            double wsm = v / (gd * (1.0 + gd / 10.0));
+                            smx += ax * wsm; smy += ay * wsm;
+                        }
+                        double sc_ = v / (gd + 4.0);
+                        if (sc_ > fscore && (gd < ant_r || gd < eye_r || gd == 0.0))
+                        { fscore = sc_; fd = gd; fx = ax; fy = ay; fval = v; fb = -1; ftx = qx; fty = qy; ftz = qz; }
+                        if (eyes) EyeFood(eyeF, ax, ay, gd, v, eye_r, ant_r, fov, sense);
+                    }
+                }
             }
             if (halfSense && doScan)
             {   // keep what it found for the tick it doesn't look
@@ -1222,7 +1363,7 @@ namespace EvolutionReplay.Sim
             else if (halfSense)
             {   // the tick it doesn't look: the same things, where they are now
                 fb = scanI[sI]; fval = scanD[sD + 3];
-                if (scanD[sD + 4] != 0.0 && (fb < 0 || (bfallow[fb] == 0 && berries[fb] > 0.0)))
+                if (scanD[sD + 4] != 0.0 && (fb < 0 || (bfallow[fb] == 0 && (berries[fb] > 0.0 || bleaf[fb * 3] > 0.0))))
                 {
                     ftx = scanD[sD]; fty = scanD[sD + 1]; ftz = scanD[sD + 2];
                     Local(px_, py_, pz_, hx, hy, hz, ftx, fty, ftz, out fx, out fy, out fd);
@@ -1263,7 +1404,7 @@ namespace EvolutionReplay.Sim
                 inp[8] = seeDiet ? genes[ga + 7] : 0.0;
                 double cd = math.abs(genes[ga + 12] - g12) + math.abs(genes[ga + 13] - g13) + math.abs(genes[ga + 14] - g14);
                 inp[9] = 1.0 - cd;
-                inp[12] = math.min(1.0, genes[ga + 33] + 0.5 * genes[ga + 16]);
+                inp[12] = math.min(1.0, 2.0 * math.max(0.0, genes[ga + 33] - SimTables.POISON_FROM) + 0.5 * genes[ga + 16]);   // poisonous (skin toxin) or spiny
             }
             inp[10] = light;
             double wdist = wsd[wc];
@@ -1667,6 +1808,28 @@ namespace EvolutionReplay.Sim
             {
                 double reach = stats[si + 4] + 1.0;
                 double bite = 0.4 * genes[gi + 6] * math.sqrt(genes[gi + 0]) / (1.0 + 0.3 * genes[gi + 32]);
+                double appetite = math.saturate((0.95 - diet) / 0.45);     // a meat eater barely picks at plants it gets little from
+                // grazing: the grass where it stands, while it has room for it (its own water cell: in its tile, so PhaseB may
+                // write it). The player grazes as everyone does: there is no picking to do.
+                if (diet < 0.95 && !wants_fly && energy[i] < stats[si + 3])
+                {
+                    int gc = CellOf(px, py, pz, NWW);
+                    double ge = GrazeEff(stats[si + 4], false);
+                    if (ge > 0.0 && wsd[gc] <= 0.0)
+                    {
+                        double have = Grass(gc);
+                        double take = math.min(have, GRASS_BITE * bite * ge * appetite);
+                        if (take > 1e-4)
+                        {
+                            grass[gc * 3] = have - take; grass[gc * 3 + 1] = tick;
+                            double gain_ = take * 4.0 * GRASS_VAL * (1.0 - diet) * GutEff(gi, FIBRE_GRASS);
+                            energy[i] += gain_; intake[i] += gain_;
+                            xstat[14] += gain_; xstat[15] += gain_;
+                            hyd[i] = math.min(1.0, hyd[i] + 0.005 * take);
+                            Act(i, ACT_GRAZE, 14);
+                        }
+                    }
+                }
                 int cn_ = CellOf(px, py, pz, NFC);
                 bool useList = par && eatBn[i] >= 0 && eatCell[i] == cn_;
                 int li = i * EATK, le = li + (useList ? eatBn[i] : 0);
@@ -1684,32 +1847,51 @@ namespace EvolutionReplay.Sim
                                 int bi;
                                 if (useList) { if (li >= le || (eatB[li] >> 16) != cidx) break; bi = eatB[li] & 0xFFFF; li++; }
                                 else { if (b < 0) break; bi = (int)b; b = bgrid_next[bi]; }
-                                double eff = FoodEff(bkind[bi], stats[si + 4], gi, wants_fly, bfh[bi], bpg[bi * NPG + PG_TH]);
+                                double th_ = bpg[bi * NPG + PG_TH];
+                                double eff = FoodEff(bkind[bi], stats[si + 4], gi, wants_fly, bfh[bi], th_, bhard[bi]);
+                                double effL = BrowseEff(stats[si + 4], gi, wants_fly, bleaf[bi * 3 + 2], th_);
                                 bool allowed = !meEat || (ctrlEatOn && bi == ctrlEatPlant && buid[bi] == ctrlEatUid);
-                                if (bfallow[bi] == 0 && eff > 0.0 && allowed)
+                                if (bfallow[bi] == 0 && (eff > 0.0 || effL > 0.0) && allowed)
                                 {
                                     if (Dist3(bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], px, py, pz) < reach)
                                     {
-                                        bvig[bi] -= BUSH_TRAMPLE * (0.5 + 0.5 * genes[gi + 0]);
+                                        // browsing wears a plant down; with niches its thorns spare it from all but a guarded browser
+                                        bvig[bi] -= BUSH_TRAMPLE * (0.5 + 0.5 * genes[gi + 0])
+                                                    * (niches ? 1.0 - 0.8 * bpg[bi * NPG + PG_TH] * (1.0 - ThornGuard(gi)) : 1.0);
                                         if (bvig[bi] <= 0.0) { bvig[bi] = 0.0; berries[bi] = 0.0; bfallow[bi] = BUSH_FALLOW; }
-                                        // appetite follows diet: a meat eater barely picks at fruit it gets little from
-                                        double take = math.min(berries[bi], bite * math.saturate((0.95 - diet) / 0.45));
-                                        berries[bi] -= take;
+                                        // one mouthful: its fruit or its leaves, whichever is worth more to this gut
+                                        double fruitW = berries[bi] > 0.0 ? eff * bval[bi] * GutEff(gi, FIBRE_FRUIT) : 0.0;
+                                        double leafW = bleaf[bi * 3] > 0.0 ? effL * LEAF_VAL * GutEff(gi, FIBRE_LEAF) : 0.0;
+                                        bool browse = leafW > fruitW;
+                                        double take, gain_;
+                                        if (browse)
+                                        {
+                                            take = math.min(bleaf[bi * 3], bite * appetite);
+                                            bleaf[bi * 3] -= take;
+                                            gain_ = take * 4.0 * (1.0 - diet) * leafW;
+                                            if (gain_ > 0.0) { xstat[12] += gain_ * th_; xstat[14] += gain_; xstat[16] += gain_; }
+                                        }
+                                        else
+                                        {
+                                            take = math.min(berries[bi], bite * appetite);
+                                            berries[bi] -= take;
+                                            gain_ = take * 4.0 * (1.0 - diet) * fruitW;
+                                            if (gain_ > 0.0) { xstat[12] += gain_ * th_; xstat[13] += gain_ * bhard[bi]; xstat[14] += gain_; xstat[17] += gain_; }
+                                        }
                                         if (take > 0.0) Act(i, ACT_PLANT, 14);
-                                        double gain_ = take * 4.0 * (1.0 - diet) * eff * bval[bi];
-                                        // hoarding: a fed animal carries part of the bite home (the player: all of it, on purpose)
-                                        double share_ = meEat ? (ctrlStore ? 1.0 : 0.0)
+                                        // hoarding: a fed animal carries part of the fruit home (the player: all of it, on purpose); leaves aren't carried
+                                        double share_ = browse ? 0.0 : meEat ? (ctrlStore ? 1.0 : 0.0)
                                                       : energy[i] >= STORE_FED * stats[si + 3] ? genes[gi + G_HOARD] : 0.0;
                                         double load_ = math.min(math.max(0.0, CARRY_MAX - carry[i]), gain_ * share_);
                                         if (load_ > 0.0) { carry[i] += load_; gain_ -= load_; xstat[10] += load_; }
                                         energy[i] += gain_; intake[i] += gain_;
                                         food_kind[(int)bkind[bi]] += gain_;
-                                        if (meEat && gain_ > 0.0)
+                                        if (meEat && gain_ > 0.0 && !browse)
                                         {   // what its reaching limbs and handling were worth in this mouthful
                                             double front = stats[si + 4] - 0.6 * genes[gi + 0] - 0.5 * genes[gi + 6];
                                             if (front > 0.0 && eff > 0.0)
                                             {
-                                                double eff0 = FoodEff(bkind[bi], stats[si + 4] - front, gi, wants_fly, bfh[bi], bpg[bi * NPG + PG_TH]);
+                                                double eff0 = FoodEff(bkind[bi], stats[si + 4] - front, gi, wants_fly, bfh[bi], bpg[bi * NPG + PG_TH], bhard[bi]);
                                                 ctrlUse[CU_REACH] += gain_ * math.max(0.0, 1.0 - eff0 / eff);
                                             }
                                             if (bkind[bi] == K_NUT) ctrlUse[CU_NUT] += gain_;
@@ -1738,7 +1920,7 @@ namespace EvolutionReplay.Sim
                                             Teach(i, tgtIn, i * NI, r * LEARN_TURN * sx_, r * LEARN_STEP, 0.0, false, LEARN_LR * genes[gi + G_LEARN], CUE_FOOD);
                                             xstat[6] += 1; if (r < 0) xstat[7] += 1;
                                         }
-                                        if (gut[i * 3] < 0 && Rnd() < SWALLOW * take * bpg[bi * NPG + PG_SU])
+                                        if (!browse && gut[i * 3] < 0 && Rnd() < SWALLOW * take * bpg[bi * NPG + PG_SU])
                                         {
                                             gut[i * 3] = bi; gut[i * 3 + 1] = buid[bi];
                                             gut[i * 3 + 2] = GUT_MIN + (long)(Rnd() * GUT_VAR);
@@ -1838,7 +2020,7 @@ namespace EvolutionReplay.Sim
                 {
                     Act(i, ACT_BITE, 14);
                     energy[i] -= 0.03;
-                    poison[i] += skinBite * 1.2 * genes[ga + 33];
+                    poison[i] += skinBite * SKIN_BITE * math.max(0.0, genes[ga + 33] - SimTables.POISON_FROM);   // the skin's stored toxin only (tolerance alone poisons no one)
                     double dmg = stats[si + 14] * Young(i) * (meEat ? 1.0 + ctrlWeapon : 1.0) - 0.5 * (stats[sa + 5] - 0.6 * genes[ga + 15] * (stats[si + 15] + stats[si + 30]));
                     energy[i] -= stats[sa + 12] * math.max(0.0, 1.0 - 0.3 * genes[gi + 15]);
                     dmg *= 1.0 + PACK_BONUS * math.min(3L, soc[soa + SOC_BITTEN]);
@@ -1996,6 +2178,9 @@ namespace EvolutionReplay.Sim
                         if (mij * MateMatch(j, i) <= PairDie(ids[i], ids[j])) continue;
                         double d = Dist3(pos[j * 3], pos[j * 3 + 1], pos[j * 3 + 2], px, py, pz);
                         if (d >= MATE_R) continue;
+                        // local mating (SimConfig.mateSite): only a mate whose site is near its own, so neighbours that range
+                        // over each other's patch still breed apart: gene flow by distance between home sites, not chance meetings
+                        if (mateSite > 0.0 && Dist3(site[j * 3], site[j * 3 + 1], site[j * 3 + 2], site[i * 3], site[i * 3 + 1], site[i * 3 + 2]) >= mateSite) continue;
                         double sc = mij / (1.0 + d / MATE_R);           // the most welcome, then the nearest
                         if (sc > bs) { bs = sc; best = j; }
                     }
@@ -2026,6 +2211,7 @@ namespace EvolutionReplay.Sim
             long cmask = !fromNest && pregMate[src] ? ChainMask() : 0;
             for (int q = 0; q < NG; q++)
             {
+                if (q >= SimTables.FORM_BASE && q < SimTables.FORM_END) continue;      // the form genes: below, on their own dice
                 if (isChain[q] == 1)
                 {   // whole chains from one parent or the other (mutated below, MutateChains)
                     genes[gs + q] = fromNest ? ngenes[gsrc + q] : ((cmask >> ChainOf(q)) & 1) != 0 ? mateGenes[gsrc + q] : genes[gsrc + q];
@@ -2052,6 +2238,15 @@ namespace EvolutionReplay.Sim
                 else v = math.min(hi[q], math.max(lo[q], v));
                 if (unlock_mask[q] == 0) v = 0.0;
                 genes[gs + q] = v;
+            }
+            {   // the form genes (SimTables.FORM, looks only): from one parent or the other, drifting, on their own dice
+                ulong fk = (ulong)next_id[0];                      // the newborn's id (set below): its own dice
+                for (int q = SimTables.FORM_BASE; q < SimTables.FORM_END; q++)
+                {
+                    double v = fromNest ? ngenes[gsrc + q] : pregMate[src] && FormDie(fk, q, 0) < 0.5 ? mateGenes[gsrc + q] : genes[gsrc + q];
+                    if (FormDie(fk, q, 1) < mutP) v += FormNormal(fk, q) * FORM_MUT * (hi[q] - lo[q]);
+                    genes[gs + q] = math.min(hi[q], math.max(lo[q], v));
+                }
             }
             MutateChains(gs, mf);
             for (int q = 0; q < DR; q++) drain[slot * DR + q] = 0.0;
@@ -2153,8 +2348,11 @@ namespace EvolutionReplay.Sim
             long cmask = mate >= 0 ? ChainMask() : 0;
             if (mate >= 0 && nEv < nEvMax) Ev(EV_MATE, i, mate);
             for (int q = 0; q < NG; q++)
+                if (q < SimTables.FORM_BASE || q >= SimTables.FORM_END)
                 ngenes[k * NG + q] = isChain[q] == 1 ? (((cmask >> ChainOf(q)) & 1) != 0 ? genes[mate * NG + q] : genes[gi + q])
                                    : mate >= 0 && rng.Random() < 0.5 ? genes[mate * NG + q] : genes[gi + q];
+            for (int q = SimTables.FORM_BASE; q < SimTables.FORM_END; q++)          // the form genes: crossed on their own dice
+                ngenes[k * NG + q] = mate >= 0 && FormDie(~(ulong)nuid[k], q, 0) < 0.5 ? genes[mate * NG + q] : genes[gi + q];
             long um = mate >= 0 ? UnitMask() : 0;
             for (int q = 0; q < NW; q++) nbrain[k * NW + q] = ((um >> UnitOf(q)) & 1) != 0 ? gbrain[mate * NW + q] : gbrain[i * NW + q];
             mateWait[i] = 0; xstat[mate >= 0 ? 0 : 1] += 1;
@@ -2433,8 +2631,8 @@ namespace EvolutionReplay.Sim
         /// <summary>How strong a young animal is (speed, bite): how grown it is, as much as youngWeak says.</summary>
         double Young(int j) => 1.0 - youngWeak * (1.0 - Grown(j));
 
-        const long ACT_PLANT = 1, ACT_MEAT = 2, ACT_DRINK = 3, ACT_BITE = 4;
-        static int ActRank(long a) => a == ACT_BITE ? 4 : a == ACT_MEAT ? 3 : a == ACT_PLANT ? 2 : a == ACT_DRINK ? 1 : 0;
+        const long ACT_PLANT = 1, ACT_MEAT = 2, ACT_DRINK = 3, ACT_BITE = 4;      // ACT_GRAZE (5): cropping grass
+        static int ActRank(long a) => a == ACT_BITE ? 5 : a == ACT_MEAT ? 4 : a == ACT_PLANT ? 3 : a == ACT_GRAZE ? 2 : a == ACT_DRINK ? 1 : 0;
 
         /// <summary>Note what an animal is doing for the replay (held for a few ticks so the snapshots catch it; a bite
         /// outranks eating, eating outranks drinking).</summary>

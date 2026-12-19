@@ -30,6 +30,13 @@ Shader "Evolution/VertexLit"
         _Tint ("Gene tint (a = amount)", Color) = (1, 1, 1, 0)
         _Cutoff ("Alpha cutoff", Range(0, 1)) = 0
         [Enum(UnityEngine.Rendering.CullMode)] _Cull ("Cull", Float) = 2
+        [Header(Pond veil fins)]
+        _EvoVeil ("Veil: 0 off, 1 body without membranes, 2 membranes only (see-through)", Float) = 0
+        _VeilAlpha ("Veil: opacity face-on / edge-on", Vector) = (0.3, 0.55, 0, 0)
+        [Enum(UnityEngine.Rendering.BlendMode)] _SrcBlend ("Src blend", Float) = 1
+        [Enum(UnityEngine.Rendering.BlendMode)] _DstBlend ("Dst blend", Float) = 0
+        _ZWrite ("ZWrite", Float) = 1
+        _A2C ("Alpha to coverage", Float) = 1
     }
 
     HLSLINCLUDE
@@ -51,8 +58,64 @@ Shader "Evolution/VertexLit"
         half4 _BaseColor;
         half4 _Tint;
         half _Cutoff;
+        half _EvoVeil;
+        half4 _VeilAlpha;
     CBUFFER_END
+    // the pond's betta veils: a creature mesh's membranes (pattern 5, per vertex) are cut out of the opaque body
+    // (_EvoVeil 1, in every pass that writes depth) and drawn see-through by a second, blended material (_EvoVeil 2)
+    half EvoMemW(float pat) { return smoothstep(0.75, 0.25, abs(pat - 5)); }
+    void EvoVeilClip(float pat)
+    {
+        if (_EvoVeil < 0.5) return;
+        half m = EvoMemW(pat);
+        // they overlap: the veil fades in over the body before the body ends, so the cut (which follows the mesh's
+        // triangles, the pattern being per vertex) is hidden under it
+        clip(_EvoVeil < 1.5 ? 0.85 - m : m - 0.3);
+    }
     float _EvoRiverDebug;
+    // the tide pool's current (Pond: PondScenery.Sway mirrors this for the leaves): stems lean and wave in the water,
+    // more toward their tips, a slow wave climbing them. Off (0) everywhere else.
+    float _EvoPondSway;
+    float4 _EvoPondCurrent;     // xyz a steady drift (world units at the tip), w the pond's clock (seconds)
+    float4 _EvoPondFocus;       // the pond game: xyz the player (world), w a radius: stems and leaves between the camera
+                                // and it thin out (dithered) so the player stays in view; w 0 = off
+    float4 _EvoPondCaus;        // the pond: x caustic strength (0 = off: everywhere else), y the surface (world y), z the clock
+    float _EvoPondWater;        // the pool's surface (world y) for the tide's fold (PondLSystems.Tide); huge = no tide
+    // the pond game: what stands between the camera and the player thins out (dithered), so a stem never blanks the view
+    void EvoPondFade(float3 wp, float2 sp)
+    {
+        if (_EvoPondSway <= 0 || _EvoPondFocus.w <= 0) return;
+        float3 cp = _WorldSpaceCameraPos, seg = _EvoPondFocus.xyz - cp;
+        float t = saturate(dot(wp - cp, seg) / max(dot(seg, seg), 1e-4));
+        float r = length(wp - (cp + seg * t));
+        float k = (1 - smoothstep(_EvoPondFocus.w * 0.5, _EvoPondFocus.w, r)) * (1 - smoothstep(0.8, 0.97, t));
+        float dither = frac(52.9829189 * frac(dot(sp, float2(0.06711056, 0.00583715))));
+        clip(dither - k * 0.88);
+    }
+    // W packs the plant's height and its root's height (PondScenery's stems): floor(rootY x 256) x 16 + H (H < 16)
+    float3 EvoPondSway(float h, float ph, float W)
+    {
+        float q = floor(W / 16.0);
+        float H = W - q * 16.0, rootY = q / 256.0;
+        float k = saturate(h / max(H, 1e-3));
+        float t = _EvoPondCurrent.w;
+        float a = k * k * 0.12 * H;
+        float s1 = sin(t * 0.8 + ph - k * 1.6), s2 = sin(t * 0.53 + ph * 1.7 - k * 1.1 + 2.0);
+        // the surge (the garden rocking together) and the tips' flutter (PondLSystems.SurgeW/A, FlutterW/A)
+        float s3 = sin(t * 1.1 + ph * 0.35 - k * 1.5), s4 = sin(t * 2.7 + ph * 2.3 - k * 4.2);
+        float a3 = k * k * 0.13 * H, a4 = k * k * k * 0.045 * H;
+        float3 o = (float3(s1, 0, s2 * 0.7) * a + _EvoPondCurrent.xyz * k * k * H
+                    + float3(0.8, 0, 0.6) * (s3 * a3) + float3(-0.6, 0, 0.8) * (s4 * a4)) * _EvoPondSway;
+        // the tide folds it over (PondLSystems.Tide)
+        float s = (_EvoPondWater - rootY) * 0.9 / max(H, 1e-4);
+        if (H > 1e-4 && s < 1.0)
+        {
+            s = clamp(s, 0.12, 1.0);
+            float outK = h * sqrt(1.0 - s * s) * 0.75 * k;
+            o += float3(cos(ph) * outK, -h * (1.0 - s), sin(ph) * outK);
+        }
+        return o;
+    }
     float _EvoCgDebug;         // > 0: creatures show their CG skin data (EvoIdleShots -evoCgDebug)      // > 0: the ground shows its sand by source (r beach, g river bank, b low ground: RiverShots)
     TEXTURE2D(_BaseMap); SAMPLER(sampler_BaseMap);
 
@@ -139,7 +202,9 @@ Shader "Evolution/VertexLit"
             Name "ForwardLit"
             Tags { "LightMode" = "UniversalForward" }
             Cull [_Cull]
-            AlphaToMask On
+            Blend [_SrcBlend] [_DstBlend]
+            ZWrite [_ZWrite]
+            AlphaToMask [_A2C]
 
             HLSLPROGRAM
             #pragma vertex vert
@@ -187,6 +252,7 @@ Shader "Evolution/VertexLit"
 
             #if defined(_EVO_GROUND)
             #include "EvoGrass.hlsl"
+            #include "EvoGroundSmooth.hlsl"
             // the planet's tree cover (EvoCanopy): a latitude-longitude map, 0 open ground .. 1 under woods, kept up to date
             TEXTURE2D(_EvoCanopy); SAMPLER(sampler_EvoCanopy);
             float _EvoCanopyOn;
@@ -201,7 +267,7 @@ Shader "Evolution/VertexLit"
                 float base = max(0, cos(lat - 0.8 * _EvoSunDir.w));
                 float wt = (EvoWave(un, 0) + EvoWave(un, 1) + EvoWave(un, 2)) / 3.0;
                 float elev = length(p) - _EvoPlanetR;
-                return clamp(0.02 + 0.98 * pow(base, 1.6) + 0.12 * wt - 0.035 - 0.02 * max(0, elev - 3), 0, 1.1);
+                return clamp(0.02 + 0.98 * pow(base, 1.6) + 0.12 * wt - 0.035 - 0.02 * max(0, elev - 3) + _EvoWarm, 0, 1.1);
             }
 
             // the ground's bumps at a point, by what it's made of (weights as in the frag); grassH out for the mottling.
@@ -424,6 +490,7 @@ Shader "Evolution/VertexLit"
                 #endif
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_SKIN) && !defined(_EVO_TEXTURED) && !defined(_EVO_GROUND)
                 if (v.leaf.z > 0) wp += EvoCardOffset(v.leaf, UNITY_MATRIX_V[0].xyz, UNITY_MATRIX_V[1].xyz);
+                else if (_EvoPondSway > 0) wp += EvoPondSway(v.leaf.x, v.leaf.y, v.leaf.w);   // (Pond stems: height, phase, plant height)
                 #endif
                 #if defined(_EVO_SKIN)
                 float2 hi = EvoStudioHi();
@@ -507,6 +574,7 @@ Shader "Evolution/VertexLit"
                     n = normalize(n + (UNITY_MATRIX_V[0].xyz * i.leaf.x + UNITY_MATRIX_V[1].xyz * i.leaf.y) * 0.35);
                     stroke = leafId;                                                    // each leaf its own shade
                 }
+                else EvoPondFade(i.positionWS, i.positionCS.xy);
                 #endif
                 float3 viewDir = normalize(_WorldSpaceCameraPos - i.positionWS);
                 Light light = GetMainLight(TransformWorldToShadowCoord(i.positionWS));
@@ -574,6 +642,12 @@ Shader "Evolution/VertexLit"
                 if (i.surfS.x + i.surfS.y > 0.001)              // (bodies from before it carry no data: the old look)
                 {
                     cgOn = 1;
+                    EvoVeilClip(i.surfS.z);
+                    if (_EvoVeil > 0.5 && _EvoVeil < 1.5)
+                    {   // the body's cut edge, antialiased (alpha to coverage) instead of stair-stepped
+                        float mc = EvoMemW(i.surfS.z);
+                        cardA = saturate((0.85 - mc) / max(fwidth(mc), 1e-3));
+                    }
                     int pat = (int)round(i.surfS.z);
                     half spec = i.surfS.y;
                     cgEye = pat == 3;
@@ -617,6 +691,7 @@ Shader "Evolution/VertexLit"
                 }
                 #endif
                 half groundRock = 0;
+                half3 volcEmit = 0;
                 #if defined(_EVO_GROUND)
                 {
                     // The ground. Colour: the baked base (EvoWorld: grass greening by water, bare patches, beaches, rock)
@@ -627,8 +702,21 @@ Shader "Evolution/VertexLit"
                     // crumbly, the bed under water in still ripples. No branches around the bump: it needs derivatives.
                     float3 wp = i.positionWS;
                     dbgOn = 1;
+                    // the corners' normal, colour, kind and water distance: a smooth spline through them on the planet
+                    // (EvoGroundSmooth.hlsl), not straight across each triangle (every facet showed)
+                    float4 gKind = i.ground; float gWd = i.faceWS.w;
+                    if (_EvoGroundSm.x > 0.5)
+                    {
+                        EvoGroundSmS sm = EvoGroundSmooth(wp);
+                        n = sm.n; gKind = sm.kind; gWd = sm.wd;
+                        half3 sc = EvoTameColour(sm.col, _ChromaCap);
+                        #if !defined(UNITY_COLORSPACE_GAMMA)
+                        sc = SRGBToLinear(sc);
+                        #endif
+                        albedo = sc;
+                    }
                     float gfade = saturate(1.6 - distance(_WorldSpaceCameraPos, wp) / 45);
-                    float sandK = saturate(i.ground.x), rockK = saturate(i.ground.y), wetK = saturate(i.ground.z), dirtK = saturate(i.ground.w);
+                    float sandK = saturate(gKind.x), rockK = saturate(gKind.y), wetK = saturate(gKind.z), dirtK = saturate(gKind.w);
                     // break the rock's edge up with a little noise, so it wanders instead of following the triangles
                     float edgeN = EvoNoise(wp * 0.45 + 51) * 0.7 + EvoNoise(wp * 1.3 + 53) * 0.3;
                     float rockE = saturate(rockK + (edgeN - 0.5) * 0.9 * saturate(rockK * (1 - rockK) * 4));
@@ -640,7 +728,7 @@ Shader "Evolution/VertexLit"
                         // the shore, per pixel from the distance to the water (EvoWorld bakes only that per corner: the
                         // beach and the wet bed baked per corner zigzagged along the triangles). A little noise lets it
                         // wander instead of running in straight segments.
-                        float wd = i.faceWS.w + (EvoNoise(wp * 0.35 + 61) - 0.5) * 1.2 + (EvoNoise(wp * 1.1 + 67) - 0.5) * 0.4;
+                        float wd = gWd + (EvoNoise(wp * 0.35 + 61) - 0.5) * 1.2 + (EvoNoise(wp * 1.1 + 67) - 0.5) * 0.4;
                         float wetS = smoothstep(-0.2, 0.2, wd);
                         float beach = saturate((wd + 2.6) / 1.8) * (1 - wetS) * (1 - rockK);
                         half3 sandC = SRGBToLinear(half3(0.992, 0.796, 0.69) * 0.86);  // palette 63, a step down in value
@@ -649,10 +737,10 @@ Shader "Evolution/VertexLit"
                         float hh = length(wp) - _EvoPlanetR + (EvoNoise(wp * 0.5 + 81) - 0.5) * 0.25;
                         float warm = smoothstep(0.15, 0.19, EvoGroundTemperature(wp));
                         // (ground.z on the planet: distance from the nearest river's edge, EvoWorld.RiverEdge)
-                        float riverD = i.ground.z + (EvoNoise(wp * 0.4 + 91) - 0.5) * 1.2;
+                        float riverD = gKind.z + (EvoNoise(wp * 0.4 + 91) - 0.5) * 1.2;
                         // low ground is sand only toward a lake or the sea (inland hollows stay as they are: a spring in
                         // one sat in a sandy disc), and not by rivers (their banks are by distance, below)
-                        float low = saturate((0.9 - hh) / 0.5) * smoothstep(7.0, 11.0, riverD) * (1 - smoothstep(8.0, 18.0, -i.faceWS.w));
+                        float low = saturate((0.9 - hh) / 0.5) * smoothstep(7.0, 11.0, riverD) * (1 - smoothstep(8.0, 18.0, -gWd));
                         float bank = 1 - smoothstep(1.5, 4.5, riverD);                           // a sandy strip along each river
                         dbgSand = float3(beach, bank, low);
                         beach = max(beach, saturate(max(low, bank)) * (1 - wetS) * (1 - rockK) * warm);
@@ -691,7 +779,7 @@ Shader "Evolution/VertexLit"
                         // Far off, where no blades are drawn, a patch takes the grass's own colour: the field carries on,
                         // painted, past the meshes. Where a pixel covers several patches they average (no shimmer).
                         float3 pb = normalize(wp) * _EvoPlanetR;
-                        float Tg = EvoGroundTemperature(wp), wdG = i.faceWS.w;
+                        float Tg = EvoGroundTemperature(wp), wdG = gWd;
                         float m = EvoGrassPatch(pb, wdG, Tg, canopy);
                         float wetness = smoothstep(-30, -6, wdG);
                         float cut = lerp(0.42, 0.2, wetness) + 0.1 * saturate((Tg - 0.86) * 6) + 0.12 * canopy;
@@ -768,6 +856,7 @@ Shader "Evolution/VertexLit"
                         albedo = lerp(albedo, e, earthK);
                     }
                     albedo *= lerp(1, 0.9 + 0.2 * EvoNoise(wp * 6.0 + 9), gfade * rockK);
+                    volcEmit = EvoVolcanoGround(albedo, wp, groundRock);     // a volcano's dark cone, its crater's glow (EvoBurn.hlsl)
                 }
                 #endif
                 #if defined(_EVO_SNOW)
@@ -777,14 +866,17 @@ Shader "Evolution/VertexLit"
                     float3 upv = normalize(i.positionWS);
                     float T = EvoTemperature(i.positionWS);
                     float snow = smoothstep(0.17, 0.07, T) * saturate((dot(n, upv) - 0.35) * 2.5);
+                    int svi; float svd;
+                    if (_EvoVentN > 0) snow *= 1 - smoothstep(0.15, 0.6, EvoVolcanoK(i.positionWS, svi, svd));   // a volcano's cone is too warm to hold it
                     albedo = lerp(albedo, half3(1, 1, 1), snow);   // snow: palette 9
                 }
                 #endif
                 // fire (EvoBurn.hlsl): what stands in a burning cell catches, then is left charred; lava glows (not animals)
                 half3 burnEmit = 0;
                 #if !defined(_EVO_SKIN)
-                if (_NoBurn < 0.5) burnEmit = EvoBurnApply(albedo, i.positionWS);
+                if (_NoBurn < 0.5) burnEmit = EvoBurnApply(albedo, i.positionWS, normalize(i.normalWS));   // (the smooth normal: lava runs downhill on it)
                 #endif
+                burnEmit += volcEmit;
                 shadow *= EvoCloudShadow(i.positionWS);       // cloud shadows drift over the land (and on over the water)
                 // the shared style (EvoStyle.hlsl): soft wrapped sun, cool sky fill, warm terminator, rim, saturation
                 EvoSurface s = EvoDefaultSurface(albedo, n);
@@ -817,6 +909,23 @@ Shader "Evolution/VertexLit"
                             + albedo * glowA * _GlowBoost * glowK
                               * (0.75 + 0.25 * sin(_Time.y * 2.2 + dot(i.positionWS, float3(0.7, 0.3, 0.5)) * 1.3))    // glowing parts pulse softly
                             + burnEmit;
+                // the tide pool: the sunlight the surface ripples focus, wandering in bright threads over everything under it
+                if (_EvoPondCaus.x > 0)
+                {
+                    float under = _EvoPondCaus.y - i.positionWS.y;
+                    if (under > 0)
+                    {
+                        float tc = _EvoPondCaus.z;
+                        float3 cp = i.positionWS * 0.9 + float3(0, under * 0.15, 0);
+                        float ca = 1 - abs(EvoNoise3(cp + float3(tc * 0.35, tc * 0.22, 0)) * 2 - 1);
+                        float cb = 1 - abs(EvoNoise3(cp * 1.37 - float3(0, tc * 0.28, tc * 0.33) + 5.0) * 2 - 1);
+                        ca *= ca; ca *= ca; cb *= cb; cb *= cb;
+                        float caus = ca * ca * 0.8 + cb * cb * 0.7 + ca * cb * 0.6;         // threads, brighter where they cross
+                        float fw = length(fwidth(i.positionWS));
+                        caus *= saturate(1.5 - fw * 3) * exp(-under * 0.06) * saturate(dot(n, light.direction) * 1.2 + 0.25);
+                        color += albedo * light.color * shadow * caus * _EvoPondCaus.x;
+                    }
+                }
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_SKIN) && !defined(_EVO_TEXTURED) && !defined(_EVO_GROUND)
                 {
                     // leaves: the sun through them when you look toward it (warm, yellow-green, most at the thin tips and
@@ -871,6 +980,52 @@ Shader "Evolution/VertexLit"
                     color = _EvoCgDebug < 1.5 ? cgCav.xxx : _EvoCgDebug < 2.5 ? (cgOn > 0.5 ? half3(cgSkin, cgMem, cgEye) + cgHard : half3(1, 0, 1)) : i.spot.rgb;
                 #endif
                 if (_EvoRiverDebug > 0.5 && dbgOn > 0.5) color = lerp(color, dbgSand, 0.8);
+                #if defined(_EVO_SKIN)
+                if (_EvoVeil > 1.5)
+                {   // a betta's veil: thin and clear face-on, denser where it folds away from you; the light caught in it
+                    // glows in its own colour, so it reads as tinted glass, not a grey film
+                    half edgeV = 1 - saturate(abs(dot(n, viewDir)));
+                    half mw = EvoMemW(i.surfS.z);
+                    cardA = lerp(_VeilAlpha.x, _VeilAlpha.y, edgeV * edgeV);
+                    if (i.surfS.w > 0.5)
+                    {   // a fin sheet (PondFins): w = 1 + how far out, spot.w the ray coordinate (a ray at each whole
+                        // number). Dense where it leaves the body, clearing toward the edge but never gone; thin rays
+                        // that fork past halfway; a crisp pale margin; and the light caught in it, glowing in its colour
+                        float q = i.surfS.w - 1, lvl = floor(q * 0.5 + 1e-3);
+                        half u = saturate(q - 2 * lvl), solid = lvl * 0.1;              // how far out, how far it stays opaque
+                        float rc = i.spot.w;
+                        float rid = floor(rc + 0.5);
+                        rc += u * 0.12 * sin(rid * 7.13 + 1.7) + u * u * 0.08 * sin(rid * 3.7 + u * 4.0);   // each ray bends its own way
+                        float fwR = max(fwidth(rc), 1e-3);
+                        float dR = abs(frac(rc + 0.5) - 0.5);                              // to the nearest ray
+                        float fork = 0.16 * smoothstep(0.35, 0.9, u);                     // past a third each ray splits in two
+                        float wR = lerp(0.075, 0.03, u);                                  // tapering out
+                        half ray = 1 - smoothstep(wR, wR + fwR * 1.2, abs(dR - fork));
+                        ray *= smoothstep(0.02, 0.12, u) * (1 - 0.7 * smoothstep(0.78, 0.93, u));   // stopping short of the margin
+                        float fwU = max(fwidth(u), 1e-3);
+                        half rim = smoothstep(0.985 - fwU * 2.0, 0.985, u) * smoothstep(0.995 + fwU, 0.995, u) * 0 + smoothstep(0.988 - fwU * 1.5, 0.988, u);
+                        cardA = lerp(0.8, 0.5, smoothstep(0.0, 0.85, u)) * lerp(1, 1.3, edgeV * edgeV);
+                        cardA = saturate(cardA + 0.2 * ray);
+                        cardA = lerp(cardA, 0.6, rim);
+                        // over the body the fin is solid (the body mustn't show through it); the veil starts beyond
+                        half nearRay = saturate(1 - dR * 2.5);                            // 1 on a ray, 0 midway between
+                        float solidR = solid * (1 + 0.38 * nearRay * nearRay);           // the solid core streaks out along the rays
+                        cardA = lerp(1, cardA, smoothstep(solidR * 0.8, solidR + 0.1, u));
+                        color = lerp(color, color * 1.25 + albedo * 0.06, ray);
+                        color = lerp(color, color * 1.15 + albedo * 0.12, rim);              // a margin a shade lighter than the fin
+                        // light through the membrane from behind, in its own colour
+                        half backT = saturate(dot(viewDir, -light.direction) * 0.5 + 0.5);
+                        color += albedo * albedo * light.color * shadow * backT * 0.5;
+                        color += albedo * 0.1;                                              // a little of its own glow
+                        half sheen = exp(-pow((u - 0.72) / 0.07, 2));                      // a faint lighter band before the margin
+                        color += albedo * 0.18 * sheen;
+                    }
+                    else cardA = lerp(1, cardA, smoothstep(0.9, 0.97, mw)) * smoothstep(0.3, 0.6, mw);   // solid at the root
+                    half3 tint = albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 1e-3);       // the hue at full value
+                    color = lerp(color, color * tint * 1.25, 0.45);                                  // stained glass, not grey film
+                    color += tint * albedo * (0.3 + 0.5 * saturate(dot(viewDir, -light.direction))) * light.color * shadow;
+                }
+                #endif
                 return half4(MixFog(color, i.fogFactor), cardA);
             }
             ENDHLSL
@@ -924,7 +1079,8 @@ Shader "Evolution/VertexLit"
                     wp += EvoCardOffset(v.uv, r, cross(r, _LightDirection));
                     o.card = float4(v.uv.xy, 1, v.uv.w);
                 }
-                #endif
+                else if (_EvoPondSway > 0) wp += EvoPondSway(v.uv.x, v.uv.y, v.uv.w);   // (as the forward pass: else the
+                #endif                                                                  //  shadows, depth and AO lag the stems)
                 float3 positionWS = EvoCurve(wp);
                 float3 normalWS = TransformObjectToWorldNormal(nrmOS);
                 o.positionCS = ApplyShadowClamping(TransformWorldToHClip(ApplyShadowBias(positionWS, normalWS, _LightDirection)));
@@ -963,7 +1119,7 @@ Shader "Evolution/VertexLit"
             #pragma multi_compile_local _ _EVO_FOLIAGE
 
             struct Attributes { float4 positionOS : POSITION; float4 uv : TEXCOORD0; float4 emerge : TEXCOORD2; UNITY_VERTEX_INPUT_INSTANCE_ID };
-            struct DepthV { float4 positionCS : SV_POSITION; float2 uv : TEXCOORD0; float4 card : TEXCOORD1; };
+            struct DepthV { float4 positionCS : SV_POSITION; float2 uv : TEXCOORD0; float4 card : TEXCOORD1; float3 wp : TEXCOORD2; float pat : TEXCOORD3; };
 
             DepthV vert(Attributes v)
             {
@@ -978,9 +1134,12 @@ Shader "Evolution/VertexLit"
                 o.card = 0;
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_TEXTURED)
                 if (v.uv.z > 0) { wp += EvoCardOffset(v.uv, UNITY_MATRIX_V[0].xyz, UNITY_MATRIX_V[1].xyz); o.card = float4(v.uv.xy, 1, v.uv.w); }
+                else if (_EvoPondSway > 0) wp += EvoPondSway(v.uv.x, v.uv.y, v.uv.w);
                 #endif
                 o.positionCS = TransformWorldToHClip(EvoCurve(wp));
+                o.wp = wp;
                 o.uv = TRANSFORM_TEX(v.uv.xy, _BaseMap);
+                o.pat = v.emerge.z;            // (on a creature mesh TEXCOORD2 is the CG skin data: z its pattern)
                 return o;
             }
 
@@ -991,7 +1150,9 @@ Shader "Evolution/VertexLit"
                 #endif
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_TEXTURED)
                 if (i.card.z > 0.5) clip(EvoCardMask(i.card.xy, i.card.w));
+                else EvoPondFade(i.wp, i.positionCS.xy);
                 #endif
+                EvoVeilClip(i.pat);
                 return 0;
             }
             ENDHLSL
@@ -1015,7 +1176,7 @@ Shader "Evolution/VertexLit"
             #pragma multi_compile_local _ _EVO_FOLIAGE
 
             struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; float4 uv : TEXCOORD0; float4 emerge : TEXCOORD2; UNITY_VERTEX_INPUT_INSTANCE_ID };
-            struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; float2 uv : TEXCOORD1; float4 card : TEXCOORD2; };
+            struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; float2 uv : TEXCOORD1; float4 card : TEXCOORD2; float3 wp : TEXCOORD3; float pat : TEXCOORD4; };
 
             Varyings vert(Attributes v)
             {
@@ -1030,10 +1191,13 @@ Shader "Evolution/VertexLit"
                 o.card = 0;
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_TEXTURED)
                 if (v.uv.z > 0) { wp += EvoCardOffset(v.uv, UNITY_MATRIX_V[0].xyz, UNITY_MATRIX_V[1].xyz); o.card = float4(v.uv.xy, 1, v.uv.w); }
+                else if (_EvoPondSway > 0) wp += EvoPondSway(v.uv.x, v.uv.y, v.uv.w);
                 #endif
                 o.positionCS = TransformWorldToHClip(EvoCurve(wp));
+                o.wp = wp;
                 o.normalWS = TransformObjectToWorldNormal(nrmOS);
                 o.uv = TRANSFORM_TEX(v.uv.xy, _BaseMap);
+                o.pat = v.emerge.z;            // (on a creature mesh TEXCOORD2 is the CG skin data: z its pattern)
                 return o;
             }
 
@@ -1044,7 +1208,9 @@ Shader "Evolution/VertexLit"
                 #endif
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_TEXTURED)
                 if (i.card.z > 0.5) clip(EvoCardMask(i.card.xy, i.card.w));
+                else EvoPondFade(i.wp, i.positionCS.xy);
                 #endif
+                EvoVeilClip(i.pat);
                 return half4(NormalizeNormalPerPixel(i.normalWS), 0);
             }
             ENDHLSL

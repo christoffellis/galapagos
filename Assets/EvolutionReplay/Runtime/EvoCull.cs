@@ -75,5 +75,43 @@ namespace EvolutionReplay
             float sc = Mathf.Sqrt(Mathf.Max(sx, Mathf.Max(sy, sz)));
             return Visible(m.MultiplyPoint3x4(b.center), b.extents.magnitude * sc, castsShadow);
         }
+
+        /// <summary>Bounds that let Unity cull nothing (the old default for every instanced draw).</summary>
+        public static readonly Bounds Huge = new Bounds(Vector3.zero, Vector3.one * 1e5f);
+        public static bool tightBounds = true;
+
+        /// <summary>World box round n instances of a mesh (local bounds lb) drawn with m[start..start+n), each a
+        /// sphere (scaled by grow) grown by pad (sway, flex, animation) and lowered by the globe bend as the shader does (EvoCurve).
+        /// Given as a draw's worldBounds it lets Unity skip the shadow cascades (and the shadow distance) the batch
+        /// doesn't reach; with the old huge bounds every batch was drawn into all four cascades.</summary>
+        public static Bounds InstanceBounds(Matrix4x4[] m, int start, int n, in Bounds lb, float pad = 0.5f, float grow = 1f)
+        {
+            if (!tightBounds || n <= 0 || frame != Time.frameCount) return Huge;
+            Vector3 lc = lb.center;
+            float lr = lb.extents.magnitude * grow;
+            float x0 = float.MaxValue, y0 = float.MaxValue, z0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue, z1 = float.MinValue;
+            for (int i = start, e = start + n; i < e; i++)
+            {
+                ref readonly var t = ref m[i];
+                float sx = t.m00 * t.m00 + t.m10 * t.m10 + t.m20 * t.m20, sy = t.m01 * t.m01 + t.m11 * t.m11 + t.m21 * t.m21,
+                      sz = t.m02 * t.m02 + t.m12 * t.m12 + t.m22 * t.m22;
+                float r = lr * Mathf.Sqrt(Mathf.Max(sx, Mathf.Max(sy, sz))) + pad;
+                float cx = t.m00 * lc.x + t.m01 * lc.y + t.m02 * lc.z + t.m03,
+                      cy = t.m10 * lc.x + t.m11 * lc.y + t.m12 * lc.z + t.m13,
+                      cz = t.m20 * lc.x + t.m21 * lc.y + t.m22 * lc.z + t.m23;
+                if (curve > 0f)
+                {   // the shader drops each vertex by d^2 * curve: drop the centre, and grow by the slope across the sphere
+                    float dx = cx - curveCentre.x, dz = cz - curveCentre.z, d2 = dx * dx + dz * dz;
+                    cy -= d2 * curve;
+                    r += 2f * Mathf.Sqrt(d2) * curve * r + r * r * curve;
+                }
+                if (cx - r < x0) x0 = cx - r; if (cx + r > x1) x1 = cx + r;
+                if (cy - r < y0) y0 = cy - r; if (cy + r > y1) y1 = cy + r;
+                if (cz - r < z0) z0 = cz - r; if (cz + r > z1) z1 = cz + r;
+            }
+            var b = new Bounds();
+            b.SetMinMax(new Vector3(x0, y0, z0), new Vector3(x1, y1, z1));
+            return b;
+        }
     }
 }

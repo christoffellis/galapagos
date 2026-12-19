@@ -394,7 +394,7 @@ namespace EvolutionReplay.Sim
                 score[2] = Math.Max(Gx("fins"), Math.Max(Gx("filter"), Gx("tentacles") * 0.8));
                 score[3] = Math.Max(Gx("wings"), Gx("gas_sac"));
                 score[4] = Math.Max(Gx("shell"), Math.Max(Gx("spikes"), Gx("horns")));
-                score[5] = Math.Max(Gx("venom"), Math.Max(Gx("poison_skin"), Gx("glow") * 0.8));
+                score[5] = Math.Max(Gx("venom"), Math.Max(2.0 * SimTables.SkinToxin(Gx("poison_skin")), Gx("glow") * 0.8));   // (poison_skin up to POISON_FROM is tolerance only)
                 score[6] = Math.Max(Gx("dig_claws"), Gx("roots") * 0.8);
                 for (int f = 0; f < score.Length; f++) if (score[f] > lean) { lean = score[f]; fl = f; }
                 if (lean < 0.35) fl = -1;                              // nothing stands out: a plain alien name
@@ -437,9 +437,10 @@ namespace EvolutionReplay.Sim
             var adj = new List<string>();
             if (Gx("size") > 1.6) adj.Add("Giant"); else if (Gx("size") < 0.7) adj.Add("Tiny");
             foreach (var (gene, word) in new[] { ("spikes", "Spined"), ("shell", "Armoured"), ("horns", "Horned"), ("claws", "Pincered"), ("trunk", "Long-nosed"),
-                ("glow", "Glowing"), ("camo", "Hidden"), ("venom", "Venomous"), ("tail", "Long-tailed"), ("poison_skin", "Poison"), ("frill", "Frilled"),
+                ("glow", "Glowing"), ("camo", "Hidden"), ("venom", "Venomous"), ("tail", "Long-tailed"), ("frill", "Frilled"),
                 ("eye_stalks", "Stalk-eyed"), ("ears", "Big-eared"), ("ink", "Inky"), ("heat_pits", "Pit-nosed"), ("brood", "Brooding") })
                 if (Gx(gene) > 0.7) adj.Add(word);
+            if (SimTables.SkinToxin(Gx("poison_skin")) > SimTables.TOXIN_SHOWN) adj.Add("Poison");
             if (eyes == 0) adj.Add("Blind");
             else if (eyes >= 3) adj.Add(new[] { "", "", "", "Three", "Four" }[Math.Min(eyes, 4)] + "-eyed");
             if (Gx("antennae") > 0.7 && eyes == 0) { if (adj.Count > 0) adj.RemoveAt(adj.Count - 1); adj.Add("Feeler"); }

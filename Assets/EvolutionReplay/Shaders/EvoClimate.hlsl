@@ -8,6 +8,7 @@ float4 _EvoWeatherDir[6];     // xyz direction (Unity space), w frequency
 float4 _EvoWeatherPhase[6];   // x: current phase of each wave (advanced on the CPU)
 float4 _EvoSunDir;            // xyz toward the sun, w the sun's declination (season)
 float _EvoPlanetR;            // planet radius; 0 on flat runs
+float _EvoWarm;               // the air's greenhouse warmth, temperature units (Sim.AirEffects; 0 for Earth's air)
 
 float EvoWave(float3 n, int k) { return sin(dot(n, _EvoWeatherDir[k].xyz) * _EvoWeatherDir[k].w + _EvoWeatherPhase[k].x); }
 
@@ -19,7 +20,7 @@ float EvoTemperature(float3 p)
     float wt = (EvoWave(n, 0) + EvoWave(n, 1) + EvoWave(n, 2)) / 3.0;
     float light = max(0, dot(n, _EvoSunDir.xyz));
     float elev = length(p) - _EvoPlanetR;                 // colder up the mountains
-    return clamp(0.02 + 0.98 * pow(base, 1.6) + 0.12 * wt - 0.07 * (1 - light) - 0.02 * max(0, elev - 3), 0, 1.1);
+    return clamp(0.02 + 0.98 * pow(base, 1.6) + 0.12 * wt - 0.07 * (1 - light) - 0.02 * max(0, elev - 3) + _EvoWarm, 0, 1.1);
 }
 
 float EvoRain(float3 p)

@@ -137,6 +137,73 @@ namespace EvolutionReplay
             Round(r, new Color(Ink.r, Ink.g, Ink.b, 0.12f), r.width * 0.5f, 1f);
         }
 
+        // ------------------------------------------------------------ text inputs: one look for every field in the game
+        // A near-white box with a hairline edge (a teal ring while typing) and ink text, on any backdrop: the paper cards,
+        // the dark panels and the menu alike. The styles are cut free of the skin's text field textures (background and
+        // the hi-dpi scaledBackgrounds): FieldStyle starts from the label style, which has none.
+        public static readonly Color FieldFill = new Color(1f, 1f, 1f, 0.94f), FieldFillFocused = Color.white;
+
+        /// <summary>A text input style: ink text, no background of its own (InputBox draws it).</summary>
+        public static GUIStyle FieldStyle(int size, bool area = false, Font f = null, int padX = 12, int padY = 10)
+        {
+            Init();
+            // from the plain label style, never the skin's text field: that one carries its dark box images (and hi-dpi
+            // copies of them) which still draw over our light box even with its backgrounds cleared
+            var st = new GUIStyle(GUI.skin.label)
+            {
+                font = f ?? font, fontSize = size, alignment = area ? TextAnchor.UpperLeft : TextAnchor.MiddleLeft, wordWrap = area,
+                padding = new RectOffset(padX, padX, area ? padY : 0, area ? padY : 0), border = new RectOffset(0, 0, 0, 0),
+                margin = new RectOffset(0, 0, 0, 0), clipping = TextClipping.Clip,
+            };
+            ClearBackgrounds(st, Ink);
+            return st;
+        }
+
+        /// <summary>Strip a style's backgrounds (every state, the hi-dpi ones too) and set its text colour.</summary>
+        public static void ClearBackgrounds(GUIStyle st, Color text)
+        {
+            foreach (var s in new[] { st.normal, st.hover, st.active, st.focused, st.onNormal, st.onHover, st.onActive, st.onFocused })
+            { s.background = null; s.scaledBackgrounds = new Texture2D[0]; s.textColor = text; }
+        }
+
+        /// <summary>The box behind an input: light fill, a hairline edge, a teal ring while focused. alpha fades it.</summary>
+        public static void InputBox(Rect r, bool focused, float radius = 10f, float alpha = 1f)
+        {
+            var fill = focused ? FieldFillFocused : FieldFill; fill.a *= alpha;
+            var edge = focused ? Teal : new Color(Ink.r, Ink.g, Ink.b, 0.18f); edge.a *= alpha;
+            Round(r, fill, radius);
+            Round(r, edge, radius, focused ? 1.5f : 1f);
+        }
+
+        static GUIStyle inputStyle, areaStyle, placeholderStyle;
+
+        /// <summary>A text input (name: its control name, for focus): the box, the field, a placeholder while empty and
+        /// unfocused. style: a FieldStyle of your own (size, font); null for the standard one.</summary>
+        public static string TextInput(string name, Rect r, string value, int max, string placeholder = null, bool password = false,
+                                       bool area = false, GUIStyle style = null, float radius = 10f, float alpha = 1f)
+        {
+            Init();
+            inputStyle ??= FieldStyle(15);
+            areaStyle ??= FieldStyle(15, true);
+            placeholderStyle ??= new GUIStyle(body) { fontSize = 15, normal = { textColor = new Color(Ink.r, Ink.g, Ink.b, 0.38f) } };
+            var st = style ?? (area ? areaStyle : inputStyle);
+            value ??= "";
+            bool focused = GUI.GetNameOfFocusedControl() == name;
+            InputBox(r, focused, radius, alpha);
+            if (value.Length == 0 && !focused && !string.IsNullOrEmpty(placeholder))
+            {
+                var ph = new GUIStyle(placeholderStyle) { font = st.font, fontSize = st.fontSize, alignment = st.alignment, padding = st.padding };
+                ph.normal.textColor = new Color(Ink.r, Ink.g, Ink.b, 0.38f * alpha);
+                GUI.Label(r, placeholder, ph);
+            }
+            var cc = GUI.skin.settings.cursorColor; var sc = GUI.skin.settings.selectionColor;
+            GUI.skin.settings.cursorColor = Ink; GUI.skin.settings.selectionColor = new Color(Teal.r, Teal.g, Teal.b, 0.35f);
+            GUI.SetNextControlName(name);
+            string v = password ? GUI.PasswordField(r, value, '*', max, st) : area ? GUI.TextArea(r, value, max, st) : GUI.TextField(r, value, max, st);
+            GUI.skin.settings.cursorColor = cc; GUI.skin.settings.selectionColor = sc;
+            return password || area ? v : v.Replace("\n", "").Replace("\r", "").Replace("\t", "");
+        }
+
         /// <summary>A dark rounded toast (event banners).</summary>
         public static void Toast(Rect r, string text, float alpha = 1f)
         {

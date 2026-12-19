@@ -8,6 +8,41 @@ namespace EvolutionReplay.Sim
     public static class SimTables
     {
         // New genes go on the end so the old indices (and colour at 12..14) stay put.
+        /// <summary>The creature's form: how its body is drawn, -1..1 each (0 = the plain middle). These genes are NEUTRAL:
+        /// the sim never reads them (not in BodyPlanDist, mate choice, stats or the species analysis), and they mutate on
+        /// their own dice (SimKernel.FormDie), so adding them changed no run's results. They are inherited and drift, so
+        /// lineages come apart in look over time and a hybrid shows a blend. CreatureForm reads them (plus a little of the
+        /// lineage's taste, for runs from before them).
+        /// "Could be functional" notes say where a real cost or use would fit, if selection should ever shape them.</summary>
+        public static readonly string[] FORM = {
+            // body grammar
+            "neck_root",     // -1 the neck rises from low on the chest (an S-curve) .. 1 from high on the withers.
+                             //    Could be functional: a high root reaches browse, a low one keeps the head low for grazing.
+            "knees",         // -1 every knee bends back .. 0 the usual (elbows back, knees forward) .. 1 every knee forward.
+                             //    Could be functional: gait (a forward-kneed strider's long stride: speed against stability).
+            "hump",          // -1 heavy haunches .. 1 a shoulder hump. Could be functional: a hump as a fat store (starvation).
+            "pinch",         // > 0: the trunk pinched into segments (an arthropod's look)
+            // skull
+            "skull_len",     // -1 short and deep .. 1 long and low
+            "snout",         // -1 a flat face .. 1 a long snout. Could be functional: reach into burrows / water.
+            "hook",          // -1 an upturned snout .. 1 hooked down
+            "jaw",           // -1 a slim jaw, overbite .. 1 a heavy underslung jaw. Could be functional: bite force.
+            "crest",         // > 0: a bony crest along the skull. Could be functional: display (mate choice), heat.
+            "cheek",         // > 0: flared cheeks, a wide skull
+            "keratin",       // > 0: the snout turns to horn: a toothless beak at 1. Could be functional: seed cracking (diet).
+            // the row of growths along the back (how much of it: the spikes gene; this is only its shape)
+            "row_peak",      // where it's tallest: -1 over the tail root .. 1 up the neck
+            "row_span",      // -1 a short patch .. 1 the whole back from the head down the tail
+            "row_flat",      // -1 round cones .. 1 flat plates
+            "row_web",       // > 0: skin webbed between them (a sail at 1)
+            "row_count",     // -1 a few big ones .. 1 many small ones
+            "row_curl",      // -1 leaning forward .. 1 swept back and hooked
+            // growths on the head: horns (pierce-tipped head chains), ears, the frill
+            "horn_curl",     // -1 straight .. 1 curled round (a ram's). Could be functional: fight style (ram vs stab).
+            "horn_flat",     // > 0: flattened blades (palmate). Could be functional: display.
+            "horn_branch",   // > 0: tines branching off (antlers)
+            "frill_web" };   // -1 separate spines/petals .. 1 one webbed shield
+
         public static readonly string[] GENES = new[] { "size", "legs", "leg_len", "eyes", "eye_size", "eye_side", "mouth", "diet",
             "leaf", "wings", "horns", "fat", "r", "g", "b",
             "shell", "spikes", "fins", "antennae", "trunk", "claws", "glow", "camo",
@@ -40,9 +75,16 @@ namespace EvolutionReplay.Sim
             "carrion",
             // hoarding (0..1): a fed animal eating fruit carries this share of what it takes home (its site: where it nests,
             // or its kind's home) and leaves it in a store there that its look-alikes eat from when hungry (SimKernel: stores)
-            "hoard" }).ToArray();
+            "hoard" }).Concat(FORM).Concat(new[] {
+            // the gut and teeth (0..1): what part of a plant it lives on (SimKernel.GutEff). 0 a short gut for soft, rich
+            // fruit (a frugivore) .. 0.5 leaves and shoots off bushes and trees (a browser) .. 1 a long fermenting gut and
+            // grinding teeth for grass (a grazer). Each food is worth most to the gut made for it, little to the others.
+            "gut" }).ToArray();
         public static readonly Dictionary<string, int> G = Index(GENES);
-        public const int NG = 185;
+        public const int NG = 185 + 21 + 1;
+        public const int FORM_BASE = 185;           // the form genes (FORM): neutral, FORM_BASE .. FORM_END - 1
+        public const int FORM_END = FORM_BASE + 21;
+        public const int G_GUT = FORM_END;          // the gut (after the form genes: genes added since go on the end)
         public const int G_SIG_HUE = LimbChains.END, G_SIG_AMP = G_SIG_HUE + 1, G_PREF_HUE = G_SIG_HUE + 2, G_PREF_W = G_SIG_HUE + 3,
                          G_SHAPE_W = G_SIG_HUE + 4, G_CARRION = G_SIG_HUE + 5, G_HOARD = G_SIG_HUE + 6;
         // the genes the body plan is read from (SimKernel.ShapeMatch); fixed indices for Burst, checked below
@@ -65,8 +107,22 @@ namespace EvolutionReplay.Sim
             ("filter", 0.10, 0.003), ("poison_skin", 0.02, 0.004), ("ink", 0.05, 0.003), ("frill", 0.03, 0.001),
             ("brood", 0.15, 0.003), ("roots", 0.10, 0.003) };
 
+        // poison_skin is two things, in order (as in poison frogs and monarchs, which first tolerate a toxin, then store it):
+        // up to POISON_FROM it is only the gut's tolerance of toxins (toxic plants, rotten meat: SimKernel.Tolerance), cheap
+        // and invisible, which most grazers evolve. Only what lies above it is toxin stored in the skin (SkinToxin): it
+        // poisons biters, costs dearly (POISON_UP on top of the part's upkeep) and shows as warning stripes (CreatureBuilder).
+        public const double POISON_FROM = 0.6, POISON_UP = 0.03;
+        /// <summary>The toxin stored in the skin for a poison_skin value: 0 up to POISON_FROM (tolerance only).</summary>
+        public static double SkinToxin(double poisonSkin) => Math.Max(0.0, poisonSkin - POISON_FROM);
+        /// <summary>The skin toxin from which an animal reads (and is named) as poisonous.</summary>
+        public const double TOXIN_SHOWN = 0.1;
+
+        /// <summary>A plant eater's guild from its gut gene: 0 a frugivore (fruit), 1 a browser (leaves), 2 a grazer (grass).</summary>
+        public static int Guild(double gut) => gut < 0.33 ? 0 : gut < 0.67 ? 1 : 2;
+        public static readonly string[] GUILDS = { "frugivore", "browser", "grazer" };
+
         public static readonly double[] LO = new double[NG], HI = new double[NG], START = new double[NG];
-        public static readonly long[] IS_PART = new long[NG], IS_COLOUR = new long[NG], IS_MIRROR = new long[NG], IS_CHAIN = new long[NG];
+        public static readonly long[] IS_PART = new long[NG], IS_COLOUR = new long[NG], IS_MIRROR = new long[NG], IS_CHAIN = new long[NG], IS_FORM = new long[NG];
 
         static SimTables()
         {
@@ -88,6 +144,9 @@ namespace EvolutionReplay.Sim
             foreach (var (n, lo, hi, st) in new[] { ("sig_hue", 0.0, 1.0, 0.5), ("sig_amp", 0.0, 1.0, 0.3), ("pref_hue", 0.0, 1.0, 0.5), ("pref_width", 0.05, 0.5, 0.1),
                                                      ("shape_width", 0.4, 8.0, 2.0), ("carrion", 0.0, 1.0, 0.0), ("hoard", 0.0, 1.0, 0.05) })
             { LO[G[n]] = lo; HI[G[n]] = hi; START[G[n]] = st; }
+            if (G["neck_root"] != FORM_BASE || FORM_END != FORM_BASE + FORM.Length || G["gut"] != G_GUT) throw new InvalidOperationException("SimTables: form genes moved");
+            for (int q = FORM_BASE; q < FORM_END; q++) { LO[q] = -1.0; HI[q] = 1.0; START[q] = 0.0; IS_FORM[q] = 1; }
+            LO[G_GUT] = 0.0; HI[G_GUT] = 1.0; START[G_GUT] = 0.5;
             foreach (var n in MIRRORS) IS_MIRROR[G[n]] = 1;
             foreach (var p in PARTS) IS_PART[G[p.name]] = 1;
             IS_COLOUR[G["r"]] = 1; IS_COLOUR[G["g"]] = 1; IS_COLOUR[G["b"]] = 1;
@@ -109,6 +168,11 @@ namespace EvolutionReplay.Sim
         public static readonly double[] PG_HI = { 3.5, 1, 2.0, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
         public static readonly double[] PG_SD = { 0.15, 0.07, 0.09, 0.07, 0.07, 0.07, 0.035, 0.035, 0.07, 0.07, 0.07, 0.07 };
         public const double PG_MUT = 0.35;
+        // fleshy fruit: only a plant whose sugar is above FLESH_FROM bears fruit an animal can eat (full at FLESH_FROM +
+        // FLESH_SPAN). Below it its seeds are dry: they blow on the wind (SimRun.PlantTick: DRY_WIND) instead of riding in
+        // a gut. Founders: FRUIT_SHARE of the land plants start fleshy, the rest dry (SimRun: FRUIT_SUGAR, DRY_SUGAR).
+        public const double FLESH_FROM = 0.45, FLESH_SPAN = 0.4;
+        public static double Fleshy(double sugar) => Math.Min(1.0, Math.Max(0.0, (sugar - FLESH_FROM) / FLESH_SPAN));
         // each kind's starting genes, [kind][gene]       bush  tree  island kelp  thorn nut
         public static readonly double[,] PG_DEF = Transpose(new double[,] {
             { 0.6, 2.0, 0.6, 0.6, 0.7, 1.0 },             // height
@@ -190,9 +254,10 @@ namespace EvolutionReplay.Sim
             foreach (var (gene, label) in new[] { ("trunk", "trunked"), ("claws", "clawed"), ("glow", "glowing"), ("camo", "camouflaged"),
                 ("tail", "tailed"), ("gas_sac", "floater"), ("dig_claws", "digger"), ("venom", "venomous"), ("tentacles", "tentacled"),
                 ("eye_stalks", "stalk-eyed"), ("heat_pits", "heat-sensing"), ("ears", "big-eared"), ("jump_legs", "jumper"),
-                ("filter", "filter-feeder"), ("poison_skin", "poisonous"), ("ink", "inker"), ("frill", "frilled"),
+                ("filter", "filter-feeder"), ("ink", "inker"), ("frill", "frilled"),
                 ("brood", "brooder"), ("roots", "rooted") })
                 if (g(gene) > 0.7) k.Add(label);
+            if (SkinToxin(g("poison_skin")) > TOXIN_SHOWN) k.Add("poisonous");
             if (g("nest") > 0.5) k.Add("nester");
             return k;
         }

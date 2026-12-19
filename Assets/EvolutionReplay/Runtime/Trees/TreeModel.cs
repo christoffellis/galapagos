@@ -46,6 +46,11 @@ namespace EvolutionReplay.Trees
         public double windExp = 0.3;
         /// <summary>Frontal area of a leaf cell relative to its light-catching area (leaves fold and stream in wind).</summary>
         public double leafDrag = 0.3;
+        /// <summary>Pipe model: how much of its children's summed cross-section a branch carries (1 = da Vinci's rule, every
+        /// twig's wood running down to the root). Below 1 the trunk is that share of the sum, but never thinner than its
+        /// thickest child, so tips keep their size and big crowns stop forcing huge bases; where the thinner wood can't
+        /// carry its load, loadBearingWood thickens it, so bending, not the cell count, sets what height costs.</summary>
+        public double pipeArea = 1.0;
 
         public static TreeModel Reference() => new TreeModel();
 
@@ -53,6 +58,7 @@ namespace EvolutionReplay.Trees
         {
             steps = 60, maxCells = 4000, decayMax = 1.0, evolvePasses = true, selfPrune = true, shadeDeath = true, plot = 8,
             loadBearingWood = true, woodStrength = 1500, wind = 0.03,
+            pipeArea = 1.0 / 3.0,       // (was 1: tall, many-celled trees grew very thick bases and paid for all that wood)
         };
 
         /// <summary>Wind pressure at height y.</summary>

@@ -102,6 +102,8 @@ namespace EvolutionReplay
             Add("hands1", "A grasping part buds in your line (claws, trunk or tentacles)", Pillar.Hands, 30);
             Add("hands2", "Grasping parts take hold in your line", Pillar.Hands, 35);
             Add("hands3", "Strong grasping parts in your line", Pillar.Hands, 35);
+            Add("fire", "Fire: you carried a flame on a stick", Pillar.Hands, 30);
+            Add("hearth", "A hearth by your home", Pillar.Hands, 25);
             for (int b = 0; b < BiomeNames.Length; b++)
             {
                 Add("visit" + b, "Walked the " + BiomeNames[b], Pillar.Range, 5);

@@ -105,7 +105,7 @@ namespace EvolutionReplay.Sim
                                     double ddx = bpos[bi * 3] - px_, ddy = bpos[bi * 3 + 1] - py_, ddz = bpos[bi * 3 + 2] - pz_;
                                     if (ddx * ddx + ddy * ddy + ddz * ddz >= scan * scan || berries[bi] * (1.0 - diet) * bval[bi] <= 0.5) { b = bgrid_next[bi]; continue; }
                                 }
-                                double v = berries[bi] * (1.0 - diet) * FoodEff(bkind[bi], st4, gi, fly_now, bfh[bi], bpg[bi * NPG + PG_TH]) * bval[bi];
+                                double v = berries[bi] * (1.0 - diet) * FoodEff(bkind[bi], st4, gi, fly_now, bfh[bi], bpg[bi * NPG + PG_TH], bhard[bi]) * bval[bi];
                                 if (v > 0.5)
                                 {
                                     Local(px_, py_, pz_, hx, hy, hz, bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], out double dx, out double dy, out double d);
@@ -211,7 +211,7 @@ namespace EvolutionReplay.Sim
                         for (long b = bgrid_head[c]; b >= 0; b = bgrid_next[(int)b])
                         {
                             int bi = (int)b;
-                            double eff = FoodEff(bkind[bi], st(si + 4), gi, fly, bfh[bi], bpg[bi * NPG + PG_TH]);
+                            double eff = FoodEff(bkind[bi], st(si + 4), gi, fly, bfh[bi], bpg[bi * NPG + PG_TH], bhard[bi]);
                             if (bfallow[bi] == 0 && eff > 0.0 && Dist3(bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], px, py, pz) < reach) s += eff;
                         }
                     if (diet > 0.05 && !fly)

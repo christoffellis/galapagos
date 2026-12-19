@@ -95,8 +95,16 @@ namespace EvolutionReplay
             }
             if (f.deaths.Count > 0 && born != null)
             {
-                int n0 = deathTicks.Length;
-                Array.Resize(ref deathTicks, n0 + f.deaths.Count); Array.Resize(ref deathIds, n0 + f.deaths.Count);
+                // grown by doubling, not to the exact size every frame (that copied the whole history each time); the room
+                // past deathCount holds int.MaxValue ticks, past any real one, so UpperBound and DeathRange never reach it
+                int n0 = deathCount, need = n0 + f.deaths.Count;
+                if (need > deathTicks.Length)
+                {
+                    int cap = Math.Max(need, deathTicks.Length * 2 + 256), old = deathTicks.Length;
+                    Array.Resize(ref deathTicks, cap); Array.Resize(ref deathIds, cap);
+                    for (int i = old; i < cap; i++) deathTicks[i] = int.MaxValue;
+                }
+                deathCount = need;
                 int q = n0;
                 foreach (var d in f.deaths)
                 {
@@ -166,6 +174,7 @@ namespace EvolutionReplay
                 int cut = UpperBound(deathTicks, before);
                 for (int i = 0; i < cut; i++) killer.Remove(deathIds[i]);
                 deathTicks = deathTicks[cut..]; deathIds = deathIds[cut..];
+                deathCount -= cut;
             }
             int sc = StoryIndex(before);
             if (sc > 0) story = story[sc..];

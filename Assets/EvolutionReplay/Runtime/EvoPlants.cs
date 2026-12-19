@@ -67,14 +67,22 @@ namespace EvolutionReplay
             public int FruitKey(int s, int v, int level) => (((((s * Variants + v) * 5 + level) * HueBins + fruit) * 3 + sugar) * 3 + cold) * 4 + succ * 2 + broad;
         }
 
-        // leaf hue differences are exaggerated so lineages that have drifted apart are easy to tell apart
-        static int LeafBin(float hue) => Mathf.Clamp(Mathf.FloorToInt(Mathf.Repeat(0.31f + (hue - 0.31f) * 2.2f, 1f) * HueBins), 0, HueBins - 1);
+        /// <summary>The leaf hue this world's light favours (Sim.LeafLight; the director sets it before the world is built).
+        /// Earth's green, 0.31, for runs made before stars and air could be chosen.</summary>
+        public static float LeafCentre = 0.31f;
+        // leaf hue differences are exaggerated so lineages that have drifted apart are easy to tell apart: round the hue
+        // the light favours (so a plant at the best hue shows its true colour), the short way round the hue circle
+        static int LeafBin(float hue)
+        {
+            float d = Mathf.Repeat(hue - LeafCentre + 0.5f, 1f) - 0.5f;
+            return Mathf.Clamp(Mathf.FloorToInt(Mathf.Repeat(LeafCentre + d * 2.2f, 1f) * HueBins), 0, HueBins - 1);
+        }
         static int HueBin(float hue) => Mathf.Clamp(Mathf.FloorToInt(Mathf.Repeat(hue, 1f) * HueBins), 0, HueBins - 1);
 
         static Look DefaultLook(Style st)
         {
             int s = (int)st;
-            return new Look { leaf = LeafBin(DefLeaf[s]), cold = 0, thorn = DefThorn[s] > 0.6f ? 2 : 0, wind = 0,
+            return new Look { leaf = LeafBin(DefLeaf[s] - 0.31f + LeafCentre), cold = 0, thorn = DefThorn[s] > 0.6f ? 2 : 0, wind = 0,
                               fruit = HueBin(DefFruit[s]), sugar = 1, hRel = 1f };
         }
 
@@ -532,12 +540,51 @@ namespace EvolutionReplay
             return mb.v.Count == 0 ? null : mb.ToMesh($"Plant {st} {variant} {state}");
         }
 
+        /// <summary>Check (EvoFrameProfile): every body and fruit built twice, in opposite orders, from the pooled builder
+        /// (MeshBuilder.Rent); any difference means a build leaks state into the next. Returns how many differ.</summary>
+        public int CheckPooledBuilds()
+        {
+            var keys = new List<(Style st, int v, int s, bool far, int fruit)>();
+            foreach (Style st in System.Enum.GetValues(typeof(Style)))
+                for (int v = 0; v < Variants; v++)
+                {
+                    for (int s = 0; s < 3; s++) { keys.Add((st, v, s, false, -1)); keys.Add((st, v, s, true, -1)); }
+                    for (int lv = 0; lv < 5; lv++) keys.Add((st, v, 0, false, lv));
+                }
+            string Sig(EvoWorld.MeshBuilder mb)
+            {
+                var h = new System.Text.StringBuilder();
+                h.Append(mb.v.Count).Append('/').Append(mb.t.Count).Append(mb.uv != null ? "u" : "-").Append(mb.uv1 != null ? "u1" : "-").Append(mb.uv2 != null ? "u2" : "-");
+                unchecked
+                {
+                    int x = 17;
+                    foreach (var q in mb.v) x = x * 31 + q.GetHashCode();
+                    foreach (var q in mb.n) x = x * 31 + q.GetHashCode();
+                    foreach (var q in mb.c) x = x * 31 + q.GetHashCode();
+                    foreach (var q in mb.t) x = x * 31 + q;
+                    if (mb.uv != null) foreach (var q in mb.uv) x = x * 31 + q.GetHashCode();
+                    if (mb.uv1 != null) foreach (var q in mb.uv1) x = x * 31 + q.GetHashCode();
+                    if (mb.uv2 != null) foreach (var q in mb.uv2) x = x * 31 + q.GetHashCode();
+                    h.Append(':').Append(x);
+                }
+                return h.ToString();
+            }
+            string Build((Style st, int v, int s, bool far, int fruit) k) =>
+                Sig(k.fruit < 0 ? BuildBody(k.st, k.v, k.s, DefaultLook(k.st), k.far) : BuildFruit(k.st, k.v, k.fruit, DefaultLook(k.st)));
+            var first = new string[keys.Count];
+            for (int i = 0; i < keys.Count; i++) first[i] = Build(keys[i]);
+            int bad = 0;
+            for (int i = keys.Count - 1; i >= 0; i--) if (Build(keys[i]) != first[i]) bad++;
+            building = null;
+            return bad;
+        }
+
         /// <summary>The body's geometry (no Unity objects, so it can be built and checked anywhere).</summary>
         EvoWorld.MeshBuilder BuildBody(Style st, int variant, int state, Look lk, bool far, Form given = null)
         {
             // soft-CG parts are one flat colour per role: the gradient is painted here, darker where each part meets
             // the ground or the piece below, lighter toward its top (Inspo/STYLE.md)
-            var mb = new EvoWorld.MeshBuilder { contact = 0.35f, topLift = 0.1f };
+            var mb = EvoWorld.MeshBuilder.Rent(0); mb.contact = 0.35f; mb.topLift = 0.1f;     // (every caller makes its mesh at once)
             var rng = new System.Random(1000 + (int)st * 31 + variant * 7);
             var form = given ?? FormOf(st, variant, state, lk);
             var leaf = Wilt(LeafColour(st, lk), state);
@@ -865,6 +912,7 @@ namespace EvolutionReplay
             if (off == (1 << set.at.Count) - 1) return null;
             set.without ??= new Dictionary<int, Mesh>();
             if (set.without.TryGetValue(off, out var done)) return done;
+            statWithout++;
             var tris = m.triangles;
             var keep = new List<int>(tris.Length);
             int at = 0;
@@ -905,7 +953,7 @@ namespace EvolutionReplay
 
         EvoWorld.MeshBuilder BuildFruit(Style st, int variant, int level, Look lk, bool close = false, Form given = null)
         {
-            var mb = new EvoWorld.MeshBuilder();
+            var mb = EvoWorld.MeshBuilder.Rent(1);                 // (every caller makes its mesh at once)
             building = new FruitSet();
             var rng = new System.Random(5000 + (int)st * 31 + variant * 7 + level);
             float r = variant / (float)Variants + 0.1f, phase = r * 6f;
@@ -990,19 +1038,44 @@ namespace EvolutionReplay
             l.m.Add(mat); l.g.Add(Mathf.Clamp01(grow));
         }
 
+        public static bool skipLTrees, skipPlants;            // profiling only: leave these draws out (EvoFrameProfile -profAlt)
+
+        // meshes drawn alone (L-trees, their fruit, most plant bodies) go through pooled renderers on the planet: an
+        // instanced call per single mesh was half the frame's render cost (EvoMeshPool). Small groups go too.
+        const int PoolMax = 4;
+        EvoMeshPool pool;
+        bool Pooling => EvoMeshPool.enabled && data.IsPlanet && world.root != null;
+        void PoolBegin()
+        {
+            if (!Pooling) { pool?.HideAll(); return; }
+            pool ??= new EvoMeshPool(rp.material, world.root.transform, "Evo plant");
+            Shader.SetGlobalFloat(GrowId, 1f);
+            pool.Begin();
+        }
+        /// <summary>The pooled renderers, for whoever tears the world down.</summary>
+        public void DisposePool() { pool?.Dispose(); pool = null; }
+
         void SubmitGrow(Dictionary<Mesh, (List<Matrix4x4> m, List<float> g)> bt, RenderParams p)
         {
+            if (skipLTrees) return;
+            bool pooling = Pooling && pool != null;
             growProps ??= new MaterialPropertyBlock();
             foreach (var kv in bt)
             {
                 var (l, gl) = kv.Value;
+                if (pooling && l.Count > 0 && l.Count <= PoolMax)
+                {   // a full-grown tree reads _EvoGrow 1: the renderers' value (a global; instanced draws carry their own)
+                    bool grown = true;
+                    for (int i = 0; i < gl.Count; i++) if (gl[i] != 1f) { grown = false; break; }
+                    if (grown) { for (int i = 0; i < l.Count; i++) pool.Draw(kv.Key, l[i], p.shadowCastingMode, 1f); continue; }
+                }
                 for (int s0 = 0; s0 < l.Count; s0 += chunk.Length)
                 {
                     int n = Mathf.Min(chunk.Length, l.Count - s0);
                     l.CopyTo(s0, chunk, 0, n); gl.CopyTo(s0, growChunk, 0, n);
                     growProps.SetFloatArray(GrowId, growChunk);
-                    var r = p; r.matProps = growProps;
-                    Graphics.RenderMeshInstanced(r, kv.Key, 0, chunk, n);
+                    var r = p; r.matProps = growProps; r.worldBounds = EvoCull.InstanceBounds(chunk, 0, n, kv.Key.bounds, 1f);
+                    Graphics.RenderMeshInstanced(r, kv.Key, 0, chunk, n); EvoFrameProf.Draw(EvoFrameProf.D_LTREES, n);
                 }
             }
         }
@@ -1067,6 +1140,7 @@ namespace EvolutionReplay
             public int used;
         }
         readonly Dictionary<long, LTree> ltrees = new Dictionary<long, LTree>();
+        public int LTreeCount => ltrees.Count;
         /// <summary>Live play: each plant's fruit straight from the sim (0..1; below 0: the slot is empty), every frame,
         /// instead of the track's 500-tick samples, so a plant you eat from empties as you eat. Null: from the track.</summary>
         public System.Func<int, float> liveFruit;
@@ -1121,6 +1195,8 @@ namespace EvolutionReplay
         /// L-tree's fruit has that same real size.</summary>
         public float LTreeFruitRefUnit = 1.1f;
         const int LBuildsPerFrame = 8;
+        /// <summary>Build counts (profiling, EvoFrameProfile): L-trees grown, their bodies and fruit made, eaten-fruit copies, trees evicted.</summary>
+        public static int statGrow, statBody, statFruit, statWithout, statEvict;
         int lBuilds, frameNo;
         public int LTreesDrawn { get; private set; }
 
@@ -1736,7 +1812,7 @@ namespace EvolutionReplay
             {
                 // near trees first: far ones only take half the budget; nothing for trees out of view
                 if (lBuilds >= (far ? LBuildsPerFrame / 2 : LBuildsPerFrame) || !inView) return true;
-                lBuilds++;
+                lBuilds++; statGrow++;
                 t = new LTree { body = Trees.TreeGrowth.Grow(life.tree, Trees.TreeForest.Model()), lk = LookOf(life, st), st = st };
                 t.crown = CrownMix(t.lk, pp);
                 t.unit = LTreeUnit(t.body);
@@ -1758,7 +1834,7 @@ namespace EvolutionReplay
             int bi = state * 2 + (far ? 1 : 0);
             if (t.bodies[bi] == null && lBuilds < LBuildsPerFrame && inView)
             {
-                lBuilds++;
+                lBuilds++; statBody++;
                 Form form;
                 if (state == 2) form = t.dead ??= LTreeForm(life.tree, t.body, true, t.unit, t.crown.x, t.crown.y);
                 else form = t.live ??= LTreeForm(life.tree, t.body, false, t.unit, t.crown.x, t.crown.y);
@@ -1805,7 +1881,7 @@ namespace EvolutionReplay
             int fi = level * 2 + (close ? 1 : 0);
             if (t.fruit[fi] != null) return t.fruit[fi];
             if (lBuilds >= LBuildsPerFrame || !inView) return close ? t.fruit[level * 2] : null;
-            lBuilds++;
+            lBuilds++; statFruit++;
             var mb = BuildFruit(t.st, v, level, t.lk, close, t.live);
             return t.fruit[fi] = mb.v.Count == 0 ? Register(null) : Register(mb.ToMesh("L-tree fruit"));
         }
@@ -1819,7 +1895,7 @@ namespace EvolutionReplay
             {
                 var t = ltrees[key];
                 foreach (var ms in new[] { t.bodies, t.fruit }) foreach (var mm in ms) if (mm != null) { batch.Remove(mm); batchFar.Remove(mm); growBatch.Remove(mm); growBatchFar.Remove(mm); UnityEngine.Object.Destroy(mm); }
-                ltrees.Remove(key);
+                ltrees.Remove(key); statEvict++;
             }
         }
 
@@ -1856,13 +1932,11 @@ namespace EvolutionReplay
                     kind = Mathf.Clamp(life.kind, 0, styleOf.Length - 1);
                     // sprouted since the last track sample: the record still shows its slot empty, but it's here
                     if (isDead && life.tick >= 0 && life.tick <= tick && tick - life.tick < data.bushTrackEvery * 1.5f) { isDead = false; full = 0f; vig = 1f; }
-                    lk = LookOf(life, styleOf[kind]);
                     pp = life.p;
                 }
                 else
                 {
                     kind = Mathf.Clamp(Mathf.RoundToInt(data.bushes[b].z), 0, styleOf.Length - 1);
-                    lk = DefaultLook(styleOf[kind]);
                     if (data.IsPlanet) pp = data.BushPosP(b, tick);
                 }
                 var st = styleOf[kind]; int v = b % Variants;
@@ -1881,16 +1955,20 @@ namespace EvolutionReplay
                     far = d2 > NearDist * NearDist;
                     gP = world.HeightP(pp);
                     inView = EvoCull.Visible(pp.normalized * (world.BaseR + gP + 5f), 12f, !far);   // a generous sphere: the tallest trees
-                    if (far) { lk.thorn = 0; lk.wind = 0; lk.wet = 0; lk.broad = 0; }
                 }
                 else inView = true;                                                              // flat: the copies are culled as they're added
                 float rot = (b * 137.508f) % 360f;
                 float g = data.IsPlanet ? gP : world.Height(p.x, p.y);
-                if (life.tree != null && (st == Style.Tree || st == Style.Bush) && data.IsPlanet && DrawLTree(b, life, st, pp, camPos, isDead, vig, full, grown, rot, g, far, tick))
+                if (life.tree != null && (st == Style.Tree || st == Style.Bush) && data.IsPlanet)
                 {
-                    drawn++;
-                    continue;
+                    long lt = EvoFrameProf.Now;
+                    bool asTree = DrawLTree(b, life, st, pp, camPos, isDead, vig, full, grown, rot, g, far, tick);
+                    EvoFrameProf.Lap(EvoFrameProf.P_LTREE, ref lt);
+                    if (asTree) { drawn++; continue; }
                 }
+                // its look (genes read into bins): only for the plants past the culls and not drawn as L-trees
+                lk = genes ? LookOf(life, styleOf[kind]) : DefaultLook(styleOf[kind]);
+                if (far) { lk.thorn = 0; lk.wind = 0; lk.wet = 0; lk.broad = 0; }
                 float jitter = 0.85f + 0.3f * ((b * 0.6180339f) % 1f);
                 // height gene: much taller (or squatter) plants, a little wider too
                 var scale = new Vector3(Mathf.Pow(lk.hRel, 0.35f), Mathf.Pow(lk.hRel, 0.85f), Mathf.Pow(lk.hRel, 0.35f)) * (jitter * grown);
@@ -1980,22 +2058,28 @@ namespace EvolutionReplay
                                           Vector3.one * Mathf.Lerp(0.6f, 1f, d.w));
                     Add(damMesh, m);
                 }
-            if (!draw) return;
+            if (!draw) { pool?.HideAll(); return; }
+            PoolBegin();
             Submit(batch, rp); Submit(batchFar, rpFar);
             SubmitGrow(growBatch, rp); SubmitGrow(growBatchFar, rpFar);
+            if (pool != null) { pool.End(); EvoFrameProf.Draw(EvoFrameProf.D_POOLED, pool.Shown); }
         }
 
         void Submit(Dictionary<Mesh, List<Matrix4x4>> bt, RenderParams p)
         {
+            if (skipPlants) return;
+            bool pooling = Pooling && pool != null;
             foreach (var kv in bt)
             {
                 var l = kv.Value;
                 if (l.Count == 0) continue;
+                if (pooling && l.Count <= PoolMax) { for (int i = 0; i < l.Count; i++) pool.Draw(kv.Key, l[i], p.shadowCastingMode, 1f); continue; }
                 for (int s0 = 0; s0 < l.Count; s0 += chunk.Length)
                 {
                     int n = Mathf.Min(chunk.Length, l.Count - s0);
                     l.CopyTo(s0, chunk, 0, n);
-                    Graphics.RenderMeshInstanced(p, kv.Key, 0, chunk, n);
+                    var r = p; r.worldBounds = EvoCull.InstanceBounds(chunk, 0, n, kv.Key.bounds, 1f);
+                    Graphics.RenderMeshInstanced(r, kv.Key, 0, chunk, n); EvoFrameProf.Draw(EvoFrameProf.D_PLANTS, n);
                 }
             }
         }

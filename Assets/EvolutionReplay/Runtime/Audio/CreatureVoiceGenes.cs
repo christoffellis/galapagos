@@ -39,7 +39,7 @@ namespace EvolutionReplay
         {
             size = v[0], neck = v[1], depth = v[2], fat = v[3], mouth = v[4], diet = v[5], social = v[6], coat = v[7],
             wings = v[8], horns = v[9], frill = v[10], trunk = v[11], antennae = v[12], jump = v[13], gas = v[14], legs = v[15],
-            shell = v[16], spikes = v[17], venom = v[18], poison = v[19], fins = v[20], tentacles = v[21], ears = v[22],
+            shell = v[16], spikes = v[17], venom = v[18], poison = (float)Sim.SimTables.SkinToxin(v[19]), fins = v[20], tentacles = v[21], ears = v[22],
             carrion = v[23], sigHue = v[24], sigAmp = v[25],
         };
 

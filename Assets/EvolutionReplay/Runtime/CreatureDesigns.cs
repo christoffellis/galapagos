@@ -6,33 +6,32 @@ using Unity.Mathematics;
 namespace EvolutionReplay
 {
     // ------------------------------------------------------------ the catalogue: every part has several designs
-    public enum LegDesign { Padded, Webbed, Hoof, Talon, Column, Jointed }
-    public enum HornDesign { Swept, Ram, Antler, Nose, Lyre }
-    public enum AntennaDesign { Bulb, Plume, Club, Whip }
+    // (the head, back row, horns, ears and frill are no longer picked from a menu: CreatureForm draws them continuously)
+    public enum LegDesign { Padded, Webbed, Hoof, Talon, Column, Jointed, Strider }
     public enum WingDesign { Membrane, Feather, Insect }
     public enum TailDesign { Taper, Club, Fluke, Stinger, Plume }
     public enum FinDesign { Sail, Rayed, Lobed }
     public enum TrunkDesign { Hose, Proboscis, Snorkel }
     public enum ClawDesign { Pincer, Scythe, Mallet }
-    public enum SpikeDesign { Cones, Plates, Quills, Studs }
     public enum ShellDesign { Dome, Banded, Spiral, Plated }
-    public enum EarDesign { Fan, Long, Round, Tufted }
-    public enum FrillDesign { Petals, Shield, Ruff }
     public enum LeafDesign { Oval, Frond, Pad }
     public enum SacDesign { Balloon, Cluster, Bell }
     public enum GlowDesign { Spots, Stripes, Lure }
     public enum TentacleDesign { Plain, Suckered, Fronded }
     public enum JumpDesign { Frog, Cricket }
     public enum DigDesign { Rake, Spade }
+    /// <summary>The coat's markings over the body's own colour (a pale belly comes with all of them).</summary>
+    public enum CoatDesign { Plain, Bands, Saddle, Dorsal }
 
     /// <summary>Which design each of a creature's parts is drawn with.</summary>
     public struct CreatureDesign
     {
-        public LegDesign legs; public HornDesign horns; public AntennaDesign antennae; public WingDesign wings;
+        public LegDesign legs; public WingDesign wings;
         public TailDesign tail; public FinDesign fins; public TrunkDesign trunk; public ClawDesign claws;
-        public SpikeDesign spikes; public ShellDesign shell; public EarDesign ears; public FrillDesign frill;
+        public ShellDesign shell;
         public LeafDesign leaves; public SacDesign sac; public GlowDesign glow; public TentacleDesign tentacles;
         public JumpDesign jump; public DigDesign dig;
+        public CoatDesign coat;
     }
 
     /// <summary>How the creature generator knows which design to use for each part.
@@ -60,12 +59,16 @@ namespace EvolutionReplay
 
         const float Taste = 0.3f;     // how much a lineage's own taste counts against its genes
 
-        static T Pick<T>(int seed, int part, params (T design, float score)[] options)
+        static T Pick<T>(int seed, int part, params (T design, float score)[] options) => PickT(seed, part, Taste, options);
+
+        /// <summary>Pick with its own weight on the lineage's taste (parts whose look the genes say little about lean on
+        /// it more, so unrelated lineages differ).</summary>
+        static T PickT<T>(int seed, int part, float taste, params (T design, float score)[] options)
         {
             T best = options[0].design; float bs = float.MinValue;
             for (int i = 0; i < options.Length; i++)
             {
-                float s = options[i].score + Taste * Bias(seed, part, i);
+                float s = options[i].score + taste * Bias(seed, part, i);
                 if (s > bs) { bs = s; best = options[i].design; }
             }
             return best;
@@ -81,7 +84,13 @@ namespace EvolutionReplay
             float glow = g("glow"), ears = g("ears"), frill = g("frill"), pskin = g("poison_skin"), brood = g("brood");
             float leaf = g("leaf"), dig = g("dig_claws"), ant = g("antennae"), tailG = g("tail"), camo = g("camo");
             bool insect = legsG >= 5.5f, legless = legsG < 0.3f;
-            float sprawl = legless || insect ? 0f : math.saturate(1.45f - 0.6f * legLen);
+            float sprawl = legless || insect ? 0f : CreatureBuilder.Sprawl(legLen, size);
+            float upright = legless ? 0f : 1f - sprawl;
+            // a leg chain of three or more segments (thigh, shin, a long foot): stands on its toes
+            bool digi = false;
+            for (int k = 0; k < Sim.LimbChains.MAXC; k++)
+                if (math.floor(g($"c{k}_n") + 0.5f) >= 3f && math.floor(g($"c{k}_n") + 0.5f) <= 4f && g($"c{k}_th") < 0.3f) digi = true;
+            float neckLong = math.max(0f, g("neck_len"));
             float aqua = math.saturate(0.8f * fins + 0.6f * filt + (legless ? 0.45f : 0f) + 0.2f * tent);
             float big = math.max(0f, size - 1.2f), small = math.max(0f, 1f - size);
             var d = new CreatureDesign();
@@ -91,20 +100,9 @@ namespace EvolutionReplay
                 (LegDesign.Webbed, 0.0f + 0.8f * aqua + 0.1f * sprawl),
                 (LegDesign.Hoof, 0.05f + 1.2f * herb * math.max(0f, legLen - 0.85f) - 0.3f * sprawl - 0.4f * claws - 0.5f * aqua),
                 (LegDesign.Talon, 0.05f + 0.75f * carn * (1f - 0.5f * sprawl) + 0.25f * math.min(wings, 1.5f) - 0.4f * aqua),
-                (LegDesign.Column, 0.0f + 0.6f * big + 0.25f * fat - 0.35f * math.max(0f, legLen - 1f)));
+                (LegDesign.Column, 0.0f + 0.6f * big + 0.25f * fat - 0.35f * math.max(0f, legLen - 1f)),
+                (LegDesign.Strider, 0.05f + 0.7f * upright * math.saturate(legLen - 0.8f) + (digi ? 0.45f : 0f) - 0.35f * big - 0.4f * aqua));
 
-            d.horns = Pick(seed, 1,
-                (HornDesign.Swept, 0.45f + 0.2f * carn),
-                (HornDesign.Ram, 0.15f + 0.4f * herb + 0.25f * fat + 0.15f * big),
-                (HornDesign.Antler, 0.05f + 0.5f * herb * math.max(0f, legLen - 0.7f) + 0.2f * coat - 0.3f * shell),
-                (HornDesign.Nose, 0.05f + 0.35f * big + 0.35f * shell + 0.2f * fat + 0.25f * (horns > 1.4f ? 1f : 0f)),
-                (HornDesign.Lyre, 0.2f + 0.25f * ears + 0.25f * frill + 0.15f * small));
-
-            d.antennae = Pick(seed, 2,
-                (AntennaDesign.Bulb, 0.15f + 0.8f * math.min(glow, 1.5f)),
-                (AntennaDesign.Plume, 0.15f + 0.35f * math.min(wings, 1.5f) + 0.3f * coat),
-                (AntennaDesign.Club, 0.35f + 0.15f * small),
-                (AntennaDesign.Whip, 0.15f + (insect ? 0.4f : 0f) + 0.3f * carn + 0.2f * math.min(ant, 2f)));
 
             d.wings = Pick(seed, 3,
                 (WingDesign.Membrane, 0.45f - 0.35f * coat + 0.15f * carn),
@@ -133,28 +131,11 @@ namespace EvolutionReplay
                 (ClawDesign.Scythe, 0.05f + 0.7f * carn + 0.2f * math.min(wings, 1f) - 0.2f * fat),
                 (ClawDesign.Mallet, 0.05f + 0.45f * big + 0.3f * fat + 0.15f * herb));
 
-            d.spikes = Pick(seed, 8,
-                (SpikeDesign.Cones, 0.4f),
-                (SpikeDesign.Plates, 0.05f + 0.5f * herb * big + 0.25f * math.max(0f, spikes - 1f)),
-                (SpikeDesign.Quills, 0.1f + 0.45f * coat + 0.3f * small + 0.2f * venom),
-                (SpikeDesign.Studs, 0.05f + 0.55f * shell + 0.25f * fat));
-
             d.shell = Pick(seed, 9,
                 (ShellDesign.Dome, 0.45f),
                 (ShellDesign.Banded, 0.1f + 0.5f * sprawl + 0.35f * dig + 0.2f * (legsG >= 3.5f && !insect ? 1f : 0f)),
                 (ShellDesign.Spiral, 0.0f + (legless ? 0.6f : 0f) + 0.45f * math.max(0f, 1f - legsG / 2f) + 0.3f * small + 0.2f * aqua),
                 (ShellDesign.Plated, 0.1f + 0.35f * big + 0.3f * fat + 0.2f * math.max(0f, shell - 1f)));
-
-            d.ears = Pick(seed, 10,
-                (EarDesign.Fan, 0.35f + 0.25f * big),
-                (EarDesign.Long, 0.05f + 0.6f * math.min(jump, 1.5f) + 0.35f * herb * (1f - sprawl)),
-                (EarDesign.Round, 0.1f + 0.6f * small + 0.15f * fat),
-                (EarDesign.Tufted, 0.05f + 0.55f * carn + 0.35f * math.max(0f, coat - 0.5f)));
-
-            d.frill = Pick(seed, 11,
-                (FrillDesign.Petals, 0.4f),
-                (FrillDesign.Shield, 0.05f + 0.5f * math.min(horns, 1.5f) + 0.25f * herb * big + 0.2f * shell),
-                (FrillDesign.Ruff, 0.05f + 0.6f * math.max(venom, pskin) + 0.25f * carn));
 
             d.leaves = Pick(seed, 12,
                 (LeafDesign.Oval, 0.4f),
@@ -183,6 +164,14 @@ namespace EvolutionReplay
             d.dig = Pick(seed, 17,
                 (DigDesign.Rake, 0.45f + 0.2f * carn),
                 (DigDesign.Spade, 0.15f + 0.4f * big + 0.3f * fat + 0.2f * shell));
+            // the coat's markings: mostly the lineage's taste; a dark saddle on big grazers, a dorsal stripe on sprawlers.
+            // Bands are rare: stripes read as a warning (the poisonous get theirs from the skin toxin, CreatureBuilder), so
+            // only a well-camouflaged hunter wears them (a tiger's), never by taste alone
+            d.coat = PickT(seed, 19, 0.8f,
+                (CoatDesign.Plain, -9f),                       // rare: a plain coat read as a stuffed toy (critic, in-game round)
+                (CoatDesign.Bands, -0.6f + 0.5f * math.min(camo, 1.5f) * (0.3f + 0.7f * carn)),
+                (CoatDesign.Saddle, 0.15f + 0.25f * big + 0.15f * herb),
+                (CoatDesign.Dorsal, 0.15f + 0.3f * sprawl));
             return d;
         }
 
@@ -198,9 +187,10 @@ namespace EvolutionReplay
                 sb.Append(part).Append(' ').Append(design.ToString().ToLowerInvariant());
             }
             if (g("legs") >= 0.3f) Add("legs", null, d.legs);
-            Add("horns", "horns", d.horns); Add("antennae", "antennae", d.antennae); Add("wings", "wings", d.wings);
+            if (d.coat != CoatDesign.Plain) Add("coat", null, d.coat);
+            Add("wings", "wings", d.wings);
             Add("tail", null, d.tail); Add("fins", "fins", d.fins); Add("trunk", "trunk", d.trunk); Add("claws", "claws", d.claws);
-            Add("spikes", "spikes", d.spikes); Add("shell", "shell", d.shell); Add("ears", "ears", d.ears); Add("frill", "frill", d.frill);
+            Add("shell", "shell", d.shell);
             Add("leaves", "leaf", d.leaves); Add("sac", "gas_sac", d.sac); Add("glow", "glow", d.glow); Add("tentacles", "tentacles", d.tentacles);
             Add("jump legs", "jump_legs", d.jump); Add("dig claws", "dig_claws", d.dig);
             return sb.ToString();

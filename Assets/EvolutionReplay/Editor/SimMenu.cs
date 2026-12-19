@@ -53,7 +53,7 @@ namespace EvolutionReplay.Editor
         ///   [-simSync 0|1] [-simSyncRate 0.25] [-simSyncDist 0.6]
         ///   [-simPreyNonKin 0|1] [-simMeatSmell 0] [-simMeatBreed 0] [-simMeatStore 0.25] [-simMeatValue 0.25]
         ///   [-simMating 1|0] [-simScavenge 1|0] [-simSite 1|0] (all on by default)
-        ///   [-simEtho 0] (ethogram every N ticks) [-simToxin 1|0] [-simToxinShare 0.3] [-simToxinOff 0] [-simToxinHarm 1] [-simLearn 1|0] [-simImitate 1|0] [-simLearnBase 1|0] [-simSeeDiet 0|1] [-simImitateOff 0] [-simLife 0] [-simLTrees 1|0] [-simOnlyTrees 1|0] [-simFire 1|0] [-simFireEvery 1500] [-simVolcanoes 3] [-simEruptEvery 9000] -quit
+        ///   [-simEtho 0] (ethogram every N ticks) [-simToxin 1|0] [-simToxinShare 0.3] [-simToxinOff 0] [-simToxinHarm 1] [-simLearn 1|0] [-simImitate 1|0] [-simLearnBase 1|0] [-simSeeDiet 0|1] [-simImitateOff 0] [-simLife 0] [-simLTrees 1|0] [-simOnlyTrees 1|0] [-simFire 1|0] [-simFireEvery 1500] [-simVolcanoes 3] [-simEruptEvery 9000] [-simStar F|G|K|EarlyM|LateM] [-simN2 0.78] [-simO2 0.21] [-simCO2 0.00042] [-simCH4 0.0000019] [-simLeafLight 0.3] [-simLeafFounders 1|0] -quit
         ///   or: -simBatchFile queue.txt -simOutRoot dir (one run per line: name args..., all in this one process)</summary>
         public static void RunBatch()
         {
@@ -103,7 +103,7 @@ namespace EvolutionReplay.Editor
             var cfg = new SimConfig { seed = int.Parse(Arg("-simSeed", "5")), ticks = int.Parse(Arg("-simTicks", "20000")), parallel = true,
                                       predators = 0.07, live = true, rampTicks = 60000, toxins = true, swimmers = 0,
                                       scavengers = double.Parse(Arg("-simScav", "0"), System.Globalization.CultureInfo.InvariantCulture),
-                                      parallelInteract = Arg("-simParB", "1") == "1", mateEvery = int.Parse(Arg("-simMateEvery", "0")), eyes = Arg("-simEyes", "0") != "0", nbrSense = Arg("-simNbr", "1") == "1", founderBase = Arg("-simFounderBase", "1") == "1", halfSense = Arg("-simHalfSense", "1") == "1", waterAhead = Arg("-simWaterAhead", "1") == "1", alignConfuse = Arg("-simAlignConfuse", "1") == "1", fovea = Arg("-simEyes", "0") == "2",
+                                      parallelInteract = Arg("-simParB", "1") == "1", mateEvery = int.Parse(Arg("-simMateEvery", "0")), eyes = Arg("-simEyes", "0") != "0", nbrSense = Arg("-simNbr", "1") == "1", founderBase = Arg("-simFounderBase", "1") == "1", founderSpecies = Arg("-simFounderSpecies", "1") == "1", halfSense = Arg("-simHalfSense", "1") == "1", waterAhead = Arg("-simWaterAhead", "1") == "1", alignConfuse = Arg("-simAlignConfuse", "1") == "1", fovea = Arg("-simEyes", "0") == "2",
                                       fire = Arg("-simFire", "1") == "1", fireEvery = double.Parse(Arg("-simFireEvery", "1500"), System.Globalization.CultureInfo.InvariantCulture), volcanoes = int.Parse(Arg("-simVolcanoes", "3")),
                                       outDir = Arg("-simOut", Path.Combine(DefaultRunsDir, "prof_live")) };
             if (Directory.Exists(cfg.outDir)) Directory.Delete(cfg.outDir, true);
@@ -188,7 +188,7 @@ namespace EvolutionReplay.Editor
             return new SimConfig
             {
                 lifeSeed = int.Parse(Arg("-simLife", "0")),
-                seed = int.Parse(Arg("-simSeed", "1")), ticks = int.Parse(Arg("-simTicks", "60000")), start = int.Parse(Arg("-simStart", "2500")),
+                seed = int.Parse(Arg("-simSeed", "1")), ticks = int.Parse(Arg("-simTicks", "60000")), start = int.Parse(Arg("-simStart", "1000")),
                 replayEvery = int.Parse(Arg("-simReplay", "10")), parallel = Array.IndexOf(a, "-simSerial") < 0,
                 predators = double.Parse(Arg("-simPredators", "0.07"), System.Globalization.CultureInfo.InvariantCulture),
                 scavengers = double.Parse(Arg("-simScavengers", "0.04"), System.Globalization.CultureInfo.InvariantCulture),
@@ -198,7 +198,7 @@ namespace EvolutionReplay.Editor
                 youngWeak = double.Parse(Arg("-simYoungWeak", "1"), System.Globalization.CultureInfo.InvariantCulture),
                 nesting = double.Parse(Arg("-simNesting", "1"), System.Globalization.CultureInfo.InvariantCulture),
                 birthChoice = Arg("-simBirth", "choice") != "classic",
-                parallelInteract = Arg("-simParB", "1") == "1", mateEvery = int.Parse(Arg("-simMateEvery", "0")), eyes = Arg("-simEyes", "0") != "0", nbrSense = Arg("-simNbr", "1") == "1", founderBase = Arg("-simFounderBase", "1") == "1", halfSense = Arg("-simHalfSense", "1") == "1", waterAhead = Arg("-simWaterAhead", "1") == "1", alignConfuse = Arg("-simAlignConfuse", "1") == "1", fovea = Arg("-simEyes", "0") == "2",
+                parallelInteract = Arg("-simParB", "1") == "1", mateEvery = int.Parse(Arg("-simMateEvery", "0")), eyes = Arg("-simEyes", "0") != "0", nbrSense = Arg("-simNbr", "1") == "1", founderBase = Arg("-simFounderBase", "1") == "1", founderSpecies = Arg("-simFounderSpecies", "1") == "1", halfSense = Arg("-simHalfSense", "1") == "1", waterAhead = Arg("-simWaterAhead", "1") == "1", alignConfuse = Arg("-simAlignConfuse", "1") == "1", fovea = Arg("-simEyes", "0") == "2",
                 brainSync = Arg("-simSync", "0") == "1",
                 mating = Arg("-simMating", "1") == "1",
                 revivePredators = Arg("-simRevive", "1") == "1",
@@ -209,7 +209,9 @@ namespace EvolutionReplay.Editor
                 crowdMut = double.Parse(Arg("-simCrowdMut", "2"), System.Globalization.CultureInfo.InvariantCulture),
                 scavenge = Arg("-simScavenge", "1") == "1",
                 siteFidelity = Arg("-simSite", "1") == "1",
-                homeRange = double.Parse(Arg("-simRange", "45"), System.Globalization.CultureInfo.InvariantCulture),
+                homeRange = double.Parse(Arg("-simRange", "25"), System.Globalization.CultureInfo.InvariantCulture),
+                mateSite = double.Parse(Arg("-simMateSite", "30"), System.Globalization.CultureInfo.InvariantCulture),
+                foundPockets = Arg("-simPockets", "1") == "1",
                 preyNonKin = Arg("-simPreyNonKin", "1") == "1",
                 mimicImmune = Arg("-simMimicImmune", "0") == "1",
                 satiation = Arg("-simSatiation", "1") == "1",
@@ -223,6 +225,8 @@ namespace EvolutionReplay.Editor
                 toxins = Arg("-simToxin", "1") == "1",
                 lTrees = Arg("-simLTrees", "1") == "1",
                 onlyTrees = Arg("-simOnlyTrees", "1") == "1",
+                niches = Arg("-simNiches", "0") == "1",
+                pipeArea = double.Parse(Arg("-simPipeArea", "-1"), System.Globalization.CultureInfo.InvariantCulture),
                 toxinShare = double.Parse(Arg("-simToxinShare", "0.3"), System.Globalization.CultureInfo.InvariantCulture),
                 toxinOff = int.Parse(Arg("-simToxinOff", "0")),
                 toxinHarm = double.Parse(Arg("-simToxinHarm", "1"), System.Globalization.CultureInfo.InvariantCulture),
@@ -239,6 +243,13 @@ namespace EvolutionReplay.Editor
                 fireEvery = double.Parse(Arg("-simFireEvery", "1500"), System.Globalization.CultureInfo.InvariantCulture),
                 volcanoes = int.Parse(Arg("-simVolcanoes", "3")),
                 eruptEvery = double.Parse(Arg("-simEruptEvery", "9000"), System.Globalization.CultureInfo.InvariantCulture),
+                star = (StarType)Enum.Parse(typeof(StarType), Arg("-simStar", "G"), true),
+                n2 = double.Parse(Arg("-simN2", "0.78"), System.Globalization.CultureInfo.InvariantCulture),
+                o2 = double.Parse(Arg("-simO2", "0.21"), System.Globalization.CultureInfo.InvariantCulture),
+                co2 = double.Parse(Arg("-simCO2", "0.00042"), System.Globalization.CultureInfo.InvariantCulture),
+                ch4 = double.Parse(Arg("-simCH4", "0.0000019"), System.Globalization.CultureInfo.InvariantCulture),
+                leafLight = double.Parse(Arg("-simLeafLight", "0.3"), System.Globalization.CultureInfo.InvariantCulture),
+                leafFounders = Arg("-simLeafFounders", "1") == "1",
             };
         }
     }

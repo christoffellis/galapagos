@@ -28,6 +28,7 @@ namespace EvolutionReplay.Sim
         const double FUEL_REGROW = 2500.0;       // burnt ground's fuel grows back as 1 - exp(-age / this)
         const double FIRE_SPREAD = 0.1;          // the chance a step that a full-fuel neighbour catches (before wind, slope, rain):
                                                  // over a grass cell's ~4 steps ~1 in 4: near what carries a fire on for ever, so sizes vary a lot
+        double fireMul = 1.0, fireDamp = 0.0;   // the air's oxygen (AirEffects.FireFactor / FireDamp): 1 and 0 for Earth's
         const double FUEL_MIN = 0.12;            // less than this doesn't carry a fire
         const int LAVA_ROCK = 6000;              // cooled lava stays bare this long before its fuel starts to grow back
         const int FIRE_SOFT_CAP = 4000;          // past this many burning cells, fires spread ever more slowly
@@ -328,7 +329,7 @@ namespace EvolutionReplay.Sim
         {
             if (!cfg.fire) return;
             long t0 = SimProf.Now;
-            if (cfg.fireEvery > 0 && frng.Random() < 1.0 / cfg.fireEvery) Lightning();
+            if (cfg.fireEvery > 0 && frng.Random() < fireMul / cfg.fireEvery) Lightning();
             if (tick % FIRE_STEP == 0)
             {
                 VolcanoTick();
@@ -341,6 +342,23 @@ namespace EvolutionReplay.Sim
             SimProf.Lap(SimProf.FIRE, ref t0);
         }
 
+        /// <summary>Live play: the player sets the ground at a point alight (a burning stick thrown into the brush, sparks
+        /// off a thrown rock). Main thread, between ticks. Returns what caught: FIRE_GRASS, FIRE_WOOD (plants stand there),
+        /// 0 if nothing could (no fire in this run, water, too little to burn, or pouring rain), -1 if it already burns.
+        /// minFuel: the least fuel that catches (sparks need drier, fuller ground than a flame does).</summary>
+        public int SetAlight(double x, double y, double z, double minFuel)
+        {
+            if (!cfg.fire || fireLv == null) return 0;
+            int c = SimPlanet.CellOf(x, y, z, PlanetWater.NW);
+            if (fireLv[c] != 0) return -1;
+            if (wsd[c] > 0.0) return 0;
+            RefreshPlantsIn();
+            if (Fuel(c) < minFuel || RainAt(c) > 0.75 + fireDamp || fireMul < 0.05) return 0;      // (too little oxygen: nothing catches)
+            Ignite(c, burning);
+            if (cfg.live) PublishFire();
+            return fireLv[c];
+        }
+
         /// <summary>A lightning strike on a random patch of land: in dry weather, where there is enough to burn, it starts
         /// a wildfire.</summary>
         void Lightning()
@@ -350,7 +368,7 @@ namespace EvolutionReplay.Sim
             c = SimPlanet.CellOf(x, y, z, PlanetWater.NW);
             if (fireLv[c] != 0) return;
             RefreshPlantsIn();
-            if (Fuel(c) < 0.35 || RainAt(c) > 0.45) return;
+            if (Fuel(c) < 0.35 || RainAt(c) > 0.45 + fireDamp) return;
             Ignite(c, burning);
             wildfires++;
             fireStoryT = tick + FIRE_STORY_AFTER; fireStoryCell = c;
@@ -415,11 +433,11 @@ namespace EvolutionReplay.Sim
                             double dl = Math.Sqrt(dx * dx + dy * dy + dz * dz) + 1e-9;
                             double wk = 1.0 + 0.9 * (dx * wx + dy * wy + dz * wz) / dl;
                             double sk = 1.0 + 0.35 * Math.Min(2.0, Math.Max(-1.0, E[n] - E[c]));
-                            p = FIRE_SPREAD * f * wk * sk * dk * cap;
+                            p = FIRE_SPREAD * f * wk * sk * dk * cap * fireMul;
                         }
                         if (frng.Random() < p) Ignite(n, burnNext);
                     }
-                int left = fireLeft[c] - (!lava && rain > 0.75 ? 3 : 1);
+                int left = fireLeft[c] - (!lava && rain > 0.75 + fireDamp ? 3 : 1);
                 if (left <= 0) Extinguish(c);
                 else { fireLeft[c] = (byte)left; burnNext.Add(c); }
             }

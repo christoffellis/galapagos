@@ -25,7 +25,7 @@ namespace EvolutionReplay.Editor
         }
 
         /// <summary>One copier per per-animal NativeArray of the kernel (its length a multiple of MAXN).</summary>
-        static List<Action<int, int>> Copiers(SimKernel k)
+        internal static List<Action<int, int>> Copiers(SimKernel k)
         {
             var list = new List<Action<int, int>>();
             object boxed = k;
@@ -46,7 +46,7 @@ namespace EvolutionReplay.Editor
             return list;
         }
 
-        static int TopUp(SimRun run, List<Action<int, int>> copiers, int target, Random rng)
+        internal static int TopUp(SimRun run, List<Action<int, int>> copiers, int target, Random rng)
         {
             var k = run.k;
             var alive = new List<int>();

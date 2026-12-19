@@ -11,6 +11,15 @@ namespace EvolutionReplay
     {
         public float R = 158f;
         public float day = 600f, year = 12000f, tilt = 0.41f, lapse = 0.02f;
+        // the star and the air the run was made with (main menu; SimConfig), and what follows from them for the viewer
+        public Sim.StarType star = Sim.StarType.G;
+        public Sim.Atmosphere air = Sim.Atmosphere.Earth;
+        public float warm;                               // greenhouse warmth, temperature units (Sim.AirEffects.Warmth)
+        public float leafCentre = 0.31f;                 // the leaf hue the light favours most (EvoPlants.LeafCentre)
+        public Color sunTint = Color.white, skyTint = Color.white;   // the light's colour against the Sun through Earth's air (EvoLighting)
+        /// <summary>The loaded planet's warmth, for the static MeanTemperature (0 until a planet run is loaded).</summary>
+        public static float Warm;
+        static double D(object o) => o == null ? 0.0 : System.Convert.ToDouble(o, System.Globalization.CultureInfo.InvariantCulture);
         public readonly Vector3[] weatherDir = new Vector3[6];   // sim space
         public readonly float[] weatherFreq = new float[6], weatherSpeed = new float[6], weatherPhase = new float[6];
         static readonly Vector3[,] Faces =
@@ -28,6 +37,13 @@ namespace EvolutionReplay
         {
             var p = new EvoPlanet { R = F(Get(o, "R")), day = F(Get(o, "day")), year = F(Get(o, "year")), tilt = F(Get(o, "tilt")) };
             if (Get(o, "lapse") != null) p.lapse = F(Get(o, "lapse"));
+            // the star and the air (runs made before they could be chosen: the Sun and Earth's air)
+            if (Get(o, "star") != null && System.Enum.TryParse(S(Get(o, "star")), out Sim.StarType st)) p.star = st;
+            if (Get(o, "air") != null) { var a = L(Get(o, "air")); p.air = new Sim.Atmosphere { n2 = D(a[0]), o2 = D(a[1]), co2 = D(a[2]), ch4 = D(a[3]) }; }
+            if (Get(o, "warm") != null) p.warm = F(Get(o, "warm"));
+            if (Get(o, "leaf_centre") != null) p.leafCentre = F(Get(o, "leaf_centre"));
+            Warm = p.warm;
+            Sim.LeafLight.LightTints(p.star, p.air, out p.sunTint, out p.skyTint);
             var w = O(Get(o, "weather"));
             var dirs = L(Get(w, "dirs")); var fr = L(Get(w, "freq")); var sp = L(Get(w, "speed")); var ph = L(Get(w, "phase"));
             for (int k = 0; k < 6; k++)
@@ -143,14 +159,14 @@ namespace EvolutionReplay
             float b = Mathf.Max(0f, Mathf.Cos(lat - 0.8f * Declination(t)));
             float light = Daylight(pU, t);
             return Mathf.Clamp(0.02f + 0.98f * Mathf.Pow(b, 1.6f) + 0.12f * Weather(pU, t).x - 0.07f * (1f - light)
-                               - lapse * Mathf.Max(0f, elev - 3f), 0f, 1.1f);
+                               - lapse * Mathf.Max(0f, elev - 3f) + warm, 0f, 1.1f);
         }
 
         /// <summary>The year-round average temperature of a place (latitude only): sets its ground colour.</summary>
         public static float MeanTemperature(Vector3 pU, float elev = 0f)
         {
             float lat = Mathf.Asin(Mathf.Clamp(pU.normalized.y, -1f, 1f));
-            return Mathf.Clamp01(0.02f + 0.98f * Mathf.Pow(Mathf.Max(0f, Mathf.Cos(lat)), 1.6f) - 0.035f - 0.02f * Mathf.Max(0f, elev - 3f));
+            return Mathf.Clamp01(0.02f + 0.98f * Mathf.Pow(Mathf.Max(0f, Mathf.Cos(lat)), 1.6f) - 0.035f - 0.02f * Mathf.Max(0f, elev - 3f) + Warm);
         }
 
         /// <summary>Shader globals for snow, cloud shadows and the cloud layer (EvoClimate.hlsl).</summary>
@@ -171,6 +187,7 @@ namespace EvolutionReplay
             var sun = SunDir(t);
             Shader.SetGlobalVector("_EvoSunDir", new Vector4(sun.x, sun.y, sun.z, Declination(t)));
             Shader.SetGlobalFloat("_EvoPlanetR", R);
+            Shader.SetGlobalFloat("_EvoWarm", warm);
         }
     }
 }

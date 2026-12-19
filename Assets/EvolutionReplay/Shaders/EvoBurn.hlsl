@@ -56,19 +56,103 @@ float EvoBurnNoise(float3 p)
     return lerp(lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y), lerp(lerp(e, g, w.x), lerp(h, k, w.x), w.y), w.z);
 }
 
-// How much a grass blade rooted at root still stands (1 unburnt; burnt grass is gone, growing back as the char fades).
+// The volcanoes (EvoFire sets them each frame): xyz the crater floor's middle (Unity space), w how hard it's erupting
+// (0 quiet .. 1, eased). Their cones (SimRun.ShapeVolcanoes: 55 m across the base, the crater 10 m round) are dark rock.
+float4 _EvoVents[8];
+float _EvoVentN;
+
+// how much of a volcano's cone this is (0 off it .. 1 its bare upper slopes), and d, the distance to that vent
+float EvoVolcanoK(float3 wp, out int vi, out float d)
+{
+    float k = 0; vi = -1; d = 1e5;
+    int n = (int)_EvoVentN;
+    for (int v = 0; v < 8; v++)
+    {
+        if (v >= n) break;
+        float dv = distance(wp, _EvoVents[v].xyz);
+        if (dv < d) { d = dv; vi = v; }
+    }
+    if (vi < 0 || d > 120) return 0;
+    float nz = EvoBurnNoise(wp * 0.11 + 7);
+    return 1 - smoothstep(24, 58, d + (nz - 0.5) * 20);
+}
+
+// How much a grass blade rooted at root still stands (1 unburnt; burnt grass is gone, growing back as the char fades;
+// none grows on a volcano's bare cone).
 float EvoBurnGrassK(float3 root)
 {
-    if (_EvoBurnOn <= 0 || _EvoPlanetR <= 0) return 1;
+    if (_EvoPlanetR <= 0) return 1;
+    int vi; float vd;
+    float vk = _EvoVentN > 0 ? EvoVolcanoK(root, vi, vd) : 0;
+    float g = 1 - smoothstep(0.35, 0.75, vk);
+    if (_EvoBurnOn <= 0) return g;
     float4 b = EvoBurnSample(root);
-    return (1 - 0.9 * saturate((b.g - 0.45) / 0.5)) * (1 - b.b);
+    return g * (1 - 0.9 * saturate((b.g - 0.45) / 0.5)) * (1 - b.b);
+}
+
+// A volcano's cone, on the ground (EvoVertexLit _EVO_GROUND): dark basalt and scoria, gullies running down from the
+// rim, streaks of pale ash; its crater's lip glowing (brighter erupting), and fresh ash fallen round it while it
+// erupts. rock: raised on the bare cone (crisp light). Returns the glow (add after the shading).
+half3 EvoVolcanoGround(inout half3 albedo, float3 wp, inout half rock)
+{
+    if (_EvoPlanetR <= 0 || _EvoVentN <= 0) return 0;
+    int vi; float d;
+    float k = EvoVolcanoK(wp, vi, d);
+    if (vi < 0 || d > 120) return 0;
+    float e = _EvoVents[vi].w;
+    float3 c = _EvoVents[vi].xyz, up = normalize(c), dv = wp - c;
+    float3 h = dv - up * dot(dv, up);
+    float3 e1 = normalize(cross(up, float3(0.0001, 1, 0.0002))), e2 = cross(up, e1);
+    float az = atan2(dot(h, e2), dot(h, e1));
+    float t = _Time.y;
+    half3 emit = 0;
+    float n1 = EvoBurnNoise(wp * 0.6 + 3), n2 = EvoBurnNoise(wp * 2.1 + 9);
+    if (k > 0.001)
+    {
+        // gullies: shallow channels running straight down the cone from below the rim, wandering a little
+        float g = sin(az * 15 + EvoBurnNoise(wp * 0.07 + 13) * 7 + d * 0.04);
+        float gully = smoothstep(0.5, 0.95, g) * smoothstep(13, 20, d) * (1 - smoothstep(42, 58, d));
+        half3 dark = half3(0.04, 0.036, 0.04), mid = half3(0.105, 0.095, 0.1), scoria = half3(0.13, 0.065, 0.05);
+        half3 vc = lerp(dark, mid, n1 * 0.7 + n2 * 0.3);
+        vc = lerp(vc, scoria, (1 - smoothstep(9, 15, d + (n1 - 0.5) * 4)) * 0.7);     // red-brown scoria round the crater
+        vc *= (1 - 0.6 * gully) * (1 + 0.35 * smoothstep(-0.2, -0.9, g) * smoothstep(13, 20, d));   // dark gullies, paler ribs between
+        // pale ash streaks down from the summit
+        float streak = smoothstep(0.62, 0.9, EvoBurnNoise(float3(az * 4.5, d * 0.03, vi * 7.0)));
+        vc = lerp(vc, half3(0.36, 0.34, 0.33), streak * (1 - smoothstep(18, 44, d)) * 0.55 * (1 - gully));
+        albedo = lerp(albedo, vc, k * 0.94);
+        rock = max(rock, k * 0.75);
+        // the crater: its lip glowing (the lava inside lights it), its bowl lit red from below
+        float lip = exp(-pow((d - 10.8) / 1.7, 2));
+        float fl = 0.85 + 0.15 * sin(t * 1.4 + az * 3 + n1 * 6);
+        emit += half3(1.0, 0.3, 0.05) * lip * (0.2 + 0.8 * e) * fl;
+        emit += half3(0.9, 0.16, 0.03) * (1 - smoothstep(4, 10.5, d)) * (0.15 + 0.45 * e) * fl;
+    }
+    // fresh ash fallen round it while it erupts (downwind of nothing in particular: all round, patchy)
+    float ashK = e * (1 - smoothstep(45, 110, d + (EvoBurnNoise(wp * 0.05) - 0.5) * 40)) * smoothstep(0.35, 0.65, EvoBurnNoise(wp * 0.25 + 5) * 0.7 + n2 * 0.3);
+    albedo = lerp(albedo, half3(0.16, 0.155, 0.155), ashK * 0.7 * (1 - k));     // (the cone's own dark rock stays)
+    return emit;
+}
+
+// The crust plates of a lava flow at q: 1 in the hot cracks between them, 0 on a plate
+float EvoLavaCracks(float3 q, float open)
+{
+    float c1 = abs(EvoBurnNoise(q) - 0.5);
+    float c2 = abs(EvoBurnNoise(q * 2.3 + 11) - 0.5);
+    float k1 = 1 - smoothstep(0.015, 0.06 + 0.07 * open, c1);
+    float k2 = 1 - smoothstep(0.01, 0.035 + 0.04 * open, c2);
+    return max(k1, k2 * 0.55);
 }
 
 // Chars albedo where the land has burnt and returns the light of flames and lava at wp (add it after the shading).
-half3 EvoBurnApply(inout half3 albedo, float3 wp)
+// nrm: the ground's normal there (lava flows downhill along it).
+half3 EvoBurnApply(inout half3 albedo, float3 wp, float3 nrm)
 {
     if (_EvoBurnOn <= 0 || _EvoPlanetR <= 0) return 0;
-    float4 b = EvoBurnSample(wp);
+    // the fire grid's cells are ~2 m: warp where the map is read so fronts and flows have ragged, rounded edges
+    // rather than the cells' squares
+    float3 wq = wp * 0.3;
+    float3 warp = float3(EvoBurnNoise(wq), EvoBurnNoise(wq + 11.7), EvoBurnNoise(wq + 23.1)) - 0.5;
+    float4 b = EvoBurnSample(wp + warp * 2.8);
     if (b.r + b.g + b.b < 0.004) return 0;
     float3 up = normalize(wp);
     float t = _Time.y;
@@ -91,17 +175,34 @@ half3 EvoBurnApply(inout half3 albedo, float3 wp)
         float flicker = 0.8 + 0.2 * sin(t * 13 + nz * 40);
         emit += fc * flame * 3.2 * flicker + _EvoBurnCols[3].rgb * fk * (0.35 + 0.15 * sin(t * 5 + fleck * 30));   // and embers glowing under it
     }
-    // lava: molten, glowing through the cracks between crust plates that drift slowly
-    float lk = saturate((b.b - 0.2 + (nz - 0.5) * 0.5) * 3);
+    // lava: a flow with a dark crust broken into plates, the molten rock glowing through the cracks between them; the
+    // plates ride slowly downhill (two layers sliding in turn, so it never stretches), the cracks wider and the glow
+    // stronger in the middle of the flow, a black cooled rim at its edges
+    float lv = b.b + (nz - 0.5) * 0.25;
+    float lk = smoothstep(0.26, 0.4, lv);
     if (lk > 0)
     {
-        float3 lq = wp * 0.55 + float3(t * 0.05, t * 0.02, t * 0.04);
-        float plate = EvoBurnNoise(lq) * 0.7 + EvoBurnNoise(lq * 2.7 + 3) * 0.3;
-        float crack = 1 - smoothstep(0.04, 0.14, abs(plate - 0.5));
-        albedo = lerp(albedo, _EvoBurnCols[0].rgb, lk);
-        half3 lc = lerp(_EvoBurnCols[3].rgb, _EvoBurnCols[5].rgb, crack);
-        emit += lc * lk * (0.5 + 3.0 * crack) * (0.9 + 0.1 * sin(t * 2 + plate * 9));
+        float core = smoothstep(0.42, 0.92, lv);
+        float3 nh = nrm - up * dot(nrm, up);
+        float sl = length(nh);
+        float3 flow = sl > 1e-3 ? nh / sl : 0;
+        float L = 2.5 + 6.0 * saturate(sl * 3);                 // metres a cycle: faster on steep ground
+        float ph = t * 0.06;
+        float p0 = frac(ph), p1 = frac(ph + 0.5), w1 = abs(p0 * 2 - 1);
+        float3 lq = wp * 0.42;
+        float cr0 = EvoLavaCracks(lq - flow * (p0 * L * 0.42), core);
+        float cr1 = EvoLavaCracks(lq - flow * (p1 * L * 0.42) + 17.3, core);
+        float crack = lerp(cr0, cr1, w1);
+        half3 crust = _EvoBurnCols[0].rgb * (0.55 + 0.35 * fleck);
+        albedo = lerp(albedo, crust, lk);
+        float hot = saturate(crack * (0.55 + 0.45 * core) + core * 0.22);
+        half3 lc = lerp(_EvoBurnCols[3].rgb, _EvoBurnCols[4].rgb, saturate(hot * 1.6));
+        lc = lerp(lc, _EvoBurnCols[5].rgb, saturate(hot * 2.2 - 1.2));
+        float rim = smoothstep(0.0, 0.55, lk);                  // the cooled edge barely glows
+        emit += lc * hot * rim * 4.0 * (0.92 + 0.08 * sin(t * 0.9 + nz * 9));
+        emit += _EvoBurnCols[3].rgb * core * 0.35;              // the whole molten middle smoulders red
     }
     return emit;
 }
+half3 EvoBurnApply(inout half3 albedo, float3 wp) { return EvoBurnApply(albedo, wp, normalize(wp)); }
 #endif

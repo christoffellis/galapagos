@@ -556,7 +556,7 @@ namespace EvolutionReplay.Editor
         /// <summary>A body (SimTables order) from the run's founder, with overrides, extra limb chains and the leg mirrors.</summary>
         sealed class Design
         {
-            public string name; public float size; public double[] g = new double[SimTables.NG];
+            public string name; public float size; public int seed = -1; public double[] g = new double[SimTables.NG];
             public void Set(string k, double v) { g[SimTables.G[k]] = v; }
             public void Chain(int k, int n, double u, double th, bool pair, double len, double r0, double r1,
                               double grip = 0, double pierce = 0, double blunt = 0, double sense = 0, double tract = 0)
@@ -603,6 +603,22 @@ namespace EvolutionReplay.Editor
         }
 
         static void Rgb(Design d, float h, float s, float v) { var c = Color.HSVToRGB(h, s, v); d.Set("r", c.r); d.Set("g", c.g); d.Set("b", c.b); }
+
+        static List<Design> FromFile(string path)
+        {
+            var L = new List<Design>();
+            foreach (var line in File.ReadAllLines(path))
+            {
+                if (line.Trim().Length == 0) continue;
+                var f = line.Split('|');
+                var vals = f[2].Split(',');
+                var x = new Design { name = f[0], seed = int.Parse(f[1].Trim(), Inv) };
+                for (int q = 0; q < SimTables.NG; q++) x.g[q] = q < vals.Length ? double.Parse(vals[q], Inv) : SimTables.START[q];
+                x.size = (float)x.g[0];
+                L.Add(x);
+            }
+            return L;
+        }
 
         /// <summary>The lineup, small and plain to big and elaborate: each one a step further down the same line.</summary>
         static List<Design> Lineup(ReplayData data)
@@ -651,9 +667,11 @@ namespace EvolutionReplay.Editor
         static System.Collections.IEnumerator Cover(EvoReplayDirector d, List<Dictionary<string, string>> shots)
         {
             var pl = d.data.planet; var cam = Camera.main;
-            var designs = Lineup(d.data);
+            // genomes=file: the animals from a genome list (name|seed|g0,g1,... in SimTables order, as chainshots and
+            // popexport write them) instead of the staged lineup; a shot's only=k stages just that one
+            var designs = cfg.ContainsKey("genomes") ? FromFile(S("genomes", null)) : Lineup(d.data);
             var cr = d.creatures;
-            for (int i = 0; i < designs.Count; i++) cr.SetMorph(i, 0, designs[i].ForRun(d.data));
+            for (int i = 0; i < designs.Count; i++) cr.SetMorph(i, i % Mathf.Max(1, d.data.species.Count), designs[i].ForRun(d.data), designs[i].seed);   // its own design seed (a file's), else its species'
             var staged = new List<Staged>();
             float clear = 0f; Vector3 clearAt = Vector3.zero;
             var plantClear = new List<(Vector3 p, float r2)>();
@@ -677,6 +695,11 @@ namespace EvolutionReplay.Editor
             };
             // gliders: two flocks forced in, hanging in the sky of the frame
             var amb = typeof(EvoReplayDirector).GetField("ambient", F).GetValue(d);
+            if (cfg.ContainsKey("fireflies"))   // review shots: no motes or fireflies in front of the faces
+            {
+                amb.GetType().GetField("fireflyCount").SetValue(amb, (int)Fl("fireflies", 90));
+                amb.GetType().GetField("moteCount").SetValue(amb, (int)Fl("fireflies", 90) * 2);
+            }
             var flocks = amb.GetType().GetField("flocks", F).GetValue(amb);
             var flockArr = (Array)flocks.GetType().GetField("flocks", F).GetValue(flocks);
 
@@ -697,15 +720,16 @@ namespace EvolutionReplay.Editor
                 var dirW = (right * Mathf.Cos(walkDeg * Mathf.Deg2Rad) - look * Mathf.Sin(walkDeg * Mathf.Deg2Rad)).normalized;
                 staged.Clear();
                 float speed = Fl(sh, "speed", 0.06f), tpf = 0.12f; int frames = (int)Fl(sh, "frames", 50);
-                var basePos = new List<Vector3>();
-                for (int i = 0; i < lay.Length && i < designs.Count; i++)
+                var basePos = new List<Vector3>(); var slotOf = new List<int>();
+                int only = sh.ContainsKey("only") ? (int)Fl(sh, "only", 0) : -1;
+                for (int i = 0; i < lay.Length && i < designs.Count && (only < 0 || i < 1); i++)
                 {
                     var xz = lay[i].Split(':');
                     float x = float.Parse(xz[0], Inv), z = float.Parse(xz[1], Inv);
                     bool walk = xz.Length < 3 || xz[2] != "s";
                     var pAt = F0 + right * x + look * z;
-                    basePos.Add(pAt);
-                    staged.Add(new Staged { p = pAt - (walk ? dirW * speed * tpf * frames : Vector3.zero), dir = dirW, slot = i, speed = speed, walk = walk });
+                    basePos.Add(pAt); slotOf.Add(only >= 0 ? only : i);
+                    staged.Add(new Staged { p = pAt - (walk ? dirW * speed * tpf * frames : Vector3.zero), dir = dirW, slot = only >= 0 ? only : i, speed = speed, walk = walk });
                 }
                 clear = Fl(sh, "clear", 9f); clearAt = F0 + look * Fl(sh, "clearZ", 2f);
                 // the nest: a mound of eggs by the hatchling
@@ -741,7 +765,7 @@ namespace EvolutionReplay.Editor
                     var pts = new List<Vector3>();
                     for (int i = 0; i < basePos.Count; i++)
                     {
-                        var g0 = Ground(d, basePos[i]); float sz = designs[i].size;
+                        var g0 = Ground(d, basePos[i]); float sz = designs[slotOf[i]].size;
                         float fr = Fl(sh, "extF", 0.6f), bk = Fl(sh, "extB", 0.55f), tp = Fl(sh, "extT", 0.75f);
                         pts.Add(g0 - dirW * bk * sz); pts.Add(g0 + dirW * fr * sz); pts.Add(g0 + up * tp * sz);
                         pts.Add(g0 + right * 0.3f * sz); pts.Add(g0 - right * 0.3f * sz);

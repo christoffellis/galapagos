@@ -671,6 +671,7 @@ namespace EvolutionReplay
             float fadeAll = 1f - Edge(showBelow * 0.75f, showBelow, camDistance);   // zooming out: thins away, no pop
             if (fadeAll <= 0f) return;
             frameNo++;
+            long gp = EvoFrameProf.Now;
             float reach = Mathf.Clamp(camDistance + reachPast, minReach, maxReach);
             float fadeFrom = reach - Mathf.Max(16f, 0.4f * reach);
             float Rr = world.BaseR, tileSize = Rr * Mathf.PI / 2f / N * TileCells;
@@ -699,6 +700,7 @@ namespace EvolutionReplay
                 }
                 if (t.vis && t.built && t.count > 0) drawList.Add(t);
             }
+            EvoFrameProf.Lap(EvoFrameProf.G_TILES, ref gp);
             if (buildList.Count > 0)
             {
                 // missing before stale, in view before out of it, near before far
@@ -719,9 +721,12 @@ namespace EvolutionReplay
                     if (watch.Elapsed.TotalMilliseconds > budget) break;
                 }
             }
+            EvoFrameProf.Lap(EvoFrameProf.G_BUILD, ref gp);
             if (frameNo % 120 == 0) Evict();
+            StepFlying(Mathf.Min(Time.deltaTime, 0.05f), draw);
             if (!draw) return;
             DrawDropped();
+            EvoFrameProf.Lap(EvoFrameProf.G_PICKUPS, ref gp);
 
             // thinner and smaller toward the reach, so it fades out instead of ending; CG grass past LodDist in its far mesh
             drawnInstances = drawnGrassNear = drawnGrassFar = 0;
@@ -782,10 +787,12 @@ namespace EvolutionReplay
                 if (mesh == null) continue;
                 buf[0] = m; Flush(k >> 1, mesh, 1);
             }
+            EvoFrameProf.Lap(EvoFrameProf.G_DRAW, ref gp);
         }
 
-        void Flush(int p, Mesh mesh, int n) { drawnInstances += n; Graphics.RenderMeshInstanced(rps[p], mesh, 0, buf, n); }
-        void FlushFar(int p, Mesh mesh, int n) { drawnInstances += n; Graphics.RenderMeshInstanced(rps[p], mesh, 0, bufFar, n); }
+        public static bool skipDraw;                       // profiling only (EvoFrameProfile -profAlt)
+        void Flush(int p, Mesh mesh, int n) { if (skipDraw) return; drawnInstances += n; EvoFrameProf.Draw(EvoFrameProf.D_COVER, n); var r = rps[p]; r.worldBounds = EvoCull.InstanceBounds(buf, 0, n, mesh.bounds, 0.5f, 1.3f); Graphics.RenderMeshInstanced(r, mesh, 0, buf, n); }
+        void FlushFar(int p, Mesh mesh, int n) { if (skipDraw) return; drawnInstances += n; EvoFrameProf.Draw(EvoFrameProf.D_COVER, n); var r = rps[p]; r.worldBounds = EvoCull.InstanceBounds(bufFar, 0, n, mesh.bounds, 0.5f, 1.3f); Graphics.RenderMeshInstanced(r, mesh, 0, bufFar, n); }
 
         static int TileKey(int f, int ti, int tj) => (f * Tiles + ti) * Tiles + tj;
 
