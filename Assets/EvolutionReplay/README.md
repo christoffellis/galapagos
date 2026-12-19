@@ -530,14 +530,16 @@ The first release is 1.0.0. When the builds pass, the commit is tagged `vX.Y.Z` 
 with the three files; the version is also the game's `Application.version`. Pushing a `v*` tag yourself builds that
 exact version.
 
-**itch.io.** Each release is uploaded to [itch.io](https://christoffellis.itch.io/galapagos) with butler. butler
-can't delete builds, so the last three releases are kept by rotating through numbered channels per platform
-(`windows-1`, `windows-2`, `windows-3`, then `windows-1` again; the same for `mac-untested-N` and `linux-untested-N`).
-Each shows its version on the page. The number of slots is `ITCH_SLOTS` in the workflow. Needs the
-`BUTLER_API_KEY` secret and the `ITCH_GAME` repo variable (`christoffellis/galapagos`).
+**itch.io.** Each release is uploaded to [itch.io](https://christoffellis.itch.io/galapagos) with butler, and
+the page keeps the last three releases in a fixed order: the channel `windows` holds the latest build,
+`windows-previous-1` the release before and `windows-previous-2` the one before that (the same for `mac-untested`
+and `linux-untested`). butler can't move or delete builds, so each release re-pushes the older builds one slot down
+from their GitHub Release files (only the differences are sent). Set the uploads' titles and order once on the
+itch dashboard; they stay. The number of slots is `ITCH_SLOTS` in the workflow. Needs the `BUTLER_API_KEY` secret
+and the `ITCH_GAME` repo variable (`christoffellis/galapagos`).
 
 **By hand.** **Actions → Build → Run workflow** builds any branch as `<next version>-pre.<commit>`, with no tag
-and no release; tick *Upload to itch.io* to upload it too (into the slot the next release will use). Builds need
+and no release; tick *Upload to itch.io* to upload it too (into the latest slot, until the next release replaces it). Builds need
 the `UNITY_EMAIL` and `UNITY_PASSWORD` repo secrets (a free Personal seat). A platform's first build imports
 everything (about 20 minutes); later ones reuse the cached `Library`.
 
