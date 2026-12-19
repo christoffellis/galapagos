@@ -12,9 +12,9 @@ name: Build
 # - Run by hand: Actions > Build > Run workflow. Version is "<next>-pre.<sha>", no tag, no release.
 #
 # itch.io (BUTLER_API_KEY secret, ITCH_GAME variable "user/game"): releases are uploaded with butler, and a manual
-# run is too when "Upload to itch.io" is ticked. butler can't delete builds, so the last ITCH_SLOTS releases are
-# kept by rotating through numbered channels (windows-1, windows-2, windows-3, then windows-1 again ...); each
-# shows its version on the page.
+# run is too when "Upload to itch.io" is ticked (into the latest slot only). The page keeps the last ITCH_SLOTS
+# releases in a fixed order: windows (latest), windows-previous-1, windows-previous-2 (same for mac-untested and
+# linux-untested); each release shifts the older builds down a slot.
 on:
   workflow_dispatch:
     inputs:
@@ -41,7 +41,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
-      slot: ${{ steps.v.outputs.slot }}
+      previous: ${{ steps.v.outputs.previous }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,7 +53,6 @@ jobs:
         run: |
           set -euo pipefail
           tags=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname)
-          count=$(printf '%s\n' "$tags" | grep -c . || true)
           last=$(printf '%s\n' "$tags" | head -n1)
           here=$(git tag --points-at HEAD -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
 
@@ -69,18 +68,19 @@ jobs:
           fi
 
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"; release=true; index=$((count - 1))
+            version="${GITHUB_REF_NAME#v}"; release=true
           elif [ "$GITHUB_REF" = refs/heads/main ] && [ -n "$here" ]; then
-            version="${here#v}"; release=true; index=$((count - 1))     # re-run of an already released commit
+            version="${here#v}"; release=true          # re-run of an already released commit
           elif [ "$GITHUB_REF" = refs/heads/main ]; then
-            version="$next"; release=true; index=$count
+            version="$next"; release=true
           else
-            version="$next-pre.${GITHUB_SHA::7}"; release=false; index=$count
+            version="$next-pre.${GITHUB_SHA::7}"; release=false
           fi
-          slot=$(( (index < 0 ? 0 : index) % ITCH_SLOTS + 1 ))
+          # the releases before this one, newest first: they shift down into the itch "previous" slots
+          previous=$(printf '%s\n' "$tags" | grep -vx "v$version" | grep . | head -n $((ITCH_SLOTS - 1)) | tr '\n' ' ' || true)
 
-          echo "Last tag: ${last:-none}  ->  version $version (release: $release, itch slot $slot of $ITCH_SLOTS)"
-          { echo "version=$version"; echo "release=$release"; echo "slot=$slot"; } >> "$GITHUB_OUTPUT"
+          echo "Last tag: ${last:-none}  ->  version $version (release: $release, previous: ${previous:-none})"
+          { echo "version=$version"; echo "release=$release"; echo "previous=$previous"; } >> "$GITHUB_OUTPUT"
           echo "### Version $version" >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -197,18 +197,42 @@ jobs:
           path: dist/*
           retention-days: 30
 
-      # Butler uploads the build folder itself (it keeps the executable bits and only sends what changed).
-      # itch tags the platform from the channel name (windows / mac / linux); the slot number rotates.
+      # Butler uploads a folder (keeping the executable bits) and only sends what changed. itch tags the platform
+      # from the channel name (windows / mac / linux). The page keeps a fixed order: <channel> is the latest build,
+      # <channel>-previous-1 the release before, -previous-2 the one before that; on a release the older builds are
+      # re-pushed one slot down from their GitHub Release files (butler can't move or delete builds itself).
       - name: Upload to itch.io
         if: vars.ITCH_GAME != '' && (needs.version.outputs.release == 'true' || inputs.itch)
         env:
           BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
-          ITCH_TARGET: ${{ vars.ITCH_GAME }}:${{ matrix.channel }}-${{ needs.version.outputs.slot }}
+          GH_TOKEN: ${{ github.token }}
+          GAME: ${{ vars.ITCH_GAME }}
+          CHANNEL: ${{ matrix.channel }}
+          PREVIOUS: ${{ needs.version.outputs.release == 'true' && needs.version.outputs.previous || '' }}
         run: |
+          set -euo pipefail
           curl -sSfL -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
-          unzip -q butler.zip -d butler && chmod +x butler/butler
-          ./butler/butler -V
-          ./butler/butler push "build/${{ matrix.targetPlatform }}" "$ITCH_TARGET" --userversion "$VERSION" --if-changed
+          unzip -q butler.zip -d "$RUNNER_TEMP/butler" && chmod +x "$RUNNER_TEMP/butler/butler"
+          butler() { "$RUNNER_TEMP/butler/butler" "$@"; }
+          butler -V
+
+          butler push "build/${{ matrix.targetPlatform }}" "$GAME:$CHANNEL" --userversion "$VERSION" --if-changed
+
+          n=0
+          for tag in $PREVIOUS; do
+            n=$((n + 1))
+            dir="$RUNNER_TEMP/prev-$n"; mkdir -p "$dir/files" "$dir/build"
+            if ! gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "Galapagos-${{ matrix.label }}-*" -D "$dir/files"; then
+              echo "::warning::$tag has no ${{ matrix.label }} file in its GitHub Release; $CHANNEL-previous-$n not updated"
+              continue
+            fi
+            f=$(ls "$dir/files" | head -n1)
+            case "$f" in
+              *.zip)    unzip -q "$dir/files/$f" -d "$dir/build" ;;
+              *.tar.gz) tar -xzf "$dir/files/$f" -C "$dir/build" ;;
+            esac
+            butler push "$dir/build" "$GAME:$CHANNEL-previous-$n" --userversion "${tag#v}" --if-changed
+          done
 
   release:
     name: Release
