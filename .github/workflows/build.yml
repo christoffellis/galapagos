@@ -3,14 +3,14 @@ name: Build
 # Builds the player for Windows, Mac and Linux with GameCI, all on Linux runners.
 # Only the Windows build is tested; Mac and Linux are exported as-is and named "- Untested".
 # - Run by hand: Actions > Build > Run workflow (or `gh workflow run build.yml --ref <branch>`).
+# - Every push to main builds (pushes that only touch Markdown files are skipped).
 # - Push a tag like v0.1.0: builds all three and attaches them to a GitHub Release.
-# - Editing this file on a push also builds, so changes to the workflow get tested.
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']                 # path filter is ignored for tag pushes
-    branches: ['**']
-    paths: ['.github/workflows/build.yml']
+    branches: [main]
+    tags: ['v*']                 # path filters are ignored for tag pushes
+    paths-ignore: ['**.md']
 
 concurrency:
   group: build-${{ github.ref }}

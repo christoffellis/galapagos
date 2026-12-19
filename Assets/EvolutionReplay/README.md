@@ -510,7 +510,8 @@ When you take over an animal you start a **bloodline**. Bodies change only throu
 ## Builds
 
 GitHub Actions builds the player (`.github/workflows/build.yml`, GameCI on Linux runners) for three platforms.
-Download from the Actions run's artifacts, or from Releases (pushing a `v*` tag publishes one).
+Every push to `main` builds (Markdown-only pushes are skipped). Download from the Actions run's artifacts, or from
+Releases (pushing a `v*` tag publishes one).
 
 | Platform | Download | Status |
 |---|---|---|
