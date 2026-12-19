@@ -61,6 +61,21 @@ jobs:
         with:
           lfs: false
 
+      # Models, fonts, textures and sounds are in Git LFS. Cache the LFS objects so each run
+      # doesn't spend the monthly LFS bandwidth, then check the real files out.
+      - name: List LFS files
+        run: git lfs ls-files -l | cut -d' ' -f1 | sort > .lfs-assets-id
+
+      - name: Restore LFS cache
+        uses: actions/cache@v6
+        with:
+          path: .git/lfs
+          key: lfs-${{ hashFiles('.lfs-assets-id') }}
+          restore-keys: lfs-
+
+      - name: Pull LFS files
+        run: git lfs pull && rm .lfs-assets-id
+
       - name: Restore Library cache
         uses: actions/cache@v6
         with:
