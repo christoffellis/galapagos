@@ -1,0 +1,132 @@
+name: Build
+
+# Builds the player for Windows, Mac and Linux with GameCI, all on Linux runners.
+# Only the Windows build is tested; Mac and Linux are exported as-is and named "- Untested".
+# - Run by hand: Actions > Build > Run workflow (or `gh workflow run build.yml --ref <branch>`).
+# - Push a tag like v0.1.0: builds all three and attaches them to a GitHub Release.
+# - Editing this file on a push also builds, so changes to the workflow get tested.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']                 # path filter is ignored for tag pushes
+    branches: ['**']
+    paths: ['.github/workflows/build.yml']
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - targetPlatform: StandaloneWindows64
+            label: Windows64
+            suffix: ''
+            fileSuffix: ''
+            pack: zip
+          - targetPlatform: StandaloneOSX
+            label: Mac
+            suffix: ' - Untested'
+            fileSuffix: '-Untested'
+            pack: tar
+          - targetPlatform: StandaloneLinux64
+            label: Linux64
+            suffix: ' - Untested'
+            fileSuffix: '-Untested'
+            pack: tar
+    env:
+      # Release assets can't hold spaces (GitHub turns them into dots), so files use "-Untested".
+      FILE_NAME: Galapagos-${{ matrix.label }}${{ matrix.fileSuffix }}
+    steps:
+      # The runner starts with ~14 GB free; Unity's Docker image + Library need more.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: true
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: false
+
+      - name: Restore Library cache
+        uses: actions/cache@v6
+        with:
+          path: Library
+          key: Library-${{ matrix.targetPlatform }}-${{ hashFiles('Packages/packages-lock.json', 'ProjectSettings/ProjectVersion.txt') }}-${{ hashFiles('Assets/**') }}
+          restore-keys: |
+            Library-${{ matrix.targetPlatform }}-${{ hashFiles('Packages/packages-lock.json', 'ProjectSettings/ProjectVersion.txt') }}-
+            Library-${{ matrix.targetPlatform }}-
+
+      - name: Build
+        # Personal (free) seat: activated from UNITY_EMAIL + UNITY_PASSWORD, no .ulf needed.
+        uses: game-ci/unity-builder@v6
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          targetPlatform: ${{ matrix.targetPlatform }}
+          unityVersion: auto
+          buildName: Galapagos
+          versioning: None
+          allowDirtyBuild: true
+
+      - name: Disk usage after build
+        if: always()
+        run: df -h /
+
+      # Archive first: artifact uploads drop the executable bit, a tar keeps it for the Mac/Linux binaries.
+      - name: Package
+        run: |
+          mkdir -p dist
+          cd build/${{ matrix.targetPlatform }}
+          if [ "${{ matrix.pack }}" = zip ]; then
+            sudo zip -qr "$GITHUB_WORKSPACE/dist/$FILE_NAME.zip" .
+          else
+            sudo tar -czf "$GITHUB_WORKSPACE/dist/$FILE_NAME.tar.gz" .
+          fi
+          ls -lh "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: Galapagos-${{ matrix.label }}${{ matrix.suffix }}
+          path: dist/*
+          retention-days: 30
+
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download builds
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            **Windows** is the supported build.
+            **Mac** and **Linux** (`-Untested`) are exported automatically but have not been tested and are unsupported.
+            The Mac build is not signed: right-click the app and choose Open, or run `xattr -cr Galapagos.app`.
+            On Linux, run `./Galapagos` from the extracted folder.

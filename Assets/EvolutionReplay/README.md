@@ -507,6 +507,21 @@ When you take over an animal you start a **bloodline**. Bodies change only throu
 - **When all are full:** "your kind is ready to settle down", the hook for the village stage.
 - **HUD:** a halo round the energy bar when you could breed, a breeding chip and the line count by the name, and four pillar rings by the top strip.
 
+## Builds
+
+GitHub Actions builds the player (`.github/workflows/build.yml`, GameCI on Linux runners) for three platforms.
+Download from the Actions run's artifacts, or from Releases (pushing a `v*` tag publishes one).
+
+| Platform | Download | Status |
+|---|---|---|
+| Windows 64-bit | `Galapagos-Windows64` | **Supported**: the only build that is tested |
+| Mac | `Galapagos-Mac - Untested` | **Unsupported**: exported automatically but never tested. Not signed: right-click the app and choose Open, or `xattr -cr Galapagos.app` |
+| Linux 64-bit | `Galapagos-Linux64 - Untested` | **Unsupported**: exported automatically but never tested. Run `./Galapagos` |
+
+Run a build by hand with **Actions → Build → Run workflow**. It needs the `UNITY_EMAIL` and `UNITY_PASSWORD` repo
+secrets (a free Personal seat). The first build of each platform imports everything (about 1–2 hours); later ones
+reuse the cached `Library`.
+
 ## What's in here
 
 | File | Job |
