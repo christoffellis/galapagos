@@ -36,7 +36,12 @@ namespace PlanetForge
                                                     alignment = from == GUI.skin.textArea ? TextAnchor.UpperLeft : TextAnchor.MiddleLeft, clipping = TextClipping.Clip };
             var ink = new Color(0.08f, 0.09f, 0.12f);
             foreach (var s in new[] { st.normal, st.hover, st.active, st.focused, st.onNormal, st.onHover, st.onActive, st.onFocused })
-            { s.background = fieldTex; s.scaledBackgrounds = new Texture2D[0]; s.textColor = ink; }
+            {
+                s.background = fieldTex; s.textColor = ink;
+#if UNITY_EDITOR
+                s.scaledBackgrounds = new Texture2D[0];   // editor-only API: players have no hi-dpi skin textures
+#endif
+            }
             st.focused.background = st.onFocused.background = fieldHot;
             return st;
         }

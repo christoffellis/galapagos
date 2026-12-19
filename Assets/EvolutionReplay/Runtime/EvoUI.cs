@@ -163,7 +163,12 @@ namespace EvolutionReplay
         public static void ClearBackgrounds(GUIStyle st, Color text)
         {
             foreach (var s in new[] { st.normal, st.hover, st.active, st.focused, st.onNormal, st.onHover, st.onActive, st.onFocused })
-            { s.background = null; s.scaledBackgrounds = new Texture2D[0]; s.textColor = text; }
+            {
+                s.background = null; s.textColor = text;
+#if UNITY_EDITOR
+                s.scaledBackgrounds = new Texture2D[0];   // editor-only API: players have no hi-dpi skin textures
+#endif
+            }
         }
 
         /// <summary>The box behind an input: light fill, a hairline edge, a teal ring while focused. alpha fades it.</summary>
