@@ -5,8 +5,11 @@ over and play. The project lives in `Assets/EvolutionReplay` (see its [README](A
 
 ## Builds
 
-Builds are made by GitHub Actions for Windows, Mac and Linux and uploaded to itch.io. Get them there, from
-[Releases](../../releases) or from a run's artifacts on the [Actions](../../actions/workflows/build.yml) tab.
+Every push to `main` is a release: GitHub Actions builds Windows, Mac and Linux, tags the commit with the next
+semantic version (from [Conventional Commits](https://www.conventionalcommits.org): `feat:` minor, `fix:` patch,
+`!` or `BREAKING CHANGE:` major; first release 1.0.0) and uploads it. Get the builds on
+[itch.io](https://christoffellis.itch.io/galapagos) (the last three releases) or from [Releases](../../releases)
+(all of them).
 
 | Platform | Status |
 |---|---|
