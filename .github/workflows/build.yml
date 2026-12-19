@@ -113,6 +113,10 @@ jobs:
         if: always()
         run: df -h /
 
+      # Burst's debug data: Unity says not to ship it (keeps the zip and the itch upload lean).
+      - name: Remove files not to ship
+        run: sudo find build -maxdepth 3 -type d -name '*_BackUpThisFolder_ButDontShipItWithYourGame' -prune -exec rm -rf {} +
+
       # Archive first: artifact uploads drop the executable bit, a tar keeps it for the Mac/Linux binaries.
       - name: Package
         run: |
