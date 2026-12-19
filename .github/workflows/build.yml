@@ -5,8 +5,16 @@ name: Build
 # - Run by hand: Actions > Build > Run workflow (or `gh workflow run build.yml --ref <branch>`).
 # - Every push to main builds (pushes that only touch Markdown files are skipped).
 # - Push a tag like v0.1.0: builds all three and attaches them to a GitHub Release.
+# - itch.io: pushes to main and v* tags upload each build with butler (channels windows, mac-untested,
+#   linux-untested). Needs the BUTLER_API_KEY secret and the ITCH_GAME variable (user/game). A manual run
+#   uploads only when "Upload to itch.io" is ticked.
 on:
   workflow_dispatch:
+    inputs:
+      itch:
+        description: Upload to itch.io
+        type: boolean
+        default: false
   push:
     branches: [main]
     tags: ['v*']                 # path filters are ignored for tag pushes
@@ -30,16 +38,19 @@ jobs:
             suffix: ''
             fileSuffix: ''
             pack: zip
+            channel: windows
           - targetPlatform: StandaloneOSX
             label: Mac
             suffix: ' - Untested'
             fileSuffix: '-Untested'
             pack: tar
+            channel: mac-untested
           - targetPlatform: StandaloneLinux64
             label: Linux64
             suffix: ' - Untested'
             fileSuffix: '-Untested'
             pack: tar
+            channel: linux-untested
     env:
       # Release assets can't hold spaces (GitHub turns them into dots), so files use "-Untested".
       FILE_NAME: Galapagos-${{ matrix.label }}${{ matrix.fileSuffix }}
@@ -120,6 +131,22 @@ jobs:
           name: Galapagos-${{ matrix.label }}${{ matrix.suffix }}
           path: dist/*
           retention-days: 30
+
+      # Butler uploads the build folder itself (it keeps the executable bits and only sends what changed).
+      # itch tags the platform from the channel name: windows / mac / linux.
+      - name: Upload to itch.io
+        if: >-
+          vars.ITCH_GAME != '' &&
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || inputs.itch)
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          ITCH_TARGET: ${{ vars.ITCH_GAME }}:${{ matrix.channel }}
+        run: |
+          curl -sSfL -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          unzip -q butler.zip -d butler && chmod +x butler/butler
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION="$GITHUB_REF_NAME"; else VERSION="${GITHUB_SHA::7}"; fi
+          ./butler/butler -V
+          ./butler/butler push "build/${{ matrix.targetPlatform }}" "$ITCH_TARGET" --userversion "$VERSION" --if-changed
 
   release:
     name: Release

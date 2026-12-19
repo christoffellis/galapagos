@@ -5,7 +5,7 @@ over and play. The project lives in `Assets/EvolutionReplay` (see its [README](A
 
 ## Builds
 
-Builds are made by GitHub Actions for Windows, Mac and Linux. Get them from
+Builds are made by GitHub Actions for Windows, Mac and Linux and uploaded to itch.io. Get them there, from
 [Releases](../../releases) or from a run's artifacts on the [Actions](../../actions/workflows/build.yml) tab.
 
 | Platform | Status |

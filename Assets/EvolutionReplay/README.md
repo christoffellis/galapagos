@@ -519,7 +519,9 @@ Releases (pushing a `v*` tag publishes one).
 | Mac | `Galapagos-Mac - Untested` | **Unsupported**: exported automatically but never tested. Not signed: right-click the app and choose Open, or `xattr -cr Galapagos.app` |
 | Linux 64-bit | `Galapagos-Linux64 - Untested` | **Unsupported**: exported automatically but never tested. Run `./Galapagos` |
 
-Run a build by hand with **Actions → Build → Run workflow**. It needs the `UNITY_EMAIL` and `UNITY_PASSWORD` repo
+Pushes to `main` and `v*` tags also upload each build to itch.io with butler, on the channels `windows`,
+`mac-untested` and `linux-untested` (needs the `BUTLER_API_KEY` secret and the `ITCH_GAME` repo variable, e.g.
+`user/galapagos`). Run a build by hand with **Actions → Build → Run workflow** (tick *Upload to itch.io* to upload it too). It needs the `UNITY_EMAIL` and `UNITY_PASSWORD` repo
 secrets (a free Personal seat). The first build of each platform imports everything (about 1–2 hours); later ones
 reuse the cached `Library`.
 
