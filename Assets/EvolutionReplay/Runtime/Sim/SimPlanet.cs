@@ -11,6 +11,7 @@ namespace EvolutionReplay.Sim
         [ReadOnly] public NativeArray<double> wfreq;   // 6
         [ReadOnly] public NativeArray<double> wspeed;  // 6
         [ReadOnly] public NativeArray<double> phase;   // 6 (this planet's wphase)
+        public double warm;                            // the air's greenhouse warmth, temperature units (AirEffects.Warmth; 0 for Earth's air)
     }
 
     public static class SimPlanet
@@ -158,7 +159,7 @@ namespace EvolutionReplay.Sim
             double bas = math.max(0.0, math.cos(lat - 0.8 * decl));
             Weather(c, x, y, z, t, out double wt, out _);
             return math.min(1.1, math.max(0.0, 0.02 + 0.98 * math.pow(bas, 1.6) + 0.12 * wt - 0.07 * (1.0 - light)
-                                                     - LAPSE * math.max(0.0, elev - 3.0)));
+                                                     - LAPSE * math.max(0.0, elev - 3.0) + c.warm));
         }
 
         public static double Growth(double temp, double rain)

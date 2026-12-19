@@ -24,7 +24,7 @@ namespace EvolutionReplay
             public Mesh near, far;
             public Mesh Pick(bool close) => close ? near : far;
         }
-        readonly Lod smoke, ember;
+        readonly Lod smoke, ember, flame;
         readonly int NW;
 
         /// <summary>Flames, lava and scars beyond this aren't drawn; within closeDist the detailed meshes are used.</summary>
@@ -32,6 +32,8 @@ namespace EvolutionReplay
         /// <summary>How long (ticks) burnt ground and cooled lava stay visible after the fire has passed.</summary>
         public float ashLife = 2500f, crustLife = 9000f;
         public int drawn;
+        /// <summary>The player's hearth (EvoNests draws its stones): where, and how strongly it burns (0: cold / none).</summary>
+        public Vector3 hearthP; public float hearthLit;
 
         // what burns now (rebuilt each frame from the replay or the run)
         readonly List<int> now = new List<int>(1024);
@@ -59,7 +61,7 @@ namespace EvolutionReplay
             var bounds = new Bounds(Vector3.zero, Vector3.one * 1e5f);
             rpFx = new RenderParams(mat) { shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false, worldBounds = bounds };
             rpSolid = new RenderParams(mat) { shadowCastingMode = ShadowCastingMode.On, receiveShadows = true, worldBounds = bounds };
-            smoke = Pair("Fire_Smoke"); ember = Pair("Fire_Ember");
+            smoke = Pair("Fire_Smoke"); ember = Pair("Fire_Ember"); flame = Pair("Fire_Flame");
             burnTex = new Texture2D(3 * NW, 2 * NW, TextureFormat.RGBA32, false, true)
                 { name = "Evo Burn Map", filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
             burnPx = new byte[3 * NW * 2 * NW * 4];
@@ -159,6 +161,93 @@ namespace EvolutionReplay
             return p;
         }
 
+        // ------------------------------------------------------------ fire you can take (a lit stick)
+        /// <summary>Is anything burning (grass, wood or lava, a volcano's crater too) within r of a point? As drawn this
+        /// frame.</summary>
+        // the small fires (a lit stick, the hearth) are drawn by the Evolution/Flame shader on an upright quad
+        Material flameMat; Mesh flameQuad; RenderParams rpFlame;
+        Vector3 camAt;
+        MaterialPropertyBlock flameProps;
+        static readonly int SeedId = Shader.PropertyToID("_Seed");                                  // the camera, as of this frame's Draw (the quads face it)
+
+        /// <summary>Set by the director: the shader the small fires are drawn with.</summary>
+        public void SetFlameShader(Shader sh)
+        {
+            if (sh == null) return;
+            flameMat = new Material(sh) { name = "Evo Flame", enableInstancing = true };
+            rpFlame = new RenderParams(flameMat) { shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false,
+                                                   worldBounds = new Bounds(Vector3.zero, Vector3.one * 1e5f) };
+            flameQuad = new Mesh { name = "Evo Flame Quad" };
+            // the box the flame is marched through (Evolution/Flame): x,z -0.5..0.5, y 0..1, faces outward
+            var vs = new List<Vector3>(); var tri = new List<int>();
+            for (int c = 0; c < 8; c++) vs.Add(new Vector3((c & 1) == 0 ? -0.5f : 0.5f, (c & 2) == 0 ? 0f : 1f, (c & 4) == 0 ? -0.5f : 0.5f));
+            int[] quads = { 0, 2, 3, 1,  4, 5, 7, 6,  0, 4, 6, 2,  1, 3, 7, 5,  0, 1, 5, 4,  2, 6, 7, 3 };   // -z +z -x +x -y +y
+            for (int f = 0; f < 24; f += 4) tri.AddRange(new[] { quads[f], quads[f + 1], quads[f + 2], quads[f], quads[f + 2], quads[f + 3] });
+            flameQuad.SetVertices(vs);
+            flameQuad.SetTriangles(tri, 0);
+            flameQuad.bounds = new Bounds(new Vector3(0, 0.5f, 0), Vector3.one * 2f);
+        }
+
+        // the volcanoes' plumes (Evolution/Plume): a volume marched through a box over each vent
+        Material plumeMat; RenderParams rpPlume; MaterialPropertyBlock plumeProps;
+        float[] eruptK = new float[0]; float plumeTick = float.NegativeInfinity;                   // each volcano's eruption, eased in and out (0 steam .. 1 a full column)
+        static readonly int EruptId = Shader.PropertyToID("_Erupt"), WindId = Shader.PropertyToID("_Wind"),
+                            VentsId = Shader.PropertyToID("_EvoVents"), VentNId = Shader.PropertyToID("_EvoVentN");
+        public const int MaxVents = 8;
+        readonly Vector4[] ventsGpu = new Vector4[MaxVents];
+
+        /// <summary>Set by the director: the shader the volcanoes' plumes are drawn with.</summary>
+        public void SetPlumeShader(Shader sh)
+        {
+            if (sh == null) return;
+            plumeMat = new Material(sh) { name = "Evo Plume" };
+            rpPlume = new RenderParams(plumeMat) { shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false,
+                                                   worldBounds = new Bounds(Vector3.zero, Vector3.one * 1e5f) };
+            plumeProps = new MaterialPropertyBlock();
+        }
+
+        /// <summary>Half a fire cell's width (metres): a burning cell's middle to its edge.</summary>
+        public float CellHalf => world.BaseR * Mathf.PI / 2f / NW * 0.5f;
+
+        public bool NearFire(Vector3 at, float r, out bool lava)
+        {
+            lava = false;
+            float r2 = r * r;
+            foreach (int code in now)
+            {
+                var p = CellPos(code >> 2);
+                if ((p - at).sqrMagnitude > r2) continue;
+                lava = (code & 3) == SimKernel.FIRE_LAVA;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>A flame on the end of a held stick: tip is where it burns (world), up the way it rises, size its height;
+        /// strength 0..1 (it dies down as the stick burns out). Its soot and embers are the shader's; its light falls on what's around.</summary>
+        public void Torch(Vector3 tip, Vector3 up, float size, float strength, EvoCreatures creatures, float seed = 0f)
+        {
+            if (strength <= 0f) return;
+            float t = Time.time;
+            float flick = 0.95f + 0.03f * Mathf.Sin(t * 1.9f) + 0.02f * Mathf.Sin(t * 3.7f + 1.3f);
+            float h = size * (0.4f + 0.6f * strength) * flick;
+            var spin = Quaternion.AngleAxis(t * 70f, up) * Quaternion.FromToRotation(Vector3.up, up);
+            if (flameQuad != null)
+            {   // upright on a fixed heading (never turned to the camera: the flame inside is a volume, and turning it
+                // would change its shape as you move), at a steady size (the shader does all the movement)
+                var face = Quaternion.FromToRotation(Vector3.up, up);
+                float hs = size * (0.4f + 0.6f * strength);
+                flameProps ??= new MaterialPropertyBlock();
+                flameProps.SetFloat(SeedId, seed);
+                var rpf = rpFlame; rpf.matProps = flameProps;
+                // the flame fills the lower ~65% of its box; above it the shader's soot and embers
+                Graphics.RenderMesh(rpf, flameQuad, 0, Matrix4x4.TRS(tip - up * (0.05f * hs), face, new Vector3(hs * 1.1f, hs * 1.55f, hs * 1.1f)));
+            }
+            else if ((flame.near ?? ember.near) is Mesh mesh)                    // no shader: the old mesh flame
+                Graphics.RenderMesh(rpFx, mesh, 0, Matrix4x4.TRS(tip - up * (0.1f * h), spin, new Vector3(h * 0.8f, h, h * 0.8f)));
+            creatures?.AddGlow(tip + up * (0.4f * h), 3f + 3f * strength, FlameLight * (1.3f * strength * flick), 0.8f);
+        }
+
         // ------------------------------------------------------------ what burns now
         /// <summary>Live play: the fire as the run last published it.</summary>
         void FromRun(SimRun run, float tick)
@@ -227,6 +316,7 @@ namespace EvolutionReplay
         public void Draw(float tick, Vector3 camPos, SimRun run, EvoCreatures creatures)
         {
             drawn = 0;
+            camAt = camPos;
             if (!Ready || !data.IsPlanet) return;
             if (run != null) FromRun(run, tick);
             else if (data.fire != null) FromTrack(data.fire, tick);
@@ -269,18 +359,26 @@ namespace EvolutionReplay
             foreach (var kv in scars) if (tick - kv.Value.t > (kv.Value.lava ? crustLife : ashLife)) scarDrop.Add(kv.Key);
             foreach (int c in scarDrop) scars.Remove(c);
 
-            // volcanoes (the cone and its crater are part of the ground, SimRun.ShapeVolcanoes): the plume and the bombs
+            // volcanoes (the cone and its crater are part of the ground, SimRun.ShapeVolcanoes): the plume and the bombs;
+            // the ground shader darkens their cones and lights their craters' lips (_EvoVents: where, how hard erupting)
+            bool snap = eruptK.Length != vents.Length || Mathf.Abs(tick - plumeTick) > 60f;   // new, or a jump in the replay
+            if (eruptK.Length != vents.Length) eruptK = new float[vents.Length];
+            plumeTick = tick;
+            int nv = 0;
             for (int v = 0; v < vents.Length; v++)
             {
                 var p = CellPos(vents[v]);
+                bool erupting = (eruptMask >> v & 1) != 0;
+                eruptK[v] = snap ? (erupting ? 1f : 0f) : Mathf.MoveTowards(eruptK[v], erupting ? 1f : 0f, Time.deltaTime / (erupting ? 6f : 25f));
+                if (nv < MaxVents) ventsGpu[nv++] = new Vector4(p.x, p.y, p.z, eruptK[v]);
                 float d2 = (p - camPos).sqrMagnitude;
                 if (d2 > volcanoDist * volcanoDist) continue;
                 var up = p.normalized;
                 bool close = d2 < cd2 * 4f;
-                bool erupting = (eruptMask >> v & 1) != 0;
+                if (plumeMat != null) Plume(p, up, v, eruptK[v]);
                 if (erupting)
                 {
-                    Smoke(p + up * 2f, up, 1000 + v, time * 1.6f, 14, 80f, 9f, close);
+                    if (plumeMat == null) Smoke(p + up * 2f, up, 1000 + v, time * 1.6f, 14, 80f, 9f, close);
                     for (int b = 0; b < 8; b++)
                     {
                         float ph = Mathf.Repeat(time * 0.45f + H(v, 40 + b), 1f);
@@ -295,15 +393,35 @@ namespace EvolutionReplay
                 }
                 else
                 {
-                    Smoke(p + up * 1.5f, up, 1000 + v, time * 0.7f, 3, 14f, 2f, close);
+                    if (plumeMat == null) Smoke(p + up * 1.5f, up, 1000 + v, time * 0.7f, 3, 14f, 2f, close);
                     if (creatures != null && d2 < 120f * 120f) creatures.AddGlow(p + up * 2f, 12f, LavaLight * 0.9f, 0.5f);
                 }
                 drawn++;
             }
 
+            Shader.SetGlobalVectorArray(VentsId, ventsGpu);
+            Shader.SetGlobalFloat(VentNId, nv);
+
+            if (hearthLit > 0f && (hearthP - camPos).sqrMagnitude < maxDist * maxDist)
+                Torch(hearthP + hearthP.normalized * 0.05f, hearthP.normalized, 1.0f, hearthLit, creatures, 17.3f);
             UploadBurn(tick);
             Flush(fx, rpFx);
             Flush(solid, rpSolid);
+        }
+
+        /// <summary>A volcano's plume over its vent p: a wisp of steam when quiet, growing to a tall ash column with a
+        /// flat spreading top as it erupts (k 0..1). Its own steady wind and phase (by v).</summary>
+        void Plume(Vector3 p, Vector3 up, int v, float k)
+        {
+            if (flameQuad == null) return;
+            float w = Mathf.Lerp(14f, 64f, k), h = Mathf.Lerp(22f, 62f, k);    // under the cloud deck (64 m: EvoReplayDirector.BuildClouds)
+            float a = H(v, 8) * Mathf.PI * 2f;
+            plumeProps.SetFloat(EruptId, k);
+            plumeProps.SetFloat(SeedId, H(v, 3) * 37f);
+            plumeProps.SetVector(WindId, new Vector4(Mathf.Cos(a), 0f, Mathf.Sin(a), 0f));
+            var rp = rpPlume; rp.matProps = plumeProps;
+            // on a fixed heading (never turned to the camera: it's a volume)
+            Graphics.RenderMesh(rp, flameQuad, 0, Matrix4x4.TRS(p - up * 2f, Quaternion.FromToRotation(Vector3.up, up), new Vector3(w, h, w)));
         }
 
         /// <summary>A column of n smoke puffs over p, each rising to height and growing (to `size` across) on its own phase,
@@ -332,7 +450,8 @@ namespace EvolutionReplay
                 {
                     int c = Mathf.Min(chunk.Length, l.Count - s0);
                     l.CopyTo(s0, chunk, 0, c);
-                    Graphics.RenderMeshInstanced(rp, kv.Key, 0, chunk, c);
+                    var r = rp; r.worldBounds = EvoCull.InstanceBounds(chunk, 0, c, kv.Key.bounds, 1f);
+                    Graphics.RenderMeshInstanced(r, kv.Key, 0, chunk, c); EvoFrameProf.Draw(EvoFrameProf.D_FIRE, c);
                 }
             }
         }

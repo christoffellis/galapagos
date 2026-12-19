@@ -25,7 +25,6 @@ namespace EvolutionReplay
         [System.NonSerialized] public float jawForce = -1f, bendForce = 0f;
 
         static readonly int FlexAId = Shader.PropertyToID("_EvoFlexA"), FlexBId = Shader.PropertyToID("_EvoFlexB");
-        readonly Vector4[] flexABuf = new Vector4[1023], flexBBuf = new Vector4[1023];
 
         // this animal's curve (body space), for BendAt; and what its trunk and head are drawn with
         bool flexOn;
@@ -72,9 +71,10 @@ namespace EvolutionReplay
                 float ph = pose.gait * Mathf.PI * 2f, w = pose.stepAmt * (swimming ? 0f : 1f);
                 float kA = pairs == 0 ? 0.12f : pairs >= 3 ? 0.09f : pairs == 2 ? 0.065f : 0.04f;   // a slither / a sprawl / a trot / a biped
                 float kC = pairs == 0 ? 0.11f : pairs >= 3 ? 0.03f : 0.015f;
-                float A = kA * Mathf.Sin(ph) * w + pose.turnBend + pose.idleBendA + pose.fightBendA + bendForce;
+                // (galloping: the back flexes up and down, not side to side)
+                float A = kA * Mathf.Sin(ph) * w * (1f - 0.6f * pose.gallop) + pose.turnBend + pose.idleBendA + pose.fightBendA + bendForce;
                 float C = kC * Mathf.Cos(ph) * w;
-                float Vv = 0.05f * Mathf.Sin(ph) * pose.run * w + pose.idleBendV + pose.fightBendV;   // flexing at a run (a gallop's bound), coiling to pounce
+                float Vv = 0.05f * Mathf.Sin(ph) * (pose.run + 2.2f * pose.gallop) * w + pose.idleBendV + pose.fightBendV;   // flexing at a run (a gallop's bound), coiling to pounce
                 if (swimming) { A += 0.09f * Mathf.Sin(pose.swim); C += 0.07f * Mathf.Cos(pose.swim); }
                 float k = spineFlex * halfL;
                 fa = Mathf.Clamp(A * k, -0.25f * halfL, 0.25f * halfL);

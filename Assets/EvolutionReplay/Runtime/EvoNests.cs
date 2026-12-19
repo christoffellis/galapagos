@@ -46,6 +46,10 @@ namespace EvolutionReplay
         /// are raked in to it from round about (from the side the animal faces, GatherDir) and the bed starts to form; let
         /// go too soon and they melt away; made, they lie in the new bed a while, then settle into it.</summary>
         public float gatherT = -1f; public Vector3 gatherP;
+        /// <summary>The player's hearth (EvoPossession): built (where, seconds since: its stones drop in), or being built
+        /// (seconds into the hold, where). Lit or not is EvoFire's.</summary>
+        public bool hearthOn; public Vector3 hearthP; public float hearthBuildT = -1f;
+        public float hearthGatherT = -1f; public Vector3 hearthGatherP;
         float lastGatherT = -1f, cancelAt = -100f, cancelT; Vector3 lastGatherP, madeP;
         readonly Lod[] litter = new Lod[4];
         const int Gathered = 9;
@@ -121,6 +125,8 @@ namespace EvolutionReplay
                 DrawSite(homeP, homeStage, camPos, bt, su, stageFrom);
             }
             else stageWas = -1;
+            if (hearthGatherT >= 0f) DrawHearth(hearthGatherP, hearthGatherT * 0.55f, camPos);           // going up as you hold Q
+            else if (hearthOn) DrawHearth(hearthP, hearthBuildT >= 0f ? hearthBuildT + EvoPossession.HomeHoldSecs * 0.55f : 1e3f, camPos);
             if (colonies != null)
                 foreach (var c in colonies)
                     if (!homeOn || (c.p - homeP).sqrMagnitude > 15f * 15f)     // your own kind nesting at your home: draw it once
@@ -168,6 +174,99 @@ namespace EvolutionReplay
                     float rise = 0f, k = st0 < 3 ? Drop(su, 1.2f + q * 0.35f, out rise) : 1f;
                     AddSitePart(homeStanding, close, centre, east, north, Mathf.Cos(a) * (ringR + 0.9f), Mathf.Sin(a) * (ringR + 0.9f), q * 90f + 15f, 1.2f * k, rise);
                 }
+        }
+
+        // ------------------------------------------------------------ the hearth (EvoHearth.glb, object-gen models/evo/hearth.py)
+        /// <summary>The hearth's stage (0 kept fire, 1 stone ring, 2 cooking hearth), its people's diet mix (plant eaters,
+        /// hunters, scavengers) and how many live at the home: set by the director each frame.</summary>
+        public int hearthStage; public Vector3 hearthDiet = new Vector3(1, 0, 0); public int hearthPop = 6;
+        readonly Dictionary<string, Lod> hearthParts = new Dictionary<string, Lod>();
+        readonly List<(string part, float x, float y, float yaw, float scale)> hearthItems = new List<(string, float, float, float, float)>();
+        readonly HashSet<string> hearthHad = new HashSet<string>();
+        int hearthStageWas = -1; float hearthStageAt = -100f;
+
+        Lod HearthPart(string name)
+        {
+            if (!hearthParts.TryGetValue(name, out var l)) hearthParts[name] = l = Pair(name, EvoParts.Own);
+            return l;
+        }
+
+        static float DietFeature(float wi)
+        {   // hut_diets.feature: none below ~5%, growing in to full by ~35%, then a little bigger with the share
+            float t = Mathf.Clamp01((wi - 0.05f) / 0.3f);
+            return t * t * (3 - 2 * t) * (0.7f + 0.3f * wi);
+        }
+
+        static readonly int[] SeatAngles = { 90, 270, 147, 213 };     // the hut side (180) left open: the path to its door
+
+        /// <summary>hearth.py layout(): (part, x, y, yaw deg, scale) in the model's frame (metres; the hut at -X, the
+        /// hearth's back to the wind at +X), for this stage, diet mix and population.</summary>
+        void HearthLayout(int stage, Vector3 diet, int pop, List<(string, float, float, float, float)> o)
+        {
+            o.Clear();
+            float sum = Mathf.Max(1e-4f, Mathf.Max(0, diet.x) + Mathf.Max(0, diet.y) + Mathf.Max(0, diet.z));
+            float fh = DietFeature(Mathf.Max(0, diet.x) / sum), fc = DietFeature(Mathf.Max(0, diet.y) / sum), fb = DietFeature(Mathf.Max(0, diet.z) / sum);
+            float wood = 0.7f + 0.6f * Mathf.Clamp01(pop / 20f);
+            if (stage <= 0)
+            {
+                o.Add(("Hearth_Ash", 0, 0, 0, 0.7f)); o.Add(("Hearth_Teepee", 0, 0, 0, 1f)); o.Add(("Hearth_Kindling", 0, 0, 0, 1f));
+                return;
+            }
+            o.Add(("Hearth_Ash", 0, 0, 0, stage == 1 ? 1f : 1.1f)); o.Add(("Hearth_Ring", 0, 0, 0, 1f)); o.Add(("Hearth_Star", 0, 0, 0, 1f));
+            o.Add(stage == 1 ? ("Hearth_Woodpile", 0.55f, 1.2f, 30f, wood) : ("Hearth_Woodpile", 1.45f, 0.9f, 55f, wood));
+            if (fh > 0) o.Add(stage == 2 ? ("Hearth_Quern", 0.95f, 1.9f, 25f, fh) : ("Hearth_Quern", -0.9f, 0.9f, 25f, fh));
+            if (fc > 0) o.Add(stage == 2 ? ("Hearth_Bones", 0.95f, -1.9f, 40f, fc) : ("Hearth_Bones", -0.9f, -0.9f, 40f, fc));
+            if (fb > 0) o.Add(stage == 2 ? ("Hearth_Shells", -0.4f, -2.15f, 0f, fb) : ("Hearth_Shells", 0.9f, -1.0f, 0f, fb));
+            if (stage >= 2)
+            {
+                o.Add(("Hearth_Wall", 0, 0, 0, 1f)); o.Add(("Hearth_Spit", 0, 0, 0, 1f));
+                if (fh > 0) o.Add(("Hearth_Slab", 0, 0, 0, fh));
+                if (fc > 0) { o.Add(("Hearth_Roast", 0, 0, 0, fc)); o.Add(("Hearth_Smoker", 1.5f, -1.0f, 20f, fc)); }
+                if (fb > 0) o.Add(("Hearth_Oven", -0.35f, 2.25f, 0f, fb));
+                for (int i = 0; i < 1 + Mathf.Min(3, pop / 5); i++)
+                {
+                    float a = SeatAngles[i], r = a * Mathf.Deg2Rad;
+                    o.Add(("Hearth_Seat", Mathf.Cos(r) * 1.4f, Mathf.Sin(r) * 1.4f, a + 90 + (a < 180 ? 8 : -8), 1f));
+                }
+            }
+        }
+
+        /// <summary>The hearth at `centre`, its open (hut) side toward `homeP`: the parts of its stage, each dropping in
+        /// one after another as it's built (`bt` seconds in) or, a stage up, the new ones.</summary>
+        void DrawHearth(Vector3 centre, float bt, Vector3 camPos)
+        {
+            float d2 = (centre - camPos).sqrMagnitude;
+            if (d2 > homeMaxDist * homeMaxDist) return;
+            bool close = d2 < (closeDist + 8f) * (closeDist + 8f);
+            var up = centre.normalized;
+            // the model's -X (the hut side) faces the home; its +X the wind (in the game's frame the model's X runs
+            // the other way: x_game = -x_model, z_game = -y_model)
+            var toHome = homeP - centre; toHome -= up * Vector3.Dot(toHome, up);
+            EvoPlanet.Frame(centre, out var east, out _, out _);
+            var ex = toHome.sqrMagnitude > 1e-4f ? toHome.normalized : east;    // game +x: toward the home
+            var ez = Vector3.Cross(ex, up);
+            var frame = Quaternion.LookRotation(ez, up);
+            int stage = Mathf.Clamp(hearthStage, 0, 2);
+            if (hearthStageWas >= 0 && stage > hearthStageWas) { hearthStageAt = Time.realtimeSinceStartup; hearthHad.Clear(); foreach (var it in hearthItems) hearthHad.Add(it.part); }
+            if (hearthStageWas < 0 || stage < hearthStageWas) hearthHad.Clear();
+            hearthStageWas = stage;
+            float su = Time.realtimeSinceStartup - hearthStageAt;
+            HearthLayout(stage, hearthDiet, hearthPop, hearthItems);
+            int q = 0, newQ = 0;
+            foreach (var (part, x, y, yaw, scale) in hearthItems)
+            {
+                var lod = HearthPart(part);
+                if (lod.near == null) { q++; continue; }
+                float k = Drop(bt, 0.15f + q * 0.12f, out float rise);
+                if (su < 10f && !hearthHad.Contains(part)) { k = Mathf.Min(k, Drop(su, 0.3f + newQ * 0.2f, out float r2)); rise = Mathf.Max(rise, r2); newQ++; }
+                q++;
+                if (k <= 0.001f) continue;
+                var p = centre + ex * (-x) + ez * (-y);
+                var pu = p.normalized;
+                var at = pu * (world.BaseR + world.HeightP(p) + rise);
+                var rot = world.Tilt(at, 35f, 1f) * frame * Quaternion.Euler(0, -yaw, 0);
+                Add(lod.Pick(close), Matrix4x4.TRS(at, rot, Vector3.one * scale * k));
+            }
         }
 
         const float BedGathered = 0.45f;                       // how far the bed is formed when the gathering's done
@@ -355,7 +454,8 @@ namespace EvolutionReplay
                 {
                     int c = Mathf.Min(chunk.Length, l.Count - s0);
                     l.CopyTo(s0, chunk, 0, c);
-                    Graphics.RenderMeshInstanced(rp, kv.Key, 0, chunk, c);
+                    var r = rp; r.worldBounds = EvoCull.InstanceBounds(chunk, 0, c, kv.Key.bounds, 1f);
+                    Graphics.RenderMeshInstanced(r, kv.Key, 0, chunk, c); EvoFrameProf.Draw(EvoFrameProf.D_NESTS, c);
                 }
             }
         }

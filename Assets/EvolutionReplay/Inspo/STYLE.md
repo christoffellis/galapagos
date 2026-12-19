@@ -195,7 +195,7 @@ The existing toon streaks, shore lines and glints are kept on top.
 
 ## 11. Creatures: CG skin (2026-12-08)
 
-References: the alien-forest creatures (mottled orange skin with purple and teal patches, a dark body with white spots), the Savage Planet eye-creatures and Spore. The shapes stay chunky and cartoon-like; the surfaces become rich and "CG". The one shape change is the eyes: bigger (`ToonEye` 1.4), bulging out of the socket (sunk 0.22 of their radius, not 0.42), with a lighter lid and a clear ring of white round a smaller iris.
+References: the alien-forest creatures (mottled orange skin with purple and teal patches, a dark body with white spots), the Savage Planet eye-creatures and Spore. The surfaces become rich and "CG". (The shapes were chunky and cartoon-like until §12 replaced them.) The one shape change here was the eyes: bigger (then `ToonEye` 1.4), bulging out of the socket (sunk 0.22 of their radius, not 0.42), with a lighter lid and a clear ring of white round a smaller iris.
 
 **Data per vertex** (`CreatureMesher.ShadeJob`, uploaded in `CreatureForge.Poll`):
 - **UV2:** x is cavity, a soft crease darkening from the body's own SDF. It steps out along the normal (`CreatureForge.cavitySteps`, 5 by default, 0 to turn it off), and counts the neighbour group too. y is the part's spec. z is its pattern.
@@ -219,3 +219,100 @@ References: the alien-forest creatures (mottled orange skin with purple and teal
 
 **Knobs** (creature material, `EvoReplayDirector`): `_ChromaCap` 0.7, `_SkinDetail` 1, `_SkinScale` 0.9, `_Rim` 0.35, `_MottleK`, `_PoreK`, `_CavityK`, `_EyeGloss`, `_Transmit`, `_SkinSss`.
 **Debug:** `EvoIdleShots -evoCgDebug 1|2|3` shows cavity, surface kind, or spot colour.
+
+## 12. Creatures: anatomy after the alien concepts (2026-12-13)
+
+References: `Inspo/creatures` (an alien beaked strider, a sheet of 25 armoured beasts, a sheet of alien fauna). The cartoon proportions (big head and eyes, short chunky limbs, sprawl) are dropped. Drawing only: the sim's sizes and strengths are unchanged.
+
+- **Proportions** (`CreatureBuilder`): `HeadK` 0.78 (hunters up to +12%), `EyeK` 0.85, `BodyLenK` 0.85 with `GirthK` 0.9 (a shorter, slimmer trunk), `LimbK` 1.05, `LegThK` 1.4 on legs (with stouter shins in Hoof, Talon and Strider; Column takes 0.72 back), `TailK` 1.3, `LegK` 1.45 (legs drawn 1.45x their gene length; the den studio corrects by ratio, so it still works), `TailLenK` 1.4 (`CreatureChains`).
+- **Stance:** `CreatureBuilder.Sprawl` sets sprawl from leg length against trunk girth. The old `1.45 - 0.6 leg_len` could never reach upright. Founders now stand; only short-legged bodies crawl.
+- **Legs:** a new `Strider` design: digitigrade, with a muscled thigh, a slim shin, a raised heel and dark claws. Front pairs bend back at the elbow. It is favoured by long legs and by leg chains of 3-4 segments, and the last segment sets the heel height.
+- **Slope:** `CreaturePose` tilts the trunk so each end's hips sit where its own legs hold them (a giraffe's slope from longer front legs, max 0.35 rad). `Leg` lets a long leg take up a raised hip before it crouches.
+- **Trunk:** a hump term (girth_bias, front/hind leg ratio, lineage taste) gives a shoulder hump over a deep chest with slim hips, or heavy haunches. Hunters get a tucked waist.
+- **Neck:** an arched quadratic curve from the upper chest, 4 cones. Its length comes from neck_len (up to about 1.2 trunk half-lengths beyond the chest). Carriage: upright grazers carry the head low, hunters level, long necks high; lineage taste tips it. The chin is kept off the ground.
+- **Heads** (`HeadDesign`, lineage taste 0.7): Muzzle (snout 0.6-1.7 head radii by mouth), Beak (horn, upper and lower halves, drooping, no teeth), Shovel (flat, wide), Tusked (curved tusks out of the lower jaw), Blunt (a big deep skull, short face).
+- **Coat** (`CreatureCoat.cs`, paint rows): every body has a pale belly, throat and chin (countershading `c.cs` 0.35-0.9 by lineage, stronger on swimmers). `CoatDesign` adds markings: a dark Saddle or a Dorsal stripe; Bands across the back only on well-camouflaged hunters (stripes read as a warning, so they stay rare). The CG skin's mottle still draws on top.
+- **Back parts follow the spine:** spikes, plates, studs and quills stand on `BackTop` (the real back line, hump included), or on the shell when there is one. A new `Sail` spike design: neural spines tallest mid-back, with striped skin scalloped between them. Plates are taller, with points. Banded shells hug the trunk band by band, and every shell is raised to cover a hump.
+
+**Tools:** `_claude_scratch/chainshots/zoo.sh <out.png>` compiles and renders the anatomy zoo (founders, stretched plans, each head and coat design, evolved genomes) with `sdfrender` (paint rows now shown). `side.py rows_zoo.json out.png 5 title` renders side silhouettes. `_claude_scratch/anatomy/` holds the pre-change source backup and the studio/idle A/B scripts (`studio.ps1 -k N -out name [-old 1]`, `idleab.ps1`).
+- **Leg-to-body ratios**, measured against the references with `_claude_scratch/chainshots/measure.py` (belly clearance / trunk depth, trunk length / hip height, shin and thigh / trunk depth). The references run 0.5-1.0 clearance for typical beasts, ~1.7 for the beaked strider and 0.2-0.4 for heavies, with shins 0.2-0.3 and thighs ~0.5. Now: founder grazer 0.76, typical 1.0, long-legged 1.6, heavy 0.17; shins ~0.2, thighs 0.4-0.6. (Before: 0.5 / 1.1 / 0.12, shins ~0.1.)
+- **Regions:** colour and texture change over the body.
+  - *Texture* (`CreatureCoat.RegionSkin` / `RegionSurface`, applied per group and per vertex in `CreatureForge.Poll`): lower legs get lizard scutes (a furry or feathered body on scaly shanks) and are coarser. The belly's grain is finer.
+  - *Pattern:* the spots and mottling (UV3.w) sit on the back and fade to a plain belly (10%) and down the legs. Poison warning stripes (`CreatureMesher.Surface`, PatWarn) fade to 25% on the belly and get the belly lightening. They show only on the truly poisonous: skin toxin, i.e. poison_skin above the gut tolerance of 0.6 (`SimTables.SkinToxin` > 0.1), which costs dear upkeep in the sim.
+  - *Colour* (`RegionTones`, lineage taste 20-22): lower-leg stockings (dark for most, pale or faint for some), a tail darkening to its tip, and sometimes a darker face (snout and jaw). Hooves, claws and nails keep their own colours.
+
+### 12b. Critic pass (2026-12-13)
+A critic agent reviewed six rounds of the zoo against the references (`_claude_scratch/critic/round0..6.png`; `round.sh N` renders a round). Its score went from 3/10 to about 6/10, and it judged proportions to be at diminishing returns. What changed:
+- **Trunk:** chest about 1.3-1.4x the hip depth, waist about 0.6 of the chest, and the front falls away ahead of the shoulders so the neck leaves the upper chest with a throat under it. Fat widens the trunk more than it deepens it (a heavy is broad, not a ball). The belly clearance stays at 0.22·by; raising it lifted every deep chest into the same ramp.
+- **Legs:** a muscle mass sunk into the flank above each hip (`Leg`): the haunch tilted along a forward thigh, the shoulder blade tilted back. Generated bodies get front elbows bent back and wrist under the shoulder, and hind knees forward (Hoof, Talon, Padded), with a knee knob. Generated Hoof legs have a low fetlock, a forward pastern and a short flared hoof (not a boot); the front upper arm is 0.85x the thigh. Padded feet are long and narrow, with longer toes. Column legs are 0.6 th, tapering into a pillar.
+- **Leg floor:** on generated bodies `lh` is never much under 1.6·br (sprawlers 1.1·br): below it, a leg grows at a quarter rate.
+- **Player's line (bp):** keeps the round-0 knee and hoof points and has no leg floor. The den studio fits by drawn/wanted ratio along the chain's forward-bending joints; with both, the studio check stays at mean 2.0% / max 10.2%.
+- **Neck:** the chord sits about 0.3 rad up, and the bow (0.55 + 0.25 neck_len) makes it leave the chest steeply and come into the head flatter. It is longer (0.55 bl base) and slimmer (root 0.72 of the chest node, quick taper). Hunters carry it lower and shorter with less bow, and fat bodies lower still.
+- **Head:** `HeadK` 0.9; the skull is pitched 0.22 rad nose-down (`OnHead` follows the rotation) and the snout dropped 0.4.
+- **Tail:** leaves 17° below the back line and curves up 5° per segment. Radius is 0.48·br·0.8^s, there are no joint knuckles on tails, and `TailLenK` is 1.6.
+- **Sail/plates:** span the back from withers to tail root, tallest about a third back from the shoulders, bases sunk 0.15-0.18·br. Plates lean out alternately.
+- **Still open (features, not proportions):** a wider range of ratios between creatures (leg/trunk 0.35-1.8, trunk length/depth 1.4-3.5, fore/hind 0.8-1.4), unusual joint layouts (all knees forward, long front limbs), feelers with bulb tips, necks rooted low or none, and head shapes beyond a snout on a ball.
+
+### 12c. Form genes: continuous generators instead of design menus (2026-12-13)
+The head, the row on the back, horns, ears and the frill are no longer picked from `CreatureDesigns` menus, which flipped
+from one design to the next as genes drifted. 21 **form genes** (`SimTables.FORM`, indices 185..205, -1..1, start 0)
+drive continuous generators (`Runtime/CreatureForm.cs`). The part genes (spikes, horns, ears, frill) still say *how much*
+there is; the form genes say *what shape* it takes.
+- **Neutral in the sim**: excluded from species detection, crossed and mutated off their own hash stream (`prSeed`), so
+  runs stay bit-identical to before (checked: census identical). Genes that could later matter are marked
+  "Could be functional" in SimTables.
+- **Body grammar**: neck_root (an S-neck from low on the chest .. straight off the withers), neck_len down to no neck,
+  knees (either pair can reverse: `CreatureForm.KneeSign`), hump, pinch (a segmented waist).
+- **Skull**: skull_len, snout, hook, jaw (tusks on heavy plant-eater jaws), crest, cheek, keratin (lips and teeth ..
+  toothless horn beak).
+- **Back row**: count, span, peak, flat (spine .. staggered plate), web (skin between them: a sail), curl; a full count
+  of thin spines spreads down the flanks as quills. Never drawn smaller than about a third of the trunk depth.
+- **Head growths**: pierce-dominant head chains are horns (curl, flat palm, branching tines, keratin colour); ears are
+  one blade (flat: narrow .. broad fan; curl: upright .. sideways; branch: tuft; frill_web: thin membrane); the frill is a
+  ring of spokes (count from row_count) webbed from bare spines to a solid eye-spotted shield.
+- Runs from before the form genes read 0 for all of them; a lineage taste (`CreatureLayout.Taste`, keys from 40) is
+  mixed in so they still differ by lineage. The HUD's design text is `CreatureForm.Describe` + the remaining menus.
+- Not on the player's line (`bp != null`): knees and horn bends keep the studio's measured joints.
+- Round 2 (critic): founders spread ±0.9 per form gene, mutation 10% of range. Pitch: bodies on 2+ leg pairs stay within
+  `CreaturePose.MaxQuad` (0.44 rad), slope included. Loose arms fold against the chest. Head chains (trunks, horns)
+  stop short of the ground (no bridges); a grasping trunk hangs from the snout. Size floors: plates from the drawn trunk
+  depth; ears at least 0.4 wide; frill at least 0.8 of the skull and tilted back 35°; horn tines at least a third of
+  the horn. Long snouts end in a nose pad.
+- Rounds 16-21 (critic: "diminishing returns for shape and pose", 2026-12-13):
+  - Legs stand under the weight (`CreatureChains.SpreadUnderWeight`): a lone pair goes under the middle; a set bunched
+    at one end spans haunch to chest.
+  - One stubby pair lies belly-down like a seal.
+  - Short evolved pairs stand: the body slopes to them and the leg stretches.
+  - Capped trunks slim in proportion.
+  - Legless bodies are wide crawlers with splayed paddles.
+  - Plates are a spaced row of pointed blades about half the trunk's depth; a bare frill has 5 solid spines.
+  - The next lever for alien-ness is surface (pattern, colour zoning, glowing tips), not geometry.
+
+### 12d. In-game surface pass (2026-12-13)
+Critic rounds on in-game renders (EvoCoverShots, `genomes=` file), scored against the concepts: anatomy / variety / alien-ness 6/6/4 → 6/6/6.
+- **Colour:**
+  - body hue squeezed off green and teal (`MakePalette`: h' = frac(0.55 + 0.63h));
+  - a deep back (value 0.4-0.7) over a pale belly slab up to mid-flank (`Countershade`). The old narrow ellipsoid never reached the flanks, and the sun shades the underside, so the split must be wide.
+- **Markings:**
+  - no plain coats;
+  - bands are crisp: a paint row's r[21] is its soft-edge share (default 0.45);
+  - dark lower legs and tail tips on most lineages;
+  - a fine mottle only (`spotAmount` 0.2-0.5).
+- **Hide and eyes:** fur weight is ×0.3, so smooth hide or scales read alien while plush reads as a stuffed toy. Eyes are small (EyeK 0.46), set high and forward, with a thin lid.
+- **Face:**
+  - a long, low skull (1.3 × 0.74 hr);
+  - a hard keratin rim along the mouth and a dark keratin snout tip;
+  - a narrower snout and shallower jaw;
+  - a dark mask through the eyes (a crown cap on short heads); paint never covers an eye.
+- **Glow:**
+  - `tipGlow` (Taste 23) gives about 2 in 3 lineages glowing beads on feeler, frill and spine tips, plus a row of 6-12 flank freckles (`FlankSpots`);
+  - beads are at least 0.2 hr at emission 3 (the vertex cap), on a thin dark cup.
+- **Legs (critic legs-only rounds: set 5.4 → 6.0, "solved"):**
+  - Feet sit under the chest and haunch: `SpreadUnderWeight` makes a leg set span at least ±0.75 bl.
+  - Hoof legs taper from the thigh (root capped at 0.7 of the local trunk half-depth) to the shin (0.5 → 0.32) to the cannon (0.3).
+  - Joint knobs are about 1.3x the bone. The hock or wrist bends at least 25°: a forward knee rakes back to a hock at 0.3 of leg height; a backward knee runs forward to a wrist at 0.24. A forward-kneed fore leg bends less and keeps its hoof under the shoulder.
+  - Hooves are low wedges with a flat sole.
+  - Column legs taper to a wrist bulge, then flare to the pad. Padded legs get an ankle and a foot at least 0.17 of the leg.
+  - Jointed legs have the upper segment twice the lower, with the feet in at 0.28 L.
+  - Stockings are one soft paint row per shin (edge 1.0, fading past the knee). Paint only colours skin, so hooves and claws keep theirs.
+- **Still open (optional):** the strider/biped knee knob (≥1.3x) and thigh:shin (≥1.8); the hulk's framing.

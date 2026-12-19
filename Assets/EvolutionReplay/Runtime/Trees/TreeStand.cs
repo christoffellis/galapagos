@@ -78,7 +78,7 @@ namespace EvolutionReplay.Trees
                     r.grapples.Add(new Grapple { from = a, root = k, to = best, pressure = push });
                 }
             }
-            for (int c = 0; c < n; c++) { r.dead[c] = r.pressure[c] > 0.4 + 10 * b[c].BaseRadius; r.shaded[c] = false; }
+            for (int c = 0; c < n; c++) { r.dead[c] = r.pressure[c] > 0.4 + 10 * b[c].PlateRadius; r.shaded[c] = false; }
 
             // who killed whom, and what it cost them
             foreach (var gr in r.grapples)

@@ -31,6 +31,12 @@ namespace EvolutionReplay
         public int liveRampTicks = 60000;
         [Tooltip("Live: some bushes and trees bear poisonous fruit in a violet warning colour. Off = no toxic plants. With them on, they kill about half the plant eaters early on, and the hunters starve with them.")]
         public bool livePlantPoison = true;
+        [Tooltip("Live: the star the world circles (the main menu sets it). With the air it decides which leaf colour grows best (LeafLight).")]
+        public StarType liveStar = StarType.G;
+        [Tooltip("Live: the air, partial pressures in bar (the main menu sets them). Earth: N2 0.78, O2 0.21, CO2 0.00042, CH4 0.0000019.")]
+        public double liveN2 = 0.78, liveO2 = 0.21, liveCO2 = 4.2e-4, liveCH4 = 1.9e-6;
+        [Tooltip("Live: how strongly the light favours the best leaf colour: a plant at the worst hue grows this much slower (0 = leaf colour neutral).")]
+        [Range(0f, 1f)] public float liveLeafLight = 0.3f;
         [Tooltip("The live sim's working folder (empty: EvoRuns next to Assets in the editor, persistentDataPath/EvoRuns in a build). Live runs are not saved for replay: the bulky files are deleted when play stops; census.csv and events.log are kept.")]
         public string liveRunsFolder = "";
         [Tooltip("How often the species are re-analysed (ticks of sim time).")]
@@ -81,6 +87,8 @@ namespace EvolutionReplay
         public Shader starShader;
         public Shader ringShader;
         public Shader auroraShader;
+        public Shader flameShader;       // small fires: a lit stick, the hearth (Evolution/Flame)
+        public Shader plumeShader;       // the volcanoes' ash plumes and steam (Evolution/Plume)
         EvoAurora aurora;
         EvoAmbient ambient;
         Material markerMat;                 // the point-and-click marker (EvoPossession.Move)
@@ -235,26 +243,15 @@ namespace EvolutionReplay
             }
             if (vertexLitShader == null) vertexLitShader = Shader.Find("Evolution/VertexLit");
             if (waterShader == null) waterShader = Shader.Find("Evolution/Water");
-            var creatureMat = new Material(vertexLitShader) { enableInstancing = true, name = "Evo Creatures" };
-            // the CG skin (Inspo/STYLE.md 11): rich saturated colour, mottled in two or three tones, the full scale/fur/
-            // feather relief with fine pores, dark warm creases, a warm subsurface glow, wet glossy eyes, hard shiny horn
-            creatureMat.SetFloat("_Smoothness", 0.3f); creatureMat.SetFloat("_Wrap", 0.4f); creatureMat.SetFloat("_Rim", 0.35f);
-            creatureMat.SetFloat("_ChromaCap", 0.7f); creatureMat.SetFloat("_SkinDetail", 1f); creatureMat.SetFloat("_SkinScale", 0.9f);
-            creatureMat.EnableKeyword("_EVO_SKIN");                       // scales, fur, feathers drawn per pixel
-            creatureMat.EnableKeyword("_EVO_RECOLOR");                    // each animal in its own colour (EvoCreatures.Recolour)
-            creatureMat.EnableKeyword("_EVO_FLEX");                       // the trunk bends, the jaw drops (EvoCreatures.Flex)
-            var groundMat = new Material(vertexLitShader) { name = "Evo Ground" };
-            groundMat.SetFloat("_Smoothness", 0.05f); groundMat.SetFloat("_Rim", 0.06f); groundMat.SetFloat("_Wrap", 0.22f);
-            var plantMat = new Material(vertexLitShader) { name = "Evo Plants", enableInstancing = true };
-            plantMat.SetFloat("_Smoothness", 0.2f); plantMat.SetFloat("_Rim", 0.06f); plantMat.EnableKeyword("_EVO_BREATHE"); plantMat.EnableKeyword("_EVO_NIGHTGLOW"); plantMat.SetFloat("_Wrap", 0.4f);       // foliage as soft as the bodies
-            plantMat.EnableKeyword("_EVO_FOLIAGE");                       // painterly crowns (MeshBuilder.AddLeafCards); bark, rock, moss detail (SurfaceData)
-            plantMat.SetColor("_MossCol", Color.Lerp(EvoPalette.Get(26), EvoPalette.Get(32), 0.4f) * 0.85f);   // moss on bark: the moss caps' yellow-green
+            // the shared look (EvoMaterials; the tide pool uses the same): CG skin creatures, ground, painterly plants
+            var creatureMat = EvoMaterials.Creature(vertexLitShader);
+            var groundMat = EvoMaterials.Ground(vertexLitShader);
+            var plantMat = EvoMaterials.Plants(vertexLitShader);
             if (grassShader == null) grassShader = Shader.Find("Evolution/Grass");
             // the soft CG grass (Inspo/STYLE.md); none (the older tufts) if the shader is missing or EVO_OLD_GRASS is set
             var grassMat = grassShader != null && System.Environment.GetEnvironmentVariable("EVO_OLD_GRASS") == null
                 ? new Material(grassShader) { name = "Evo Grass", enableInstancing = true } : null;
-            var waterMat = new Material(waterShader) { name = "Evo Water" };
-            waterMat.SetColor("_Foam", EvoPalette.Mist); waterMat.SetColor("_GlowCol", EvoPalette.Glow);
+            var waterMat = EvoMaterials.Water(waterShader);
             if (riverShader == null) riverShader = Shader.Find("Evolution/River");
             Material riverMat = null;
             if (riverShader != null)
@@ -267,6 +264,7 @@ namespace EvolutionReplay
             tick = Mathf.Clamp(startTick, data.FirstTick, data.LastTick - data.every);
             Phase("Shaping the ground, water and plants");
             yield return null;
+            EvoPlants.LeafCentre = data.planet != null ? data.planet.leafCentre : 0.31f;   // leaves drawn round the hue this world's light favours (live or replay)
             world = new EvoWorld(data, 1234);
             if (data.IsPlanet) { groundMat.EnableKeyword("_EVO_SNOW"); plantMat.EnableKeyword("_EVO_SNOW"); grassMat?.EnableKeyword("_EVO_SNOW"); }
             groundMat.EnableKeyword("_EVO_GROUND");                       // bumpy, mottled ground up close
@@ -283,6 +281,10 @@ namespace EvolutionReplay
             {
                 if (starShader == null) starShader = Shader.Find("Evolution/Stars");
                 if (starShader != null) stars = new EvoStars(starShader);
+                if (flameShader == null) flameShader = Shader.Find("Evolution/Flame");
+                world.fire?.SetFlameShader(flameShader);
+                if (plumeShader == null) plumeShader = Shader.Find("Evolution/Plume");
+                world.fire?.SetPlumeShader(plumeShader);
                 if (auroraShader == null) auroraShader = Shader.Find("Evolution/Aurora");
                 if (auroraShader != null) aurora = new EvoAurora(data, auroraShader);
             }
@@ -338,7 +340,8 @@ namespace EvolutionReplay
 
         void OnDestroy()
         {
-            try { soundscape?.Dispose(); soundscape = null; creatures?.Dispose(); tilt?.Dispose(); paper?.Dispose(); proto?.Dispose(); proto = null; }
+            try { online?.Dispose(); } catch (System.Exception e) { Debug.LogException(e); }
+            try { world?.plants?.DisposePool(); soundscape?.Dispose(); soundscape = null; creatures?.Dispose(); tilt?.Dispose(); paper?.Dispose(); proto?.Dispose(); proto = null; }
             catch (System.Exception e) { Debug.LogException(e); }
             finally
             {
@@ -389,8 +392,10 @@ namespace EvolutionReplay
                         : System.IO.Path.Combine(Application.persistentDataPath, "EvoRuns");
             string dir = System.IO.Path.Combine(root, $"live_seed{liveSeed}_{System.DateTime.Now:yyyyMMdd_HHmmss}");
             var cfg = new SimConfig { seed = liveSeed, ticks = liveTicks, parallel = !liveSerial, predators = livePredators, outDir = dir, live = true,
-                                      rampTicks = liveRampTicks, toxins = livePlantPoison };
+                                      rampTicks = liveRampTicks, toxins = livePlantPoison,
+                                      star = liveStar, n2 = liveN2, o2 = liveO2, co2 = liveCO2, ch4 = liveCH4, leafLight = liveLeafLight };
             cfg.scavengers = liveScavengers;
+            cfg.custom = StartFounder();                  // the menu's starting species, in place of one founding pocket
             if (liveTwoKinds) cfg.swimmers = 0;
             // the planet is built on a worker thread, so the loader keeps drawing; its few Burst jobs come back here to
             // run (PlanetWater.OnMain), one at a time between frames
@@ -460,6 +465,7 @@ namespace EvolutionReplay
                 var sow = System.Threading.Tasks.Task.Run(() => SimRun.FromWorld(cfg, world.rng, world.water));
                 for (var e = Pump(sow); e.MoveNext();) yield return e.Current;
                 liveRun = sow.Result;
+                ApplyStartShapes();
             }
             finally
             {
@@ -543,6 +549,7 @@ namespace EvolutionReplay
             }
             float budget = flat ? NoGraphicsBudget() : liveBudgetMs;
             var sw = System.Diagnostics.Stopwatch.StartNew();
+            long lp = EvoFrameProf.Now;
             if (liveView)
             {
                 long need = (long)Mathf.Floor(tick) + 1;
@@ -553,6 +560,7 @@ namespace EvolutionReplay
                 long cap = flat && stopAtTick >= 0 ? stopAtTick : long.MaxValue;     // no graphics: never past the stop tick
                 while (!liveRun.Done && liveRun.tick < cap && (flat || liveRun.tick < tick + lead) && sw.Elapsed.TotalMilliseconds < budget) liveRun.Tick();
             }
+            EvoFrameProf.Lap(EvoFrameProf.L_TICKS, ref lp);
             // how fast the sim is going (ticks per real second, over the last second or so)
             // (measured every quarter second, smoothed over about a second)
             float now = Time.realtimeSinceStartup;
@@ -566,6 +574,7 @@ namespace EvolutionReplay
             // (no graphics: frames are short and nothing is drawn, so merge only 4 times a second; PullLive grows the
             // death and story lists by copying them, which adds up over a long run)
             if (!flat || now >= nextPullAt) { data.PullLive(liveRun); nextPullAt = now + 0.25f; }
+            EvoFrameProf.Lap(EvoFrameProf.L_PULL, ref lp);
             if (liveRefresh != null && liveRefresh.IsCompleted)
             {
                 if (liveRefresh.Status == System.Threading.Tasks.TaskStatus.RanToCompletion) { data.ApplySpecies(liveRefresh.Result); BuildTimelineTexture(); }
@@ -583,6 +592,7 @@ namespace EvolutionReplay
                 string dir = runFolder; var la = liveAnalysis;
                 liveRefresh = System.Threading.Tasks.Task.Run(() => RunPrepare.AnalyseLive(dir, la, 24, lineageBytes, alive));
             }
+            EvoFrameProf.Lap(EvoFrameProf.L_ANALYSE, ref lp);
             liveStepEnd = flat ? Time.realtimeSinceStartup : -1f;
         }
 
@@ -601,7 +611,7 @@ namespace EvolutionReplay
             if (cloudShader == null) cloudShader = Shader.Find("Evolution/Clouds");
             if (cloudShader == null) return;
             var ico = Prim.Icosphere(4);
-            float r = data.planet.R + 32f;                 // the cloud deck (the highest peaks stand above it)
+            float r = data.planet.R + 64f;                 // the cloud deck (the top of the air: an eruption's plume, ~130 m, stands through it)
             var v = new Vector3[ico.v.Length];
             for (int i = 0; i < v.Length; i++) v[i] = ico.v[i] * r;
             var m = new Mesh { name = "Evo Clouds", indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
@@ -692,6 +702,7 @@ namespace EvolutionReplay
         void Update()
         {
             EvoDisplay.Tick();                          // F11: fullscreen / window
+            online?.Tick();                             // the library's creature pictures (drawn into textures, so not in OnGUI)
             SettleLive();
             if (proto != null)
             {
@@ -703,7 +714,8 @@ namespace EvolutionReplay
             var kb = Keyboard.current;
             bool ctl = possess.Active;
             rig.possessed = ctl;                        // set before the keys, so the Esc that lets go doesn't also stop following
-            if (kb != null && !(stopFieldFocused && NoGraphicsNow) && !IntroKeys(kb))
+            OnlineFrame();
+            if (kb != null && !(stopFieldFocused && NoGraphicsNow) && !OnlineOpen && !IntroKeys(kb))
             {
                 // taken over, Space bites and the arrows steer (EvoPossession); P pauses; C / V would take the camera away
                 if (!ctl && kb.spaceKey.wasPressedThisFrame) playing = !playing;
@@ -768,7 +780,13 @@ namespace EvolutionReplay
                 float t0 = tick;
                 possess.paused = !playing;
                 possess.cover = world.cover;
-                if (!journalOpen && !creatorOpen) possess.ApplyInput(liveRun, data, dt);
+                possess.drawnAt = creatures != null ? creatures.DrawnAt : null;
+                possess.heldTip = creatures != null ? creatures.HeldTip : null;
+                possess.heldDrawn = creatures != null ? creatures.HeldDrawn : null;
+                possess.fire = world.fire;
+                creatures.heldLit = possess.Lit ? possess.TorchStrength : 0f;
+                if (possess.Holding) world.cover?.RenderIcons();             // the held thing's picture for the slot
+                if (!journalOpen && !creatorOpen && !OnlineOpen) possess.ApplyInput(liveRun, data, dt);
                 controlSpeedIndex = Mathf.Clamp(controlSpeedIndex, 0, CtlSpeeds.Length - 1);
                 if (playing) tick += CtlSpeeds[controlSpeedIndex] * dt;
                 LiveStep();
@@ -779,7 +797,9 @@ namespace EvolutionReplay
                 wasChoosing = possess.choosing;
                 creatures.heldId = possess.Holding ? possess.id : -1;      // what you hold, drawn in your grasping hand
                 creatures.heldItem = possess.held;
-                creatures.heldChain = possess.Holding && possess.Slot >= 0 ? EvoPossession.GraspLimb(liveRun.k, possess.Slot) : -1;
+                creatures.throwId = possess.ThrowT >= 0f ? possess.id : -1; creatures.throwT = possess.ThrowT;
+                creatures.heldChain = (possess.Holding || possess.ThrowT >= 0f) && possess.Slot >= 0 ?   // (the arm follows through a throw)
+                     EvoPossession.GraspLimb(liveRun.k, possess.Slot) : -1;
                 if (possess.Active) rig.followId = possess.FocusId;       // you (an heir, a swap), or the one you're looking at while choosing
                 else if (possess.gameOver != null)
                 {
@@ -804,6 +824,7 @@ namespace EvolutionReplay
         /// <summary>One frame: sample the replay, move the camera, light the world, draw the animals.</summary>
         public void Step(float dt, float dTicks, bool blockMouse = false, bool draw = true)
         {
+            long fp = EvoFrameProf.Now;
             if (liveView)
             {
                 possess.Sample(tick, animals, liveRun, data); rig.chaseDir = creatorOpen ? Vector3.zero : possess.chaseDir;
@@ -816,6 +837,7 @@ namespace EvolutionReplay
                 IntroStep(dt);                           // the opening: you drawn as your ancestors, the camera flown
             }
             else data.Sample(tick, animals);
+            EvoFrameProf.Lap(EvoFrameProf.SAMPLE, ref fp);
             if (liveRun != null && drawMorphs)
             {   // live: each species as the body plans its members really have (EvoMorphs), not one average body
                 morphs.Update(liveRun, data, creatures);
@@ -827,6 +849,7 @@ namespace EvolutionReplay
                 }
             }
             afterSample?.Invoke(animals);
+            EvoFrameProf.Lap(EvoFrameProf.MORPHS, ref fp);
             rig.Update(dt, animals, creatures, blockMouse);
             if (rig.clicked.HasValue)
             {   // taken over: a click on the ground is somewhere to go
@@ -842,19 +865,25 @@ namespace EvolutionReplay
             // what the camera can see this frame: creatures, plants and ground cover skip the rest (EvoCull)
             EvoCull.Begin(cam, lighting?.sun, data.IsPlanet, bend, cam.transform.position);
             world.Follow(rig.target);
+            EvoFrameProf.Lap(EvoFrameProf.CAMERA, ref fp);
             world.UpdateWater(tick, syncWorld);
+            EvoFrameProf.Lap(EvoFrameProf.WATER, ref fp);
             // live, at the present: fruit straight from the sim every frame (a plant you eat from empties as you eat)
             world.plants.liveFruit = liveRun != null && tick >= liveRun.tick - 2 * data.every ? liveFruitFn ??= LiveFruit : null;
             world.plants.Draw(tick, rig.target, data.IsPlanet ? float.MaxValue : 360f, draw);
+            EvoFrameProf.Lap(EvoFrameProf.PLANTS, ref fp);
             HomeVisuals();
+            EvoFrameProf.Lap(EvoFrameProf.HOME, ref fp);
             if (world.cover != null)
             {
                 world.cover.synchronous = syncWorld;                       // stills: the whole floor in view at once
                 if (data.IsPlanet) world.cover.SetPushers(animals, cam.transform.position, 0.75f, creatures != null ? creatures.BodyRadius : null);   // the grass leans away from them
                 world.cover.Draw(rig.target, cam.transform.position, tick, draw);
             }
+            EvoFrameProf.Lap(EvoFrameProf.COVER, ref fp);
             if (draw) world.nests?.Draw(tick, cam.transform.position);
             if (draw) world.fire?.Draw(tick, cam.transform.position, liveRun, creatures);    // (before the creatures: its glow lights go up with theirs)
+            EvoFrameProf.Lap(EvoFrameProf.NESTS_FIRE, ref fp);
             ambient?.Draw(rig.target, Vector3.Distance(cam.transform.position, rig.target), tick, draw);
             if (ambientSound && Application.isPlaying && !Application.isBatchMode)
             {
@@ -864,6 +893,7 @@ namespace EvolutionReplay
             }
             else if (soundscape != null) { soundscape.Dispose(); soundscape = null; }
             if (draw && markerMat != null) possess.DrawMarker(markerMat, cam.transform.position, dt);
+            EvoFrameProf.Lap(EvoFrameProf.AMBIENT, ref fp);
             tilt.FocusOn(rig.target);
             lighting.nightBrightness = nightBrightness;
             lighting.Apply(tick, rig.target, Vector3.Distance(cam.transform.position, rig.target), data.planet, cam.transform.position);
@@ -873,7 +903,9 @@ namespace EvolutionReplay
                 bool hOn = HomeAvailable(out var hP, out var hm);
                 aurora.Draw(tick, cam.transform.position, colonies?.colonies, hOn, hP, hOn ? hm.stage : 0, hOn ? hm.colour : default);
             }
+            EvoFrameProf.Lap(EvoFrameProf.LIGHT_SKY, ref fp);
             if (liveRun != null) FillColours();
+            EvoFrameProf.Lap(EvoFrameProf.COLOURS, ref fp);
             // the fruit you're eating: the animation goes for one real fruit and plays out over the bout
             creatures.playerEat = liveView && possess.Active
                 ? new EvoCreatures.PlayerEat { id = possess.id, plant = possess.EatPlant, serial = possess.EatSerial, t = possess.Eating ? possess.EatT01 : -1f }
@@ -887,8 +919,10 @@ namespace EvolutionReplay
             creatureWatch.Restart();
             creatures.Draw(animals, rig.target, tick, dTicks, dt, cam, draw);
             creatureWatch.Stop();
+            EvoFrameProf.Lap(EvoFrameProf.CREATURES, ref fp);
             if (perfReadout) PerfSample();
             CheckEvents();
+            EvoFrameProf.Lap(EvoFrameProf.EVENTS, ref fp);
         }
 
         float coloursAt = -1f;
@@ -1029,6 +1063,7 @@ namespace EvolutionReplay
         /// without a grasper), or what you hold.</summary>
         void PickReticle()
         {
+            if (possess.Looking(liveRun)) LookRings();
             if (!possess.PickTarget(liveRun, out var it)) return;
             var sp = cam.WorldToScreenPoint(EvoCreatures.Curved(it.Pos + it.Pos.normalized * 0.3f));
             if (sp.z <= 0) return;
@@ -1040,13 +1075,90 @@ namespace EvolutionReplay
             EvoUI.Shadowed(new Rect(r.center.x - 110, r.yMax + 2, 220, 20), tip, EvoUI.centreSmallLight, c, 1f);
         }
 
+        /// <summary>Testing (editor menu): the fire + hearth kit for the animal you control.</summary>
+        public void TestFireKit()
+        {
+            if (liveRun == null || !possess.Active) { Debug.Log("Test kit: take over an animal in live play first"); return; }
+            possess.TestFireKit(liveRun, data);
+        }
+
+        readonly List<EvoGroundCover.Item> lookItems = new List<EvoGroundCover.Item>();
+        Vector3 slotSeen; float slotPopAt = -10f;
+
+        /// <summary>Controlling an animal that can hold things: the hand's slot, bottom right. What you hold is shown as a
+        /// picture of it (its own mesh, so any kind of thing), with its name and what it does for you; empty, the key.
+        /// It pops when something new goes in. Without a grasping limb there's no slot.</summary>
+        void InventorySlot()
+        {
+            if (world.cover == null || !possess.HasGrasper(liveRun)) return;
+            bool has = possess.Holding;
+            var it = possess.held;
+            if (has && it.Pos != slotSeen) { slotSeen = it.Pos; slotPopAt = Time.realtimeSinceStartup; }
+            if (!has) slotSeen = Vector3.zero;
+            float age = Time.realtimeSinceStartup - slotPopAt;
+            float pop = age < 0.45f ? 1f + 0.22f * Mathf.Sin(age / 0.45f * Mathf.PI) * (1f - age / 0.45f) : 1f;
+            float S = Mathf.Clamp(Screen.height * 0.085f, 64f, 96f) * pop;
+            var c = new Vector2(Screen.width - 30f - S * 0.5f / pop, Screen.height - 60f - S * 0.5f / pop);
+            var r = new Rect(c.x - S / 2, c.y - S / 2, S, S);
+            EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.5f), 14f * pop);
+            var rim = has ? (it.IsRock ? new Color(0.75f, 0.85f, 1f) : EvoUI.Sun) : EvoUI.PaperDim;
+            EvoUI.Round(r, new Color(rim.r, rim.g, rim.b, has ? 0.95f : 0.4f), 14f * pop, 2.5f);
+            string line1, line2;
+            if (has)
+            {
+                var icon = world.cover.ItemIcon(it);
+                var inner = new Rect(r.x + S * 0.1f, r.y + S * 0.1f, S * 0.8f, S * 0.8f);
+                if (icon != null) GUI.DrawTexture(inner, icon, ScaleMode.ScaleToFit, true);
+                else EvoUI.Shadowed(inner, it.IsRock ? "●" : "/", EvoUI.centreLight, rim, 1f);
+                double w = liveRun.k.ctrlWeapon, reach = liveRun.k.ctrlWeaponReach;
+                line1 = it.Name;
+                line2 = $"+{w * 100:0}% bite" + (reach > 0 ? $" · +{reach:0.0} reach" : "") + " · G throw · Shift+G drop";
+                if (possess.Lit)
+                {   // burning: the time it has left, and a flame-coloured bar along the slot's foot
+                    int sLeft = Mathf.CeilToInt(possess.torchLeft);
+                    line1 = $"burning {it.Name} · {sLeft / 60}:{sLeft % 60:00}";
+                    var fl = new Color(1f, 0.55f, 0.15f);
+                    float f = Mathf.Clamp01(possess.torchLeft / Mathf.Max(1f, possess.torchAll));
+                    EvoUI.Round(new Rect(r.x + 6f, r.yMax - 8f, (S - 12f) * f, 4f), new Color(fl.r, fl.g, fl.b, 0.95f), 2f);
+                    rim = fl;
+                }
+            }
+            else { line1 = "empty hand"; line2 = "hold G: look · tap G: pick up"; }
+            var st = EvoUI.centreSmallLight;
+            EvoUI.Shadowed(new Rect(c.x - 120, r.yMax + 3, 240, 18), line1, st, has ? rim : EvoUI.PaperDim, has ? 1f : 0.7f);
+            EvoUI.Shadowed(new Rect(c.x - 120, r.yMax + 19, 240, 18), line2, st, EvoUI.PaperDim, 0.7f);
+        }
+
+        /// <summary>G held: a soft ring on every stick and stone around you, pulsing, brighter the nearer; the ones
+        /// beyond your reach say how far to walk.</summary>
+        void LookRings()
+        {
+            var at = possess.HandsAt(liveRun, out float reach);
+            world.cover.ItemsNear(at, EvoPossession.LookRadius, lookItems);
+            float pulse = 0.5f + 0.5f * Mathf.Sin(Time.realtimeSinceStartup * 6f);
+            foreach (var it in lookItems)
+            {
+                var sp = cam.WorldToScreenPoint(EvoCreatures.Curved(it.Pos + it.Pos.normalized * 0.2f));
+                if (sp.z <= 0) continue;
+                float d = (it.Pos - at).magnitude;
+                bool inReach = d <= reach;
+                float near = 1f - Mathf.Clamp01(d / EvoPossession.LookRadius);
+                float size = Mathf.Clamp(200f / sp.z, 12f, 36f) * (1f + 0.1f * pulse);
+                var r = new Rect(sp.x - size / 2, Screen.height - sp.y - size / 2, size, size);
+                var c = it.IsRock ? new Color(0.75f, 0.85f, 1f) : EvoUI.Sun;
+                EvoUI.Round(r, new Color(c.r, c.g, c.b, (inReach ? 0.35f : 0.12f) + 0.25f * near * pulse), size / 2, 2f);
+                if (near > 0.5f && !inReach)
+                    EvoUI.Shadowed(new Rect(r.center.x - 60, r.yMax + 1, 120, 18), $"{it.Name} · {d:0} m", EvoUI.centreSmallLight, c, 0.8f);
+            }
+        }
+
         /// <summary>Controlling an animal: a slim see-through strip at the top with the time, the game speed and the keys.</summary>
         void GameStrip()
         {
             float light = Mathf.Max(0, Mathf.Sin(tick / EvoLighting.DayTicks * Mathf.PI * 2));
             string text = $"LIVE  ·  day {Mathf.FloorToInt(tick / EvoLighting.DayTicks) + 1}, {(light > 0.05f ? "daytime" : "night")}  ·  {CtlSpeeds[controlSpeedIndex]:0} ticks/s  [ ]"
                         + $"  ·  {(journalOpen ? "JOURNAL" : playing ? "P pause" : "PAUSED · P to play")}  ·  J journal  ·  Enter let go";
-            if (possess.Holding) text += $"  ·  holding a {possess.held.Name} (G: put down)";
+            if (possess.Holding) text += $"  ·  holding a {possess.held.Name} (G: throw, Shift+G: put down)";
             double load = possess.Carrying(liveRun);
             if (load > 0.05) text += $"  ·  carrying fruit home ({load:0.0})";
             var st = EvoUI.centreSmallLight;
@@ -1135,7 +1247,8 @@ namespace EvolutionReplay
         }
 
         int homeStageShown = -2; Vector3 homePShown; float homeSpreadShown = 1f;
-        int coverSig, clearVersion = -1;
+        int coverSig, clearVersion = -1, groundSeen;
+        readonly List<EvoWorld.Pad> pads = new List<EvoWorld.Pad>();
         readonly List<(double x, double y, double z, double r)> simClear = new List<(double, double, double, double)>();
         EvoColonies colonies;
         EvoCanopy canopy;
@@ -1153,7 +1266,13 @@ namespace EvolutionReplay
             }
             if (world.nests != null) { world.nests.homeOn = on; world.nests.homeP = pU; world.nests.homeStage = stage; world.nests.homeBuildT = on ? possess.HomeBuildT : -1f;
                 bool gathering = liveView && possess.Active && possess.HomeGatherT >= 0f;
-                world.nests.gatherT = gathering ? possess.HomeGatherT : -1f; world.nests.gatherP = possess.HomeGatherAt; }
+                world.nests.gatherT = gathering ? possess.HomeGatherT : -1f; world.nests.gatherP = possess.HomeGatherAt;
+                bool hearthing = liveView && possess.Active && possess.HearthGatherT >= 0f;
+                world.nests.hearthGatherT = hearthing ? possess.HearthGatherT : -1f; world.nests.hearthGatherP = possess.HearthGatherAt;
+                world.nests.hearthOn = liveRun != null && possess.hearthOn; world.nests.hearthP = possess.hearthAt; world.nests.hearthBuildT = possess.HearthBuildT;
+                world.nests.hearthStage = Mathf.Clamp(stage, 0, 2); world.nests.hearthPop = h != null ? h.living : 6;
+                world.nests.hearthDiet = possess.DietMix(liveRun); }
+            if (world.fire != null) { world.fire.hearthP = possess.hearthAt; world.fire.hearthLit = liveRun != null && possess.hearthOn && possess.hearthLit ? 1f : 0f; }
             // a new home's nesting ground spreads out from the middle (in steps: each rebuilds the floor round it)
             float bt = on ? possess.HomeBuildT : -1f;
             float spread = bt >= 0f && bt < 3f ? Mathf.Ceil(EaseOut(Mathf.Clamp01(bt / 2.6f)) * 8f) / 8f : 1f;
@@ -1164,11 +1283,31 @@ namespace EvolutionReplay
                 foreach (var c in colonies.colonies) { float cr = EvoColonies.ClearRadius(c.stage); cl.Add((c.p, cr * cr)); }
             if (data.IsPlanet)
             {
+                long hp = EvoFrameProf.Now;
                 canopy ??= new EvoCanopy(data, world.plants);
                 canopy.Update(tick);
+                EvoFrameProf.Lap(EvoFrameProf.H_CANOPY, ref hp);
                 colonies ??= new EvoColonies(data) { isWet = p => world.SpotAt(p).wet || world.UnderRiver(p) };
                 colonies.Update(tick);
+                EvoFrameProf.Lap(EvoFrameProf.H_COLONIES, ref hp);
                 if (world.nests != null) world.nests.colonies = colonies.colonies;
+            }
+            if (data.IsPlanet)
+            {
+                // level the ground under what's built (EvoWorld.Pads): the home out past its ring of stones (EvoNests.DrawSite:
+                // ring 2.6 + 0.7 a stage, standing stones 0.9 past it), as it spreads; the hearth by its stage; colonies' sites
+                pads.Clear();
+                if (on) pads.Add(new EvoWorld.Pad(pU, (3.6f + 0.7f * Mathf.Clamp(stage, 0, 3)) * Mathf.Max(0.3f, spread), 4f));
+                if (liveRun != null && possess.hearthOn)
+                    pads.Add(new EvoWorld.Pad(possess.hearthAt, 1.2f + 0.8f * Mathf.Clamp(stage, 0, 2), 3f));
+                if (colonies != null)
+                    foreach (var c in colonies.colonies)
+                        if (!on || (c.p - pU).sqrMagnitude > 15f * 15f)
+                            pads.Add(new EvoWorld.Pad(c.p, 3.6f + 0.7f * Mathf.Clamp(c.stage, 0, 3), 4f));
+                long pp0 = EvoFrameProf.Now;
+                world.SetPads(pads);
+                EvoFrameProf.Lap(EvoFrameProf.H_PADS, ref pp0);
+                if (world.groundVersion != groundSeen) { groundSeen = world.groundVersion; world.cover?.Invalidate(); }
             }
             if (world.cover != null)
             {
@@ -1177,6 +1316,8 @@ namespace EvolutionReplay
                 int before = cs.Count, sig = 0;
                 cs.Clear();
                 if (on) { cs.Add((pU, (float)SimRun.HOME_CLEAR * Mathf.Max(0.15f, spread))); sig = 1 + stage; }
+                if (on && liveRun != null && possess.hearthOn)     // the hearth's floor too (its seats reach ~1.6 m, the oven ~2.5)
+                { cs.Add((possess.hearthAt, 1.6f + 0.5f * Mathf.Clamp(stage, 0, 2))); sig = sig * 13 + 5 + Mathf.Clamp(stage, 0, 2); }
                 if (colonies != null) foreach (var c in colonies.colonies) { cs.Add((c.p, EvoColonies.ClearRadius(c.stage))); sig = sig * 7 + c.stage + 1; }
                 if (cs.Count != before || sig != coverSig) world.cover.Invalidate();
                 coverSig = sig;
@@ -1353,7 +1494,7 @@ namespace EvolutionReplay
             var key = new GUIStyle(EvoUI.body) { fontStyle = FontStyle.Bold, normal = { textColor = EvoUI.Sun } };
             var what = new GUIStyle(EvoUI.body) { wordWrap = true, normal = { textColor = EvoUI.Paper } };
             float w = Mathf.Min(620f, Screen.width - 80f), rowH = 22f;
-            float h = 96f + PauseKeys.Length * rowH + 64f;
+            float h = 96f + PauseKeys.Length * rowH + 64f + 56f;
             var r = new Rect((Screen.width - w) / 2, Mathf.Max(56f, (Screen.height - h) / 2), w, h);
             EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.78f), 18f);
             GUI.Label(new Rect(r.x, r.y + 16, w, 30), "Paused", new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = EvoUI.Paper } });
@@ -1370,6 +1511,7 @@ namespace EvolutionReplay
             GUI.Label(new Rect(kx, y, w - 60f, 44f),
                 "Markers: the ring over an animal is your bite (coral in reach, green = kin, never bitten). Nests near you are tagged " +
                 "teal (yours), yellow (your kind's) or coral (another kind's). Your home is the dot with its stage; off screen it points the way.", small);
+            PauseOnlineRow(r, r.yMax - 52f);
         }
 
         // ---------------------------------------------------------------- the world browser (watching, not playing)
@@ -1679,19 +1821,18 @@ namespace EvolutionReplay
         /// done, noted (seen but not yet done), and open.</summary>
         // naming your own kind (only the player names a species; the rest go by their description)
         string nameDraft; int nameFor = -1; bool nameEditing;
+        GUIStyle nameFieldStyle;
         void NameField(Rect at, GUIStyle body, GUIStyle dim)
         {
             int sp = possess.species;
             if (sp < 0 || sp >= data.species.Count) { nameEditing = false; return; }
             if (nameFor != sp) { nameFor = sp; nameDraft = data.IsNamed(sp) ? data.species[sp].name : ""; }
             GUI.Label(new Rect(at.x - 80, at.y + 3, 78, 20), "Your kind:", dim);
-            GUI.SetNextControlName("kindName");
             string was = nameDraft;
-            nameDraft = GUI.TextField(at, nameDraft ?? "", 28);
+            nameFieldStyle ??= EvoUI.FieldStyle(13, false, null, 8);
+            nameDraft = EvoUI.TextInput("kindName", at, nameDraft ?? "", 28, $"name it ({data.species[sp].common})", style: nameFieldStyle, radius: 8f);
             nameEditing = GUI.GetNameOfFocusedControl() == "kindName";
             if (nameDraft != was) data.NameSpecies(sp, nameDraft);
-            if (string.IsNullOrEmpty(nameDraft) && !nameEditing)
-                GUI.Label(new Rect(at.x + 6, at.y + 3, at.width - 8, 20), $"name it ({data.species[sp].common})", dim);
             var e = Event.current;
             if (nameEditing && e.type == EventType.KeyDown && (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.Escape))
             { GUI.FocusControl(null); nameEditing = false; e.Use(); }
@@ -1830,6 +1971,7 @@ namespace EvolutionReplay
 
         bool MouseOverUI()
         {
+            if (OnlineOpen) return true;                                  // a dialog is up: the world takes no clicks
             if (!showUI || Mouse.current == null || (liveView && possess.Active)) return false;   // the game HUD has nothing to click
             var p = Mouse.current.position.ReadValue();
             var gp = new Vector2(p.x, Screen.height - p.y);
@@ -1876,7 +2018,7 @@ namespace EvolutionReplay
                      + (liveRun != null && drawMorphs ? morphs.Summary : "morphs off") + " · " + creatures.BuildStats;
         }
 
-        void OnGUI()
+        void OnGUIMain()
         {
             SettleLive();
             if (menuOpen) { MenuGUI(); return; }
@@ -1925,6 +2067,7 @@ namespace EvolutionReplay
                     if (possess.HomeGather01 >= 0f) gameHud.HoldRing(possess.HomeGather01, hudInfo.colour);
                 }
                 GameStrip();
+                InventorySlot();
                 if (!journalOpen) QuestCard();
                 if (journalOpen) JournalPanel();
                 else if (!playing) PausePanel();
@@ -2047,11 +2190,8 @@ namespace EvolutionReplay
             var e = Event.current;
             bool commit = focused && e.type == EventType.KeyDown && (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter);
             if (commit) e.Use();
-            EvoUI.Round(field, EvoUI.Wash, 10f);
-            EvoUI.Round(field, focused ? EvoUI.Hairline : new Color(0, 0, 0, 0), 10f, 1f);
-            stopFieldStyle ??= new GUIStyle(EvoUI.body) { alignment = TextAnchor.MiddleLeft, padding = new RectOffset(10, 10, 0, 0) };
-            GUI.SetNextControlName(Ctl);
-            string typed = GUI.TextField(field, stopText, 12, stopFieldStyle);
+            stopFieldStyle ??= EvoUI.FieldStyle(13, false, null, 10);
+            string typed = EvoUI.TextInput(Ctl, field, stopText, 12, style: stopFieldStyle);
             if (typed != stopText)
             {   // digits only
                 var sb = new System.Text.StringBuilder();
@@ -2134,6 +2274,7 @@ namespace EvolutionReplay
             bool dof = Chip("Focus", lighting.depthOfField);
             if (dof != lighting.depthOfField) { lighting.depthOfField = dof; if (dof) SetTiltShift(false); }
             y += ch + 12f;
+            y += HudOnlineRow(x, y, w);
             GUI.Label(new Rect(x, y, w, 18), possess.Active ? "you're in control · drag to look around · wheel to zoom · Enter to let go"
                 : liveRun != null ? "drag to orbit · wheel to zoom · WASD to pan · click an animal to follow, Enter to take it over"
                 : "drag to orbit · wheel to zoom · WASD to pan · click an animal to follow", EvoUI.small);
@@ -2216,7 +2357,8 @@ namespace EvolutionReplay
             var r = new Rect(Margin, bottom - (96 + dh + bh), 336, 96 + dh + bh);
             followRect = r;
             EvoUI.Card(r);
-            if (canTake && EvoUI.Button(new Rect(r.x + 18, r.yMax - 44, 300, 30), "Take over  (Enter)", EvoUI.Coral)) TakeOver();
+            if (canTake && EvoUI.Button(new Rect(r.x + 18, r.yMax - 44, 196, 30), "Take over  (Enter)", EvoUI.Coral)) TakeOver();
+            if (canTake && EvoUI.Button(new Rect(r.x + 222, r.yMax - 44, 96, 30), "Save", new Color(EvoUI.Ink.r, EvoUI.Ink.g, EvoUI.Ink.b, 0.07f), EvoUI.centre)) OpenSaveAnimal(rig.followId);
             int fsp = f.HasValue ? creatures.BaseSpecies(f.Value.species) : -1;    // (drawn as a morph or its own body: its species)
             if (f.HasValue && fsp >= 0 && fsp < data.species.Count)
             {

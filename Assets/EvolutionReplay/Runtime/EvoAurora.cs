@@ -30,7 +30,7 @@ namespace EvolutionReplay
         public float homeChance = 0.97f;        // the player's home: an aurora nearly every night
         public int maxColonies = 6;
         public float colonyRange = 600f;        // only over colonies this close to the camera
-        const float Foot = 40f;                 // above the ground: the cloud deck is at 32
+        const float Foot = 72f;                 // above the ground: the cloud deck is at 64
 
         public EvoAurora(ReplayData data, Shader shader)
         {

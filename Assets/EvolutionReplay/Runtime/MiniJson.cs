@@ -107,5 +107,62 @@ namespace EvolutionReplay
         public static long Lg(object o) => o == null ? 0L : (long)Math.Round(Convert.ToDouble(o, CultureInfo.InvariantCulture));
         public static string S(object o) => o as string ?? "";
         public static object Get(Dictionary<string, object> d, string key) => d.TryGetValue(key, out var v) ? v : null;
+
+        // ---- writing: dictionaries (string keys), lists / arrays, strings, numbers, bools, null
+        public static string Write(object o) { var sb = new StringBuilder(); W(sb, o); return sb.ToString(); }
+
+        static void W(StringBuilder sb, object o)
+        {
+            switch (o)
+            {
+                case null: sb.Append("null"); break;
+                case string s: Str(sb, s); break;
+                case bool b: sb.Append(b ? "true" : "false"); break;
+                case double d: Num(sb, d); break;
+                case float f: Num(sb, f); break;
+                case int i: sb.Append(i.ToString(CultureInfo.InvariantCulture)); break;
+                case long l: sb.Append(l.ToString(CultureInfo.InvariantCulture)); break;
+                case System.Collections.IDictionary dict:
+                    sb.Append('{'); bool first = true;
+                    foreach (System.Collections.DictionaryEntry e in dict)
+                    {
+                        if (!first) sb.Append(','); first = false;
+                        Str(sb, Convert.ToString(e.Key, CultureInfo.InvariantCulture)); sb.Append(':'); W(sb, e.Value);
+                    }
+                    sb.Append('}'); break;
+                case System.Collections.IEnumerable list:
+                    sb.Append('['); bool f1 = true;
+                    foreach (var v in list) { if (!f1) sb.Append(','); f1 = false; W(sb, v); }
+                    sb.Append(']'); break;
+                default: Num(sb, Convert.ToDouble(o, CultureInfo.InvariantCulture)); break;
+            }
+        }
+
+        static void Num(StringBuilder sb, double d)
+        {
+            if (double.IsNaN(d) || double.IsInfinity(d)) { sb.Append('0'); return; }
+            sb.Append(d.ToString("R", CultureInfo.InvariantCulture));
+        }
+
+        static void Str(StringBuilder sb, string s)
+        {
+            sb.Append('"');
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                        else sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+        }
     }
 }

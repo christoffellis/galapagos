@@ -18,6 +18,7 @@ namespace EvolutionReplay
         // the player has taken over the followed animal (EvoPossession): WASD / Q / E and clicking belong to it, and the
         // camera swings round behind chaseDir (its heading) unless the view was dragged in the last moment
         public bool possessed;
+        public bool keysBlocked;              // a dialog has the keyboard (typing): no panning or turning
         public Vector3 chaseDir;
         /// <summary>Taken over: a click on the ground (not a drag) this frame, for the animal to go to (the director
         /// passes it on and clears it). Run: Shift was held, or it was a double click.</summary>
@@ -96,7 +97,7 @@ namespace EvolutionReplay
                     clicked = hit; lastClickAt = now;
                 }
             }
-            if (kb != null && !possessed)      // taken over: the keys steer the animal (Esc lets go in the director, still following)
+            if (kb != null && !possessed && !keysBlocked)      // taken over: the keys steer the animal (Esc lets go in the director, still following)
             {
                 var pan = Vector2.zero;
                 if (kb.wKey.isPressed) pan.y += 1; if (kb.sKey.isPressed) pan.y -= 1;

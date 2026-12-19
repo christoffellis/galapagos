@@ -507,6 +507,44 @@ When you take over an animal you start a **bloodline**. Bodies change only throu
 - **When all are full:** "your kind is ready to settle down", the hook for the village stage.
 - **HUD:** a halo round the energy bar when you could breed, a breeding chip and the line count by the name, and four pillar rings by the top strip.
 
+## Builds
+
+GitHub Actions builds the player (`.github/workflows/build.yml`, GameCI on Linux runners) for three platforms.
+
+| Platform | Download | Status |
+|---|---|---|
+| Windows 64-bit | `Galapagos-Windows64-<version>` | **Supported**: the only build that is tested |
+| Mac | `Galapagos-Mac-<version> - Untested` | **Unsupported**: exported automatically but never tested. Not signed: right-click the app and choose Open, or `xattr -cr Galapagos.app` |
+| Linux 64-bit | `Galapagos-Linux64-<version> - Untested` | **Unsupported**: exported automatically but never tested. Run `./Galapagos` |
+
+**Releases.** Every push to `main` (except Markdown-only ones) is a release. Its version comes from the commit
+messages since the last `v*` tag, which follow [Conventional Commits](https://www.conventionalcommits.org):
+
+| Commits since the last release include | Bump | Example |
+|---|---|---|
+| `feat!:` / `fix!:` (any type with `!`) or a `BREAKING CHANGE:` footer | major | 1.4.2 → 2.0.0 |
+| `feat:` | minor | 1.4.2 → 1.5.0 |
+| anything else (`fix:`, `chore:`, ...) | patch | 1.4.2 → 1.4.3 |
+
+The first release is 1.0.0. When the builds pass, the commit is tagged `vX.Y.Z` and a GitHub Release is published
+with the three files; the version is also the game's `Application.version`. Pushing a `v*` tag yourself builds that
+exact version.
+
+**itch.io.** Each release is uploaded to [itch.io](https://christoffellis.itch.io/galapagos) with butler. butler
+can't delete builds, so the last three releases are kept by rotating through numbered channels per platform
+(`windows-1`, `windows-2`, `windows-3`, then `windows-1` again; the same for `mac-untested-N` and `linux-untested-N`).
+Each shows its version on the page. The number of slots is `ITCH_SLOTS` in the workflow. Needs the
+`BUTLER_API_KEY` secret and the `ITCH_GAME` repo variable (`christoffellis/galapagos`).
+
+**By hand.** **Actions → Build → Run workflow** builds any branch as `<next version>-pre.<commit>`, with no tag
+and no release; tick *Upload to itch.io* to upload it too (into the slot the next release will use). Builds need
+the `UNITY_EMAIL` and `UNITY_PASSWORD` repo secrets (a free Personal seat). A platform's first build imports
+everything (about 20 minutes); later ones reuse the cached `Library`.
+
+**Shaders.** `Editor/EvoShaderStripping.cs` keeps only the keyword combinations of `Evolution/VertexLit` the game
+uses (all 1024 would take hours to compile). When code switches on a new combination of `_EVO_*` keywords, add it
+there, or that material draws with the nearest kept variant in builds.
+
 ## What's in here
 
 | File | Job |

@@ -26,6 +26,7 @@ namespace EvolutionReplay.Sim
         TreeModel tmodel;
         BinaryWriter treeF;
         long treeShadeDeaths, treeBirths;
+        const double THORN_SCRUB = 0.6;            // niches: the share of founding bushes on dry ground that start thorny
         const double TREE_SHADE_DRAIN = 0.45;      // vigour lost per light update by a tree whose light covers none of its upkeep
         // founders (onlyTrees): the share scattered anywhere on habitable land (the rest in groves), how many groves, and
         // the crown radius each base type keeps clear (units; bush, small tree, jungle tree)
@@ -48,7 +49,14 @@ namespace EvolutionReplay.Sim
         /// (more often where it's warm) or a small tree.</summary>
         TreeGenome BaseGenome(int b)
         {
-            if (k.bkind[b] == K_BUSH) return TreeGenome.Bush();
+            if (k.bkind[b] == K_BUSH)
+            {
+                var bush = TreeGenome.Bush();
+                // food niches: thorn scrub on dry ground, as the old thorn plants grew (its thorns evolve from there)
+                if (cfg.niches && fresh[WCell(b)] < -32.0 && trng.NextDouble() < THORN_SCRUB)
+                    bush.traits[0].spikiness = bush.traits[1].spikiness = 0.7;
+                return bush;
+            }
             if (founderType != null) return founderType[b] == 2 ? TreeGenome.JungleTree() : TreeGenome.SmallTree();
             double warm = cellTemp[WCell(b)];
             return trng.NextDouble() < (warm > 0.6 ? 0.5 : 0.15) ? TreeGenome.JungleTree() : TreeGenome.SmallTree();
@@ -59,6 +67,7 @@ namespace EvolutionReplay.Sim
         {
             if (!cfg.lTrees) return;
             tmodel = TreeForest.Model();
+            if (cfg.pipeArea >= 0) tmodel.pipeArea = cfg.pipeArea;      // tests only: the viewer regrows trees with the default model
             trng = new System.Random(cfg.seed * 7919 + 17 + cfg.lifeSeed * 104729);
             trees = new TreeForest.Grown[NB];
             treeBaseMul = new double[NB];
@@ -145,6 +154,7 @@ namespace EvolutionReplay.Sim
                 {
                     k.bmul[b] = treeBaseMul[b] * trees[b].FruitFactor * SizeFruit(b);
                     k.bfh[b] = trees[b].FruitReach * bsize[b];               // its fruit hangs as low as it is small
+                    LeafGrow(b);
                 }
             }
         }

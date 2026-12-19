@@ -56,7 +56,12 @@ namespace EvolutionReplay
         readonly Dictionary<float[], Vector3> builtHsv = new Dictionary<float[], Vector3>(); // built genome -> its main (h, s, v)
         int iR = -1, iG = -1, iB = -1;
         MaterialPropertyBlock[] mpbs = new MaterialPropertyBlock[0];
-        readonly Vector4[] recolBuf = new Vector4[1023];
+        int[] mpbLen = new int[0];                       // the array length each block was set up with (0 = none yet)
+        // per-call instance arrays sized to the call (16, 32, .. 1023): most calls draw a dozen parts, and each call's
+        // arrays are copied into its block and uploaded per pass, so full 1023-long arrays cost ~50 KB a call
+        static readonly int[] ArrLens = { 16, 32, 64, 128, 256, 512, 1023 };
+        public static bool sizedArrays = true;           // false: every call 1023 long (as before; for profiling)
+        readonly Vector4[][] recolArr = new Vector4[ArrLens.Length][], flexAArr = new Vector4[ArrLens.Length][], flexBArr = new Vector4[ArrLens.Length][];
         static readonly int RecolId = Shader.PropertyToID("_EvoRecol");
 
         static Vector3 MainHsv(float r, float g, float b)
@@ -88,11 +93,16 @@ namespace EvolutionReplay
         public void PruneColours() { if (ownHsv.Count > ownColour.Count * 2 + 256) ownHsv.Clear(); }
 
         /// <summary>One foot of a near animal, in world space: a planted foot stays put while the body walks or turns
-        /// over it; a lifted one swings from where it left the ground to where it will land.</summary>
+        /// over it; a lifted one swings from where it left the ground to where it will land. The gait's phase says
+        /// when each foot lifts, but the foot keeps its own swing progress (u), so a step that has begun always
+        /// finishes and lands, even when the animal stops mid-stride; a planted foot stretched as far as the leg reaches
+        /// snaps into a quick step of its own instead of locking the leg straight (EvoCreatures.Gait).</summary>
         struct Foot
         {
-            public Vector3 plant, from;
-            public bool init, stance, fidget;
+            public Vector3 plant, from, land;
+            public bool init, swing, snap, fidget;
+            public float u;                    // through its swing (0 lift-off .. 1 down)
+            public int n;                      // the last stride whose lift-off it has taken
         }
 
         sealed class Pose
@@ -107,6 +117,7 @@ namespace EvolutionReplay
             public float fidgetT = -1f, fidget = -1f; // standing still: now and then one foot lifts and settles again
             public int fidgetLeg;
             public float cycle, run;           // ground covered per stride (lengthens at speed), 0 walk .. 1 run
+            public float gallop;               // 0 .. 1 flat out: a gallop or bound (four legs), a hop (a jumping biped)
             public int ikSeen = -10;           // last draw its feet were placed (stale feet are put down afresh)
             public Foot[] feet;                // near animals: where each foot is planted on the ground
             public int act;                    // what it's doing (AnimalState.act), held a little past the last flag
@@ -139,6 +150,7 @@ namespace EvolutionReplay
             public float fightW, fightT, fightDur, fightSideK = 1f;
             public float fightFwd, fightSide, fightLift, fightHop, fightPitch, fightRoll, fightTilt, fightStrike, fightShake, fightJaw,
                          fightBendA, fightBendV, swipeRaise, swipeSlash;
+            public float clubRaise, clubSwing;  // a blow with a held stick or rock: wound up overhead, then brought down (0..1)
             public float flinchT, flinchK, cowerT, cower, flinchRoll, flinchPitch, flinchHead, flinchJaw, flinchLift;
             public Vector3 flinchDir, flinchOff;
             public Quaternion lookRhythm = Quaternion.identity;
@@ -169,6 +181,9 @@ namespace EvolutionReplay
         // live play: the stick or rock the player holds (EvoPossession.held), drawn in its grasping limb (heldChain:
         // the chain slot that grips best, or any arm)
         public int heldId = -1, heldChain = -1; public EvoGroundCover.Item heldItem;
+        /// <summary>Live play: the player throwing (EvoPossession.ThrowT): who, and seconds into the swing (-1: none).</summary>
+        public int throwId = -1; public float throwT = -1f;
+        public float heldLit;                  // the held stick burns (0..1 strength; set by the director from EvoPossession)
         public Func<PartInfo, Vector4> partTint;
         public bool exactPersonal;
         public bool studioFast;     // the den studio while you edit: the watched body rebuilds and draws only its light mesh
@@ -265,12 +280,14 @@ namespace EvolutionReplay
         public const int MorphSlots = 12;
         public int MorphBase => ns + PersonalSlots;
         float[][] morphGenes; int[] morphSpecies;          // the group's average genome; its species (-1: free)
+        int[] morphSeed;                                     // a design seed of its own (-1: its species')
 
         /// <summary>Draw morph slot m (0..MorphSlots-1) as this genome (genes in data.geneNames order), a group of
         /// species `species`. A slot moved to another species drops its old body.</summary>
-        public void SetMorph(int m, int species, float[] genes)
+        public void SetMorph(int m, int species, float[] genes, int seed = -1)
         {
             if (!procedural || m < 0 || m >= MorphSlots || species < 0 || species >= ns) return;
+            morphSeed[m] = seed;
             if (morphSpecies[m] != species) { DropSlot(MorphBase + m); morphSpecies[m] = species; }
             Array.Copy(genes, morphGenes[m], Mathf.Min(genes.Length, morphGenes[m].Length));
         }
@@ -386,8 +403,8 @@ namespace EvolutionReplay
                 genomeTmp = new float[data.geneNames.Count];
                 personalGenes = new float[PersonalSlots][]; personalId = new int[PersonalSlots]; personalSeed = new int[PersonalSlots]; personalName = new string[PersonalSlots];
                 personalBase = new int[PersonalSlots];
-                morphGenes = new float[MorphSlots][]; morphSpecies = new int[MorphSlots];
-                for (int m = 0; m < MorphSlots; m++) { morphGenes[m] = new float[data.geneNames.Count]; morphSpecies[m] = -1; }
+                morphGenes = new float[MorphSlots][]; morphSpecies = new int[MorphSlots]; morphSeed = new int[MorphSlots];
+                for (int m = 0; m < MorphSlots; m++) { morphGenes[m] = new float[data.geneNames.Count]; morphSpecies[m] = -1; morphSeed[m] = -1; }
                 slotShape = new CreatureBlueprint[total]; builtShape = new int[total, 2];
                 for (int p = 0; p < PersonalSlots; p++) { personalGenes[p] = new float[data.geneNames.Count]; personalId[p] = -1; personalBase[p] = -1; }
             }
@@ -453,6 +470,7 @@ namespace EvolutionReplay
         /// <summary>Update poses (dtTicks = sim ticks advanced this frame, dt = real seconds) and draw.</summary>
         public void Draw(List<AnimalState> animals, Vector3 cameraTarget, float tick, float dtTicks, float dt, Camera cam, bool submit = true)
         {
+            long fp = EvoFrameProf.Now;
             float now = Time.realtimeSinceStartup;
             if (procedural) UpdateShapes(tick);
             BeginIdleFrame();
@@ -478,6 +496,7 @@ namespace EvolutionReplay
                 speciesLeg = new float[parts.Length]; speciesLegLen = new float[parts.Length];
                 speciesPairs = new int[parts.Length]; speciesBodyMin = new float[parts.Length];
                 speciesRad = new float[parts.Length];
+                speciesTop = new float[parts.Length];
             }
             for (int sp = 0; sp < parts.Length; sp++)
             {
@@ -498,6 +517,7 @@ namespace EvolutionReplay
                 speciesRad[sp] = rad * 1.25f;                                   // limbs swing and reach past the built pose
             }
             float strideK = 4f * Mathf.Sin(legSwing * Mathf.Deg2Rad);
+            EvoFrameProf.Lap(EvoFrameProf.C_SETUP, ref fp);
 
             foreach (var a in animals)
             {
@@ -599,12 +619,15 @@ namespace EvolutionReplay
                 // the legs can reach, so the feet keep planting; past that they slip a little
                 float baseCycle = Mathf.Max(0.05f, strideK * legL);
                 float reachLen = speciesLegLen[a.species] > 0f ? speciesLegLen[a.species] * birthScale : legL;
-                float maxCycle = Mathf.Max(baseCycle, 1.3f * reachLen / 0.4f);
+                // (capped so a planted foot's travel stays inside what the leg reaches: past it feet snap-step, not lock straight)
+                float maxCycle = Mathf.Max(baseCycle, 0.95f * reachLen / 0.4f);
                 float rate = dt > 0f ? (dist + turnWalk) / dt : 0f;
                 float wantCycle = Mathf.Clamp(rate / maxStridesPerSecond, baseCycle, maxCycle);
                 pose.cycle = pose.cycle <= 0f ? wantCycle : Mathf.Lerp(pose.cycle, wantCycle, Mathf.Clamp01(dt * 3f));
                 pose.gait += Mathf.Min((dist + turnWalk) / pose.cycle, maxStridesPerSecond * 1.25f * dt);
                 pose.run = Mathf.Max(Smooth(0.35f, 0.85f, Mathf.Clamp01(a.speed * 1.4f)), Smooth(1.05f, 1.8f, pose.cycle / baseCycle));
+                // flat out for its kind (its species' recent top speed): walk -> trot -> gallop
+                UpdateGallop(a, pose, dt);
                 bool stepping = a.speed > 0.015f || (dt > 0f && Mathf.Abs(turned) / dt > 0.5f);
                 pose.stepAmt = Mathf.MoveTowards(pose.stepAmt, stepping ? 1f : 0f, dt * 3f);
                 pose.flap += dt * (a.flying ? 7f + 9f * Mathf.Clamp01(a.speed) : 0f);
@@ -644,7 +667,8 @@ namespace EvolutionReplay
                 float lift = a.flying ? ground + 3f + Mathf.Sin(pose.bobPhase) * 0.25f
                            : floating ? Mathf.Max(terrain, spot.wet ? spot.surf : terrain) + tr.floatHeight + Mathf.Sin(pose.bobPhase * 0.9f) * 0.12f * tr.S
                            : swimming ? ground + Mathf.Sin(pose.bobPhase * 1.3f) * 0.05f
-                           : ground + Mathf.Abs(Mathf.Sin(pose.gait * Mathf.PI * 2f)) * 0.05f * tr.S * pose.stepAmt;   // a lift each step
+                           : ground + GaitLift(pose, a.species, birthScale, tr.S,    // the bob of each step, the crouch of a run
+                                               legIK && (world.At(spot, ground) - camPos).sqrMagnitude <= lod2);
                 lift += hopH;
                 // sim heading: travel along (cos h, sin h) in (x, y) -> Unity (x, z); creature model faces +x
                 var rot = Quaternion.AngleAxis(-pose.face * Mathf.Rad2Deg, up);
@@ -762,11 +786,14 @@ namespace EvolutionReplay
                 pose.pitch = Mathf.Lerp(pose.pitch, wantPitch, Mathf.Clamp01(dt * 6f));
                 pose.roll = Mathf.Lerp(pose.roll, wantRoll, Mathf.Clamp01(dt * 6f));
                 // a little sway over the stance leg as it walks
-                float sway = onLand ? Mathf.Sin(pose.gait * Mathf.PI * 2f) * 2.2f * pose.stepAmt * (1f - fold) : 0f;
+                float sway = onLand ? Mathf.Sin(pose.gait * Mathf.PI * 2f) * 2.2f * pose.stepAmt * (1f - pose.gallop) * (1f - fold) : 0f;
+                // a gallop rocks the trunk nose-up as the fore feet push off and nose-down as they reach for the ground
+                float rock = onLand ? GaitRock(pose, a.species) * (1f - fold) : 0f;
                 // a fluked swimmer rocks its body against each beat of the tail (a dolphin kick)
                 float kick = swimming && flukes ? -Mathf.Sin(pose.swim) * 4f : 0f;
                 var life = studioLife != null && a.id == watchId ? studioLife : null;
-                var bodyRot = spot.q * rot * Quaternion.AngleAxis(pose.pitch - pose.lean + kick + pose.idlePitch + pose.fightPitch + pose.flinchPitch, Vector3.forward)
+                float bow = a.id == heldId && life == null ? PickupStep(dt) : 0f;   // picking a stick or rock up: a bow to it
+                var bodyRot = spot.q * rot * Quaternion.AngleAxis(pose.pitch - pose.lean + kick + rock + pose.idlePitch + pose.fightPitch + pose.flinchPitch + bow, Vector3.forward)
                             * Quaternion.AngleAxis(pose.roll + sway + pose.fightRoll + pose.flinchRoll + (life != null ? life.roll : 0f), Vector3.right);
                 var body = Matrix4x4.TRS(world.At(spot, lift) + spot.q * rot * (Vector3.right * pose.lunge + Vector3.forward * pose.fightSide) + pose.flinchOff,
                                          bodyRot, Vector3.one * birthScale * (life != null ? life.pop : 1f));
@@ -793,7 +820,7 @@ namespace EvolutionReplay
                 else pose.fidget = -1f;
 
                 var ctx = new Ctx { a = a, pose = pose, tr = tr, walkAmt = walkAmt, swimming = swimming, floating = floating, still = still, light = light,
-                                    fold = fold, sp = a.species, cycle = pose.cycle / Mathf.Max(0.01f, birthScale) };
+                                    fold = fold, sp = a.species, cycle = pose.cycle / Mathf.Max(0.01f, birthScale), dt = dt };
                 bool rest = watchRest && a.id == watchId;
                 bool ik = legIK && near && onLand && fold <= 0f && hopH <= 0f && !rest;   // (planted feet are found again after)
                 // the spine's curve and the jaw this frame (EvoCreatures.Flex); parts fixed to the trunk follow it (BendAt)
@@ -839,6 +866,8 @@ namespace EvolutionReplay
                 Matrix4x4 watchInv = watched ? watchBody.inverse : Matrix4x4.identity;
                 if (watched && watchMats.Length != list.Count) watchMats = new Matrix4x4[list.Count];
                 int pi = -1;
+                prongs.Clear();
+                float curl = holding != null ? ClawCurl() : 0f;
                 foreach (var p in list)
                 {
                     var info = p.info;
@@ -882,6 +911,12 @@ namespace EvolutionReplay
                         info.shinSet = true;
                         m = body * info.shinLocal;
                     }
+                    else if (info.kind == "prong" && info.parent != null && info.parent.shinSet)
+                    {   // a claw prong rides on its segment; the holding hand's close round what it holds
+                        float cl = holding != null && info.parent.chain == heldChain ? curl : 0f;
+                        m = body * info.parent.shinLocal * ProngTurn(info, cl);
+                        prongs.Add((p, p.count, info.parent));
+                    }
                     else if (info.hasPivot && info.kind != "body")
                     {
                         var on = info.parent != null && info.parent.kind == "head" && info.parent.shinSet ? info.parent.shinLocal : BendAt(info.pivot);
@@ -905,7 +940,18 @@ namespace EvolutionReplay
                     p.matrices[p.count++] = m;
                 }
                 foreach (var p in list) if (p.info.kind == "leg" || p.info.kind == "head" || CreatureBuilder.IsChainSegment(p.info.kind)) p.info.shinSet = false;
-                if (holding != null && !hidden) DrawHeld(holding, body, tr.S);
+                if (holding != null && !hidden)
+                {
+                    if (pickT >= 0f && grasping == null)
+                    {   // picking it up: the hand reaches down to it (IK), closes on it, and lifts it
+                        float reach = Trap(pickT, 0f, PickReach, PickGrab + 0.06f, PickDur);
+                        Array.Copy(heldPart, armPart, Mathf.Min(heldPart.Length, armPart.Length));
+                        Array.Copy(heldSlot, armSlot, Mathf.Min(heldSlot.Length, armSlot.Length));
+                        SolveArm(holding, body, heldItem.Pos + heldItem.Pos.normalized * 0.05f, reach, pose);
+                    }
+                    if (pickT >= 0f && pickT < PickGrab) world.cover?.DrawItem(heldItem, heldItem.m);   // still on the ground
+                    else DrawHeld(holding, body, tr.S, pose);
+                }
                 if (playerEating)
                 {
                     // the hand: out to the fruit, then back to just in front of the mouth with it
@@ -919,10 +965,12 @@ namespace EvolutionReplay
                 }
             }
             drawCount++;
+            EvoFrameProf.Lap(EvoFrameProf.C_LOOP, ref fp);
             UpdateEatenHide();
             if (data.HasLife) DrawDying(tick, cameraTarget, camPos, lod2);
             DrawEffects(dt, submit);
             UploadGlow(camPos);
+            EvoFrameProf.Lap(EvoFrameProf.C_EFFECTS, ref fp);
 
             rp.camera = null;
             if (submit)
@@ -930,6 +978,7 @@ namespace EvolutionReplay
                 Submit(parts);
                 Submit(partsLo);
             }
+            EvoFrameProf.Lap(EvoFrameProf.C_SUBMIT, ref fp);
 
             // forget animals not seen for a while (keeps memory flat when scrubbing)
             if (poses.Count > 30000)
@@ -967,7 +1016,7 @@ namespace EvolutionReplay
                     var shape = slotShape != null ? (morph ? slotShape[morphSpecies[s - MorphBase]] : slotShape[s]) : null;   // a morph wears its species' shape
                     int stamp = shape != null ? shape.stamp : 0;
                     if (!NeedsRebuild(builtGenes[s][lod], genomeTmp, personal && exactPersonal) && builtShape[s, lod] == stamp) continue;
-                    int seed = personal ? personalSeed[s - ns] : morph ? data.species[morphSpecies[s - MorphBase]].seed : data.species[s].seed;   // a morph keeps its species' design taste
+                    int seed = personal ? personalSeed[s - ns] : morph ? (morphSeed[s - MorphBase] >= 0 ? morphSeed[s - MorphBase] : data.species[morphSpecies[s - MorphBase]].seed) : data.species[s].seed;   // a morph keeps its species' design taste
                     string name = personal ? personalName[s - ns] : morph ? data.species[morphSpecies[s - MorphBase]].name + " (morph " + (s - MorphBase) + ")" : data.species[s].name;
                     forge.Request(s, lod, genomeTmp, seed, lod == 1 ? hiCells : loCells, data.geneIndex, name, shape);
                     builtShape[s, lod] = stamp;
@@ -1054,6 +1103,7 @@ namespace EvolutionReplay
             public float walkAmt, light;
             public bool swimming, floating, still;
             public float fold, cycle;          // legs folded away (0..1); ground covered by one stride cycle
+            public float dt;                   // real seconds this frame (a foot's own swing progress)
             public int sp;
         }
 
@@ -1181,36 +1231,6 @@ namespace EvolutionReplay
         static Matrix4x4 FoldAt(Vector3 pivot, float fold) =>
             Matrix4x4.Translate(pivot) * Matrix4x4.Scale(Vector3.one * Mathf.Max(0.001f, 1f - fold)) * Matrix4x4.Translate(-pivot);
 
-        /// <summary>Where in its stride cycle (0..1) a leg is: a lateral-sequence walk for four legs that becomes a
-        /// trot as it speeds up, alternating tripods with a ripple running back for many legs, a plain alternation for two.</summary>
-        float GaitOffset(PartInfo info, in Ctx c, float run)
-        {
-            int sb = info.side > 0 ? 0 : 1, pairs = speciesPairs[c.sp], pr = info.pair;
-            if (pairs <= 1) return 0.5f * sb;
-            if (pairs == 2)
-            {
-                // walk: front-L 0, hind-R .25, front-R .5, hind-L .75; trot: the diagonals together
-                float walk = pr == 0 ? 0.5f * sb : (sb == 1 ? 0.25f : 0.75f);
-                float trot = ((pr + sb) % 2) * 0.5f;
-                return Mathf.Lerp(walk, trot, run);
-            }
-            return ((pr + sb) % 2) * 0.5f + pr * 0.07f * (1f - run);
-        }
-
-        /// <summary>Where a leg is in its stride: phase (0..1, planted while below duty), how far the planted foot travels
-        /// under the body (body space) and how high it lifts.</summary>
-        void Stride(PartInfo info, in Ctx c, out float ph, out float duty, out float D, out float lift)
-        {
-            var pose = c.pose;
-            float run = pose.run;
-            duty = Mathf.Lerp(0.66f, 0.4f, run);                          // share of the cycle each foot is planted
-            ph = pose.gait + GaitOffset(info, c, run);
-            ph -= Mathf.Floor(ph);
-            D = duty * c.cycle * pose.stepAmt;
-            float legLen = speciesLegLen[c.sp] > 0f ? speciesLegLen[c.sp] : info.length;
-            lift = (0.16f + 0.14f * run) * legLen * pose.stepAmt;
-        }
-
         /// <summary>The light (distant) leg: the thigh swings at the hip, the shin bends back as the foot lifts.</summary>
         Matrix4x4 LegFK(PartInfo info, in Ctx c)
         {
@@ -1219,7 +1239,12 @@ namespace EvolutionReplay
             float bend;
             if (c.swimming) bend = -15f - 15f * Mathf.Sin(c.pose.swim + info.phase + 1.2f);
             else if (c.a.flying || c.floating || c.a.burrowed) bend = -35f;                // tucked
-            else bend = -28f * Mathf.Max(0f, Mathf.Sin(c.pose.gait * Mathf.PI * 2f + info.phase + 1.2f)) * c.pose.stepAmt;
+            else
+            {   // in step with the gait the near legs walk: the knee folds as the foot swings through, more at a gallop,
+                // and stays a little bent under the weight while planted
+                GaitSwing(info, c, out float up);
+                bend = -(8f * (1f - up) + (28f + 22f * c.pose.gallop) * up) * c.pose.stepAmt;
+            }
             info.shinLocal = thigh * Matrix4x4.Translate(info.knee) * R(Ax(bend, Vector3.forward)) * Matrix4x4.Translate(-info.knee);
             info.shinSet = true;
             return thigh;
@@ -1227,7 +1252,10 @@ namespace EvolutionReplay
 
         /// <summary>The near leg, by two-bone IK: the foot goes where the stride puts it, on the ground under it
         /// (planet runs follow the terrain foot by foot), and hip and knee turn to reach it. The knee keeps bending
-        /// the way it was built (forward, back, or high like an insect's).</summary>
+        /// the way it was built (forward, back, or high like an insect's). Where the foot goes is a small step machine
+        /// (EvoCreatures.Gait): the gait's phase lifts each foot in its turn; a lifted foot keeps its own swing, so it
+        /// always comes down (stopping mid-stride finishes the step); a planted one stretched to the end of its reach
+        /// snaps a quick step forward instead of pulling the leg straight.</summary>
         Matrix4x4 LegIK(PartInfo info, in Ctx c, in Matrix4x4 body, in EvoWorld.Spot spot)
         {
             Vector3 H = info.pivot, K = info.knee, F = info.foot;
@@ -1237,9 +1265,16 @@ namespace EvolutionReplay
             int li = info.pair * 2 + (info.side > 0 ? 0 : 1);
             if (li >= pose.feet.Length) return LegFK(info, c);
             ref var ft = ref pose.feet[li];
-            Stride(info, c, out float ph, out float duty, out float D, out float liftH);
+            Stride(info, c, out float phAbs, out float duty, out float D, out float liftH);
+            float ph = phAbs - Mathf.Floor(phAbs);
             float s = body.lossyScale.x;
             float legLen = (a + b) * s;
+            // the planted foot's travel kept inside what the leg reaches from the hip (with the knee still bent)
+            {
+                float reach = 0.94f * (a + b), hy = H.y - F.y, hz = H.z - F.z;
+                float halfX = Mathf.Sqrt(Mathf.Max(0f, reach * reach - hy * hy - hz * hz)) - Mathf.Abs(F.x - H.x);
+                D = Mathf.Min(D, 2f * Mathf.Max(0.08f * (a + b), halfX));
+            }
             var sp = spot; var bm = body;
             // a body-space spot (x forward, z out) on the ground under it, raised by the foot's own height
             Vector3 Ground(float x, float z, float above)
@@ -1252,41 +1287,74 @@ namespace EvolutionReplay
             Vector3 footW;
             int pairs2 = Mathf.Max(1, speciesPairs[c.sp] * 2);
             bool fidgetMe = pose.fidget >= 0f && pose.fidgetLeg % pairs2 == li;
-            if (ph < duty && !fidgetMe)
-            {
-                // planted: the foot stays where it came down, however the body moves or turns above it
-                var ideal = Ground(F.x + D * (0.5f - ph / duty), F.z, F.y * s);
-                if (!ft.init || !ft.stance) ft.plant = ideal;
-                // dragged further than the leg can follow (very fast replay, a jump in position): let it slip along
-                var off = ft.plant - ideal;
-                if (off.magnitude > 0.9f * legLen) ft.plant = ideal + off.normalized * 0.9f * legLen;
-                // standing and twisted out of place by a turn: step it back under the body
-                if (pose.stepAmt < 0.05f && pose.fidget < 0f && off.magnitude > 0.3f * legLen)
-                {
-                    pose.fidget = 0f; pose.fidgetLeg = li; pose.fidgetT = 1f + Hash01(li, drawCount) * 3f;
-                }
-                ft.stance = true; ft.fidget = false;
-                footW = ft.plant;
+            bool moving = pose.stepAmt > 0.05f;
+            int n = Mathf.FloorToInt(phAbs - duty);                 // lift-offs its phase has passed
+            if (!ft.init)
+            {   // new up close (or scrubbed): down where the stride has it, or part way through its swing
+                ft.fidget = false; ft.snap = false; ft.n = n;
+                ft.swing = moving && ph >= duty;
+                if (ft.swing) { ft.u = (ph - duty) / (1f - duty); ft.from = Ground(F.x - D * 0.5f, F.z, F.y * s); }
+                else ft.plant = Ground(F.x + D * (0.5f - Mathf.Min(ph, duty) / duty), F.z, F.y * s);
             }
-            else if (fidgetMe)
+            if (fidgetMe)
             {
                 // a single step on the spot: lift, move back under the hip, set down
-                if (!ft.fidget) { ft.from = ft.init ? ft.plant : Ground(F.x, F.z, F.y * s); ft.fidget = true; }
+                if (!ft.fidget) { ft.from = ft.swing ? ft.land : ft.plant; ft.fidget = true; }
                 var home = Ground(F.x, F.z, F.y * s);
                 float u = Mathf.Clamp01(pose.fidget), e = u * u * (3f - 2f * u);
                 footW = Vector3.Lerp(ft.from, home, e) + Up(home) * (Mathf.Sin(u * Mathf.PI) * 0.14f * legLen);
-                ft.plant = home; ft.stance = true;
+                ft.plant = home; ft.swing = false; ft.snap = false; ft.n = Mathf.Max(ft.n, n);
             }
             else
             {
-                // lifted: swing from where it left the ground to where it will land (which follows a turn as it happens)
-                var land = Ground(F.x + D * 0.5f, F.z, F.y * s);
-                if (!ft.init) ft.from = land;
-                else if (ft.stance) ft.from = ft.plant;
-                ft.stance = false; ft.fidget = false;
-                float u = (ph - duty) / (1f - duty), e = u * u * (3f - 2f * u);
-                footW = Vector3.Lerp(ft.from, land, e) + Up(land) * (Mathf.Sin(u * Mathf.PI) * liftH * s);
-                ft.plant = land;
+                ft.fidget = false;
+                if (!ft.swing && moving)
+                {
+                    // its turn in the gait: lift. Or stretched to the end of its reach (a burst of speed, a sharp turn,
+                    // the replay jumping ahead): snap a quick step now, if enough of the others are down to stand on
+                    bool go = n > ft.n;
+                    if (!go && (ft.plant - body.MultiplyPoint3x4(H)).sqrMagnitude > 0.985f * 0.985f * legLen * legLen
+                        && Swinging(pose, pairs2) < Mathf.Max(1, pairs2 / 2))
+                        go = ft.snap = true;
+                    if (go) { ft.swing = true; ft.u = 0f; ft.from = ft.plant; ft.n = Mathf.Max(ft.n, n); }
+                }
+                if (!ft.swing)
+                {
+                    // planted: the foot stays where it came down, however the body moves or turns above it
+                    var ideal = Ground(F.x + D * (0.5f - Mathf.Min(ph, duty) / duty), F.z, F.y * s);
+                    // dragged further than the leg can follow (very fast replay, a jump in position): let it slip along
+                    var off = ft.plant - ideal;
+                    if (off.magnitude > 0.9f * legLen) ft.plant = ideal + off.normalized * 0.9f * legLen;
+                    // standing and twisted out of place by a turn: step it back under the body
+                    if (pose.stepAmt < 0.05f && pose.fidget < 0f && off.magnitude > 0.3f * legLen)
+                    {
+                        pose.fidget = 0f; pose.fidgetLeg = li; pose.fidgetT = 1f + Hash01(li, drawCount) * 3f;
+                    }
+                    footW = ft.plant;
+                }
+                else
+                {
+                    // lifted: its own swing. A gait step follows the phase (never going back); stopping, or a snapped
+                    // step, it carries on at its own pace, so it always comes down
+                    float u = ft.u;
+                    if (ft.snap) u += c.dt / 0.16f;
+                    else
+                    {
+                        if (n > ft.n) u = 1f;                                       // a whole stride went by: down now
+                        else if (ph >= duty) u = Mathf.Max(u, (ph - duty) / (1f - duty));
+                        else u += c.dt / 0.08f;                                     // the gait has it down: catch up
+                        u += c.dt / 0.3f * (1f - pose.stepAmt);                     // slowing to a stop: finish the step
+                    }
+                    ft.u = u = Mathf.Min(u, 1f);
+                    // where it lands follows a turn as it happens; a step finishing as it stops still lifts a little
+                    var land = Ground(F.x + D * 0.5f, F.z, F.y * s);
+                    float hgt = Mathf.Max(liftH * s, (ft.snap ? 0.12f : 0.08f) * legLen);
+                    // the foot comes up before it swings through, and is set down at the end (not dragged)
+                    float e = Smooth(0.05f, 0.9f, u);
+                    footW = Vector3.Lerp(ft.from, land, e) + Up(land) * (Mathf.Sin(Mathf.Pow(u, 0.75f) * Mathf.PI) * hgt);
+                    ft.land = land;
+                    if (u >= 1f) { ft.swing = false; ft.snap = false; ft.plant = land; footW = land; }
+                }
             }
             if (pose.scratchW > 0.001f && li == pose.scratchLeg)
             {
@@ -1349,6 +1417,9 @@ namespace EvolutionReplay
                                : Mathf.Sin(t * 1.1f + ph + s) * 4f;
                     // a fight: arms raised as it rears, then a slash down (EvoCreatures.Fight)
                     lift += (s == 0 ? 55f * pose.swipeRaise - 70f * pose.swipeSlash : 15f * pose.swipeRaise - 25f * pose.swipeSlash) / Mathf.Max(0.2f, k);
+                    // the arm holding the player's stick or rock: up overhead, then a hard chop down (EvoCreatures.Fight club)
+                    if (info.chain >= 0 && info.chain == heldChain)
+                        lift += (s == 0 ? 75f * pose.clubRaise - 95f * pose.clubSwing : 25f * pose.clubRaise - 30f * pose.clubSwing) / Mathf.Max(0.2f, k);
                     return R(Ax(lift * k, Vector3.forward) * Ax(Mathf.Sin(t * 0.6f + ph) * 3f * info.side * k, Vector3.up));
                 }
             }
@@ -1369,7 +1440,7 @@ namespace EvolutionReplay
                     if (c.swimming) swing = Mathf.Sin(pose.swim + ph) * 20f;                   // paddling, faster when swimming faster
                     else if (c.floating) swing = Mathf.Sin(t * 1.1f + ph) * 7f + 6f;           // dangling under a gas sac
                     else if (c.a.burrowed) swing = 25f;                                        // tucked in
-                    else swing = Mathf.Sin(gp + ph) * legSwing * w;
+                    else swing = GaitSwing(info, c, out _) * legSwing * (1f + 0.35f * pose.gallop) * w;   // in step with the gait
                     return R(Ax(swing, Vector3.forward));
                 }
                 case "wing":
@@ -1824,10 +1895,18 @@ namespace EvolutionReplay
             }
             if (!submit) return;
             for (int s = 0; s < moundCount; s += 1023)
-                Graphics.RenderMeshInstanced(rp, moundMesh, 0, moundMatrices, Mathf.Min(1023, moundCount - s), s);
+            {
+                int c = Mathf.Min(1023, moundCount - s);
+                var r = rp; r.worldBounds = EvoCull.InstanceBounds(moundMatrices, s, c, moundMesh.bounds);
+                Graphics.RenderMeshInstanced(r, moundMesh, 0, moundMatrices, c, s);
+            }
             for (int k = 0; k < FxKinds; k++)
                 for (int s = 0; s < fxCount[k]; s += 1023)
-                    Graphics.RenderMeshInstanced(rp, fxMesh[k], 0, fxMatrices[k], Mathf.Min(1023, fxCount[k] - s), s);
+                {
+                    int c = Mathf.Min(1023, fxCount[k] - s);
+                    var r = rp; r.worldBounds = EvoCull.InstanceBounds(fxMatrices[k], s, c, fxMesh[k].bounds);
+                    Graphics.RenderMeshInstanced(r, fxMesh[k], 0, fxMatrices[k], c, s);
+                }
         }
 
         /// <summary>Could this animal (its body, its shadow, the light it glows) show on screen this frame?</summary>
@@ -1850,8 +1929,11 @@ namespace EvolutionReplay
 
         int mpbUsed;
 
+        public static bool skipSubmit;                     // profiling only: leave the parts undrawn (EvoFrameProfile -profAlt)
+
         void Submit(List<Part>[] lists)
         {
+            if (skipSubmit) return;
             if (lists == parts) mpbUsed = 0;
             for (int s = 0; s < lists.Length; s++)
             {
@@ -1861,17 +1943,22 @@ namespace EvolutionReplay
                     {
                         int n = Mathf.Min(1023, p.count - start);
                         // each draw call gets its own block holding its instances' recolours (the call keeps a copy)
-                        if (mpbUsed == mpbs.Length) { Array.Resize(ref mpbs, Mathf.Max(64, mpbs.Length * 2)); }
+                        if (mpbUsed == mpbs.Length) { Array.Resize(ref mpbs, Mathf.Max(64, mpbs.Length * 2)); Array.Resize(ref mpbLen, mpbs.Length); }
+                        int li = sizedArrays ? 0 : ArrLens.Length - 1; while (ArrLens[li] < n) li++;
+                        int len = ArrLens[li];
+                        var recolBuf = recolArr[li] ??= new Vector4[len];
+                        var flexABuf = flexAArr[li] ??= new Vector4[len];
+                        var flexBBuf = flexBArr[li] ??= new Vector4[len];
                         var mpb = mpbs[mpbUsed] ??= new MaterialPropertyBlock();
+                        if (mpbLen[mpbUsed] != len) { mpb.Clear(); mpbLen[mpbUsed] = len; }   // an array's length is fixed until Clear
                         mpbUsed++;
+                        // entries past n belong to no instance (the call draws n): left as they were
                         Array.Copy(p.recol, start, recolBuf, 0, n);
-                        if (n < recolBuf.Length) Array.Clear(recolBuf, n, recolBuf.Length - n);
                         mpb.SetVectorArray(RecolId, recolBuf);
                         Array.Copy(p.flexA, start, flexABuf, 0, n); Array.Copy(p.flexB, start, flexBBuf, 0, n);
-                        if (n < flexABuf.Length) { Array.Clear(flexABuf, n, flexABuf.Length - n); Array.Clear(flexBBuf, n, flexBBuf.Length - n); }
                         mpb.SetVectorArray(FlexAId, flexABuf); mpb.SetVectorArray(FlexBId, flexBBuf);
-                        var r = rp; r.matProps = mpb;
-                        Graphics.RenderMeshInstanced(r, p.mesh, 0, p.matrices, n, start);
+                        var r = rp; r.matProps = mpb; r.worldBounds = EvoCull.InstanceBounds(p.matrices, start, n, p.mesh.bounds, 0.5f, 1.5f);   // flex bends within the part
+                        Graphics.RenderMeshInstanced(r, p.mesh, 0, p.matrices, n, start); EvoFrameProf.Draw(EvoFrameProf.D_CREATURES, n);
                     }
             }
         }

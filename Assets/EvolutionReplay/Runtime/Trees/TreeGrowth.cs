@@ -48,6 +48,10 @@ namespace EvolutionReplay.Trees
 
         /// <summary>Radius of the trunk's base cell.</summary>
         public double BaseRadius => radius[0];
+        /// <summary>The root plate's radius (what anchors the tree): the full pipe sum at the foot (TreeModel.pipeArea),
+        /// or the trunk if the load made that thicker. At pipeArea 1 it is the trunk's base radius.</summary>
+        public double PlateRadius => Math.Max(radius[0], plateRadius);
+        internal double plateRadius;
         /// <summary>Pipe-model radius before any thickening for load (× the trunk's safety factor).</summary>
         public double[] pipeRadius;
         /// <summary>Bending moment at the foot of the trunk: weight (lever arm of the centre of mass) and wind.</summary>
@@ -58,7 +62,7 @@ namespace EvolutionReplay.Trees
         public int shed;
         internal bool[] gone; internal int[] born;      // self-pruning's scratch, kept for the body's next growth
         // scratch for Prune, Compact and Mechanics (they used to allocate it every pass)
-        internal double[] sBal, sR2, sM, sMx, sMz, sA, sAy; internal int[] sMap;
+        internal double[] sBal, sR2, sM, sMx, sMz, sA, sAy, sPmax, sPfull; internal int[] sMap;
         internal Dictionary<long, List<int>> sCols; internal List<List<int>> sSpare;
 
         /// <summary>A scratch array of at least n (as long as the body's capacity), its first n cleared.</summary>
@@ -76,7 +80,7 @@ namespace EvolutionReplay.Trees
             Array.Clear(childCount, 0, childCount.Length); Array.Clear(radius, 0, radius.Length);
             if (gone != null) Array.Clear(gone, 0, gone.Length);
             if (born != null) Array.Clear(born, 0, born.Length);
-            pipeRadius = null; baseGravityMoment = baseWindMoment = 0; hitCellCap = hitPassCap = false; shed = 0;
+            pipeRadius = null; plateRadius = 0; baseGravityMoment = baseWindMoment = 0; hitCellCap = hitPassCap = false; shed = 0;
             return this;
         }
     }
@@ -160,15 +164,25 @@ namespace EvolutionReplay.Trees
                 b.roots.Add(new TreeRoot { cell = i, start = s, length = rootLen, radius = rootR, ground = rootLen >= s.y });
             }
 
-            // 7. pipe model, bottom-up (children always have higher indices)
+            // 7. pipe model, bottom-up (children always have higher indices): pipeArea of the children's summed cross-section,
+            // never thinner than the thickest child (TreeModel.pipeArea; at 1 the plain sum)
+            // The full sum is kept too (full): the root plate, which anchors the tree (TreeEval stress), spreads with the whole
+            // crown it feeds even when the trunk above it is slimmer (at pipeArea 1 they are the same)
+            var pmax = b.Scratch(ref b.sPmax, b.count); var full = b.Scratch(ref b.sPfull, b.count);
             for (int i = b.count - 1; i >= 0; i--)
             {
-                if (b.childCount[i] == 0) b.radius[i] = TipR * (0.7 + 0.8 * g[b.type[i]].woodiness);
-                else b.radius[i] = Math.Sqrt(b.radius[i] + 0.3 * TipR * TipR);   // radius[i] holds the sum of child r^2 so far
-                if (b.parent[i] >= 0) b.radius[b.parent[i]] += b.radius[i] * b.radius[i];
+                if (b.childCount[i] == 0) { b.radius[i] = TipR * (0.7 + 0.8 * g[b.type[i]].woodiness); full[i] = b.radius[i] * b.radius[i]; }
+                else
+                {
+                    full[i] += 0.3 * TipR * TipR;
+                    b.radius[i] = Math.Sqrt(Math.Max(pmax[i], m.pipeArea * (b.radius[i] + 0.3 * TipR * TipR)));   // radius[i] holds the sum of child r^2 so far
+                }
+                int p = b.parent[i];
+                if (p >= 0) { double a = b.radius[i] * b.radius[i]; b.radius[p] += a; if (a > pmax[p]) pmax[p] = a; full[p] += full[i]; }
             }
             double safety = 0.8 + 1.8 * g.traits[0].thickness;
             for (int i = 0; i < b.count; i++) b.radius[i] *= safety;
+            b.plateRadius = b.count > 0 ? Math.Sqrt(full[0]) * safety : 0;
             b.pipeRadius = new double[b.count];
             Array.Copy(b.radius, b.pipeRadius, b.count);
 
@@ -208,13 +222,14 @@ namespace EvolutionReplay.Trees
                 foreach (int i in c) { bal[i] += area * t; t *= through; }
             }
             // pipe radii of what's left, for the wood's upkeep
-            var r2 = b.Scratch(ref b.sR2, n);
+            var r2 = b.Scratch(ref b.sR2, n); var r2max = b.Scratch(ref b.sPmax, n);
             double safety = 0.8 + 1.8 * g.traits[0].thickness;
             for (int i = n - 1; i >= 0; i--)
             {
                 if (gone[i]) continue;
-                double r = r2[i] == 0 ? TipR * (0.7 + 0.8 * g[b.type[i]].woodiness) : Math.Sqrt(r2[i] + 0.3 * TipR * TipR);
-                if (b.parent[i] >= 0) r2[b.parent[i]] += r * r;
+                double r = r2[i] == 0 ? TipR * (0.7 + 0.8 * g[b.type[i]].woodiness) : Math.Sqrt(Math.Max(r2max[i], m.pipeArea * (r2[i] + 0.3 * TipR * TipR)));
+                int p = b.parent[i];
+                if (p >= 0) { r2[p] += r * r; if (r * r > r2max[p]) r2max[p] = r * r; }
                 r *= safety;
                 bal[i] -= TreeEval.NodeCost;
                 if (b.type[i] == Cell.L) bal[i] -= leafKeep;

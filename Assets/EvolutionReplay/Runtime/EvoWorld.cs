@@ -135,6 +135,8 @@ namespace EvolutionReplay
                 b.shore = ShorePixels(b.still ?? b.sd, b.rivers);
                 b.grid = BuildGridP(b.sd, b.surf, b.still, b.rivers);
                 b.terrain = TerrainArraysP(b.grid, b.still, b.rivers);
+                PackTerrain(b.terrain, out b.tv0, out b.tv1);
+                b.smooth = SmoothPixelsP(b.terrain);
                 b.water = WaterArraysP(b.sd, b.surf, b.still, b.rivers, b.grid);
                 b.riverArrays = b.rivers != null ? RiverArraysP(b.rivers, b.still, b.grid) : null;
             }
@@ -155,9 +157,10 @@ namespace EvolutionReplay
             builtFrame = r.frame; builtSd = r.sd; builtSurf = r.surf; builtStill = r.still; builtRivers = r.rivers; grid = r.grid;
             data.waterSd = builtSd; data.waterFrame = builtFrame;
             if (Planet) UploadShore(r.shore);
+            else Shader.SetGlobalVector(SmId, Vector4.zero);      // (the flat world: no spline ground)
             terrainMesh = new Mesh { name = "Evo Terrain (low poly)", indexFormat = IndexFormat.UInt32 };
             waterMesh = new Mesh { name = "Evo Water", indexFormat = IndexFormat.UInt32 };
-            r.terrain.Apply(terrainMesh, true);
+            if (Planet) ApplyTerrainP(r); else r.terrain.Apply(terrainMesh, true);
             r.water.Apply(waterMesh, false);
             if (builtRivers != null)
             {
@@ -205,6 +208,8 @@ namespace EvolutionReplay
             public ushort[] shore;
             public RiverIndex rivers;
             public MeshArrays terrain, water, riverArrays;
+            public TerrainV0[] tv0; public TerrainV1[] tv1;       // planet: the terrain packed for the mesh (EvoWorld.Pads)
+            public SmoothPixels smooth;                           // planet: the ground's spline textures (EvoWorld.Smooth)
         }
         System.Threading.Tasks.Task<WaterBuild> pending;
 
@@ -219,10 +224,15 @@ namespace EvolutionReplay
                 grid = r.grid; builtSd = r.sd; builtSurf = r.surf; builtFrame = r.frame;
                 builtStill = r.still; builtRivers = r.rivers;
                 data.waterSd = r.sd; data.waterFrame = r.frame;
+                long wp = EvoFrameProf.Now;
                 if (Planet) UploadShore(r.shore);
-                r.terrain.Apply(terrainMesh, true);
+                EvoFrameProf.Lap(EvoFrameProf.W_SHORE, ref wp);
+                if (Planet) ApplyTerrainP(r); else r.terrain.Apply(terrainMesh, true);
+                wp = EvoFrameProf.Now;
                 r.water.Apply(waterMesh, false);
+                EvoFrameProf.Lap(EvoFrameProf.W_WMESH, ref wp);
                 if (riverMesh != null && r.riverArrays != null) r.riverArrays.Apply(riverMesh, true);
+                EvoFrameProf.Lap(EvoFrameProf.W_RMESH, ref wp);
             }
             int want = data.WaterFrameAt(tick);
             if (want != builtFrame && pending == null)
@@ -238,6 +248,8 @@ namespace EvolutionReplay
             public readonly List<Color32> c = new List<Color32>();
             public readonly List<int> t = new List<int>();
             public readonly List<Vector4> uv0 = new List<Vector4>(), uv1 = new List<Vector4>();
+            // planet terrain: the per-corner values the vertices were made from (EvoWorld.Smooth bakes them)
+            public Color[] cornerCol; public Vector4[] cornerKind; public float[] cornerWd;
 
             public void Apply(Mesh m, bool hasNormals)
             {
@@ -668,6 +680,7 @@ namespace EvolutionReplay
                         Tri(a, b, cc);
                         Tri(b, d, cc);
                     }
+            ma.cornerCol = CC; ma.cornerKind = CG; ma.cornerWd = CWD;
             return ma;
         }
 
@@ -930,7 +943,32 @@ namespace EvolutionReplay
             public const byte SurfaceBark = 1, SurfaceWood = 2, SurfaceRock = 3, SurfaceLitter = 4, SurfaceMoss = 5, SurfaceStraw = 6, SurfaceEarth = 7;
             public byte surface;
             public List<Vector4> uv1;
-            void PadUV1(int to) { uv1 ??= new List<Vector4>(v.Count + 1024); while (uv1.Count < to) uv1.Add(Vector4.zero); }
+            void PadUV1(int to) { uv1 ??= Take(ref spareUv1); while (uv1.Count < to) uv1.Add(Vector4.zero); }
+
+            // pooling (Rent): a builder whose lists keep their capacity from the last build, so building a mesh doesn't
+            // grow fresh lists (garbage) each time. The optional uv lists go back to null (a mesh only has the channels
+            // its build wrote), their storage kept aside for the next build that writes them.
+            [System.ThreadStatic] static MeshBuilder[] pool;
+            List<Vector4> spareUv, spareUv1, spareUv2;
+            List<Vector4> Take(ref List<Vector4> spare)
+            {
+                var l = spare ?? new List<Vector4>(v.Count + 1024); spare = null;
+                return l;
+            }
+
+            /// <summary>This thread's builder number `slot`, emptied: only for a build turned into its mesh (ToMesh) before the
+            /// next Rent of the same slot on this thread.</summary>
+            public static MeshBuilder Rent(int slot)
+            {
+                pool ??= new MeshBuilder[4];
+                var b = pool[slot] ??= new MeshBuilder();
+                b.v.Clear(); b.n.Clear(); b.c.Clear(); b.t.Clear();
+                b.glow = 0f; b.surface = 0; b.contact = 0f; b.contactH = 0.12f; b.topLift = 0f; b.tint2 = default;
+                if (b.uv != null) { b.uv.Clear(); b.spareUv = b.uv; b.uv = null; }
+                if (b.uv1 != null) { b.uv1.Clear(); b.spareUv1 = b.uv1; b.uv1 = null; }
+                if (b.uv2 != null) { b.uv2.Clear(); b.spareUv2 = b.uv2; b.uv2 = null; }
+                return b;
+            }
 
             /// <summary>Write the surface kind and grain (plant space) of the vertices added since b0 (from prim p).</summary>
             void SurfaceData(Prim p, Matrix4x4 m, int b0)
@@ -972,7 +1010,7 @@ namespace EvolutionReplay
             public List<Vector4> uv2;
             /// <summary>Added to w so the shader knows this is growth data (EvoVertexLit EvoEmerge), not some other mesh's UV2.</summary>
             public const float EmergeTag = 16f;
-            void PadUV2(int to) { uv2 ??= new List<Vector4>(v.Count + 1024); while (uv2.Count < to) uv2.Add(Vector4.zero); }
+            void PadUV2(int to) { uv2 ??= Take(ref spareUv2); while (uv2.Count < to) uv2.Add(Vector4.zero); }
             void EmergeData(Prim p, Matrix4x4 m, int b0)
             {
                 bool own = p.emerge != null && v.Count - b0 == p.emerge.Length;
@@ -1064,7 +1102,7 @@ namespace EvolutionReplay
             /// size (0: not a card), w a random; elsewhere x 0.3 marks a crown's core. Null until foliage is added;
             /// everything added before or after gets zeros.</summary>
             public List<Vector4> uv;
-            void PadUV() { uv ??= new List<Vector4>(v.Count + 1024); while (uv.Count < v.Count) uv.Add(Vector4.zero); }
+            void PadUV() { uv ??= Take(ref spareUv); while (uv.Count < v.Count) uv.Add(Vector4.zero); }
 
             /// <summary>Fill a crown piece (m maps the unit sphere onto it) with painterly leaf cards: the shader turns each
             /// to face the viewer and cuts it into a scalloped, brushed clump of leaves (Inspo/STYLE.md, the painted tree).

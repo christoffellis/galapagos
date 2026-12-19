@@ -20,7 +20,7 @@ namespace EvolutionReplay
         [Tooltip("Editor testing: go straight into the world with Live Seed and Creature Kind, without the main menu. Always off in a build.")]
         public bool skipHomepage = false;
         [Tooltip("The big title on the main menu.")]
-        public string menuTitle = "Evolution";
+        public string menuTitle = "Galapagos";
 
         bool menuOpen;
         float menuOpenedAt, menuClosingAt = -1f;
@@ -28,9 +28,9 @@ namespace EvolutionReplay
         string menuSeedText = "";
         int menuPlanetSeed = int.MinValue;
         float menuSeedEditedAt;
-        Texture2D menuPlanet, menuRingBack, menuRingFront;
+        Texture2D menuRingBack, menuRingFront;
         float menuStyleScale = -1f;
-        GUIStyle mTitle, mSub, mLabel, mField, mHint, mKindName, mKindDesc, mButton;
+        GUIStyle mTitle, mTitleShadow, mSub, mLabel, mField, mHint, mHintC, mPlaceholder, mVersion, mWorld, mKindName, mKindDesc, mButton;
 
         /// <summary>Production builds always open on the menu and put you in a body; batch runs (the shot tools) never wait on it.</summary>
         void Awake()
@@ -52,12 +52,12 @@ namespace EvolutionReplay
 
         void BeginFromMenu()
         {
-            if (menuClosingAt >= 0f) return;
+            if (menuClosingAt >= 0f || OnlineOpen) return;
             string s = menuSeedText.Trim();
             liveSeed = SeedFrom(s);
             if (s.Length == 0) menuSeedText = liveSeed.ToString();              // empty: a random world, shown as it fades
             menuClosingAt = Time.realtimeSinceStartup;
-            Debug.Log($"[EvolutionReplay] menu: seed {liveSeed}, {(startAsCreature ? KindName(creatureKind) : "watching")}");
+            Debug.Log($"[EvolutionReplay] menu: seed {liveSeed}, {(startAsCreature ? KindName(creatureKind) : "watching")}{(startSpecies != null ? $", species \"{startSpecies.name}\"" : "")}");
         }
 
         void CloseMenu()
@@ -65,7 +65,8 @@ namespace EvolutionReplay
             menuOpen = false;
             // the loader takes over from this frame (Start begins the steps on the next): no gap with nothing to draw
             loading = true; loadStart = phaseStart = Time.realtimeSinceStartup; loadPhase = null; loadLog.Clear();
-            DestroyTex(ref menuPlanet); DestroyTex(ref menuRingBack); DestroyTex(ref menuRingFront);
+            menuBake = null;                                          // a bake still running is dropped
+            DestroyTex(ref menuPlanet); DestroyTex(ref menuPlanetNext); DestroyTex(ref menuStormNoise); DestroyTex(ref menuRingBack); DestroyTex(ref menuRingFront);
         }
 
         static void DestroyTex(ref Texture2D t) { if (t != null) Destroy(t); t = null; }
@@ -83,12 +84,10 @@ namespace EvolutionReplay
 
         static string KindName(PlayerKind k) => k == PlayerKind.Grazer ? "Grazer" : k == PlayerKind.Predator ? "Predator" : "Bottom feeder";
 
-        static string KindBlurb(PlayerKind k) => k == PlayerKind.Grazer ? "Eats plants. Safety in the herd, danger at the edges."
+        static string KindBlurb(PlayerKind k) => k == PlayerKind.Grazer ? "Eats plants. Safe in the herd, hunted at its edges."
                                               : k == PlayerKind.Predator ? "Hunts the plant eaters. Feast, then fast."
-                                              : "Eats the dead. Follows the scent of carcasses.";
+                                              : "Eats the dead. Follows the hunters, and the smell.";
 
-        // the founders' own hues (SimRun.FoundAnimal: plant eaters green, hunters red, scavengers violet)
-        static Color KindColour(PlayerKind k) => k == PlayerKind.Grazer ? EvoPalette.Get(31) : k == PlayerKind.Predator ? EvoPalette.Get(12) : EvoPalette.Get(52);
 
         static string KindIntro(PlayerKind k) => k == PlayerKind.Grazer ? "You are a grazer: eat plants, keep near your herd, watch for hunters"
                                               : k == PlayerKind.Predator ? "You are a predator: hunt the plant eaters (Space bites)"
@@ -99,13 +98,21 @@ namespace EvolutionReplay
         void EnterAsCreature()
         {
             if (!startAsCreature || liveRun == null || Application.isBatchMode) return;
-            int id = PickBody(creatureKind, out bool exact);
+            bool mineStart = PickStartBody(out int id);
+            bool exact = true;
+            if (!mineStart) id = PickBody(creatureKind, out exact);
             if (id < 0) { Notify("No one is alive to take over"); return; }
             rig.followId = id;
             TakeOver();
             if (!possess.Active) return;
             BeginIntro();                                    // a short opening: from space, your line evolves into you
-            Notify(exact ? KindIntro(creatureKind) : $"No {KindName(creatureKind).ToLowerInvariant()} lives on this world: you start as the nearest thing to one");
+            if (mineStart)
+            {
+                string how = KindIntro(creatureKind); how = how.Substring(how.IndexOf(':') + 2);
+                Notify($"You are one of the {startSpecies.name}. {char.ToUpperInvariant(how[0])}{how.Substring(1)}");
+            }
+            else if (startSpecies != null) Notify($"No {startSpecies.name} survived the start: you're the nearest thing to one");
+            else Notify(exact ? KindIntro(creatureKind) : $"No {KindName(creatureKind).ToLowerInvariant()} lives on this world: you start as the nearest thing to one");
         }
 
         /// <summary>The best-fed land animal of this kind (its id), or, with none of the kind, the one whose diet is closest.</summary>
@@ -140,6 +147,8 @@ namespace EvolutionReplay
         }
 
         // ------------------------------------------------------------ drawing
+        string menuPlanetName = "";
+
         void MenuGUI()
         {
             EvoUI.Init();
@@ -153,86 +162,106 @@ namespace EvolutionReplay
             intro = 1f - (1f - intro) * (1f - intro) * (1f - intro);                                  // ease out
             if (menuClosingAt >= 0f && fade <= 0f && ev.type == EventType.Layout) { CloseMenu(); return; }
 
-            if (ev.type == EventType.KeyDown && (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter)) { BeginFromMenu(); ev.Use(); }
+            if (!OnlineOpen && ev.type == EventType.KeyDown && (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter)) { BeginFromMenu(); ev.Use(); }
 
-            // the planet follows the seed, a moment after typing stops
+            // the planet follows the seed, a moment after typing stops (baked off the main thread)
+            float pr = Mathf.Min(H * 0.205f, W * 0.13f);                  // a little smaller than it was: the world panel sits under it
+            if (menuBake != null && menuBake.IsCompleted && ev.type == EventType.Layout) FinishPlanetBake();
             int seedNow = MenuPreviewSeed();
-            if (seedNow != menuPlanetSeed && (menuPlanet == null || now - menuSeedEditedAt > 0.25f)) BuildMenuPlanet(seedNow);
+            if (menuBake == null && seedNow != menuPlanetSeed && (menuPlanet == null || now - menuSeedEditedAt > 0.25f))
+            {
+                if (menuPlanet != null) BeginStorm();                  // cloud it over now, while the new picture bakes
+                StartPlanetBake(seedNow, pr);
+            }
 
+            menuAlpha = fade * intro;
+            var tint = MenuTint;
             var back = new Color(0.04f, 0.05f, 0.08f, 1f);                                              // the loader's backdrop
             var prev = GUI.color; GUI.color = back; GUI.DrawTexture(new Rect(0, 0, W, H), Texture2D.whiteTexture); GUI.color = prev;
             if (ev.type == EventType.Repaint) DrawStarfield(W, H, u, now, 1f);
 
+            float x = Mathf.Max(48f * u, W * 0.08f) - (1f - intro) * 30f * u, w = Mathf.Min(470f * u, W * 0.42f);
+            float y = H * 0.5f - 300f * u;
+            float fh = 56f * u;
+            float fieldY = y + 100f * u + 30f * u + 52f * u + 28f * u;
+            var field = new Rect(x, fieldY, w - fh - 12f * u, fh);
+            var dieR = new Rect(x + w - fh, fieldY, fh, fh);
+
             // the ringed planet, right of centre, bobbing gently
-            float pr = Mathf.Min(H * 0.25f, W * 0.15f);
-            float pcx = W * 0.67f, pcy = H * 0.5f + Mathf.Sin(now * 0.35f) * 5f * u + (1f - intro) * 40f * u;
+            float panelH = WorldPanelHeight(u);
+            float pcx = W * 0.67f, pcy = Mathf.Min(H * 0.5f, H - panelH - 40f * u - pr * 1.34f - 80f * u) + Mathf.Sin(now * 0.35f) * 5f * u + (1f - intro) * 40f * u;
             if (ev.type == EventType.Repaint)
             {
-                GUI.color = new Color(1, 1, 1, fade * intro);
                 float re = RingExtent * pr, pe = PlanetExtent * pr;
+                GUI.color = new Color(1, 1, 1, menuAlpha);
                 if (menuRingBack != null) GUI.DrawTexture(new Rect(pcx - re, pcy - re, 2 * re, 2 * re), menuRingBack);
-                if (menuPlanet != null) GUI.DrawTexture(new Rect(pcx - pe, pcy - pe, 2 * pe, 2 * pe), menuPlanet);
+                if (menuPlanet != null)
+                {
+                    GUI.color = new Color(1, 1, 1, menuAlpha * Mathf.SmoothStep(0f, 1f, (now - menuPlanetShownAt) / 0.5f));
+                    GUI.DrawTexture(new Rect(pcx - pe, pcy - pe, 2 * pe, 2 * pe), menuPlanet);
+                    GUI.color = new Color(1, 1, 1, menuAlpha);
+                }
+                DrawStorm(new Rect(pcx - pe, pcy - pe, 2 * pe, 2 * pe));
                 if (menuRingFront != null) GUI.DrawTexture(new Rect(pcx - re, pcy - re, 2 * re, 2 * re), menuRingFront);
                 GUI.color = prev;
             }
 
-            // the panel: title, seed, kind, begin
-            GUI.color = new Color(1, 1, 1, fade * intro);
-            float x = Mathf.Max(48f * u, W * 0.08f) - (1f - intro) * 30f * u, w = Mathf.Min(470f * u, W * 0.42f);
-            float y = H * 0.5f - (startAsCreature ? 380f : 250f) * u;
-            GUI.Label(new Rect(x - 4 * u, y, W, 96 * u), menuTitle, mTitle);
-            y += 96 * u;
-            GUI.Label(new Rect(x, y, w, 30 * u), "Every world grows from a seed", mSub);
-            y += 62 * u;
+            // the world's name under it, arriving with the new planet
+            float nameA = !Storming ? 1f : !menuSwapped ? 1f - Mathf.SmoothStep(0f, 1f, StormT / 0.3f) : Mathf.SmoothStep(0f, 1f, (StormT - 0.55f) / 0.35f);
+            GUI.color = new Color(1, 1, 1, menuAlpha * nameA);
+            float ny = pcy + pr * 1.34f;
+            GUI.Label(new Rect(pcx - 300f * u, ny, 600f * u, 40f * u), menuPlanetName, mWorld);
+            GUI.Label(new Rect(pcx - 300f * u, ny + 40f * u, 600f * u, 22f * u), $"seed {menuPlanetSeed}", mHintC);
 
-            GUI.Label(new Rect(x, y, w, 20 * u), "WORLD SEED", mLabel);
-            y += 28 * u;
-            float bw = 120f * u, fh = 56f * u;
-            var field = new Rect(x, y, w - bw - 12 * u, fh);
-            EvoUI.Round(field, new Color(1, 1, 1, 0.07f), 14 * u);
-            EvoUI.Round(field, new Color(1, 1, 1, GUI.GetNameOfFocusedControl() == "menuSeed" ? 0.35f : 0.14f), 14 * u, 1.5f);
-            var oldCursor = GUI.skin.settings.cursorColor; GUI.skin.settings.cursorColor = EvoUI.Paper;
-            GUI.SetNextControlName("menuSeed");
-            string typed = GUI.TextField(field, menuSeedText, 24, mField);
-            GUI.skin.settings.cursorColor = oldCursor;
+            // under it, the world: the star and the air (and the leaf colour that light favours)
+            GUI.color = new Color(1, 1, 1, menuAlpha);
+            float pw = Mathf.Min(560f * u, W * 0.4f);
+            WorldPanel(new Rect(pcx - pw * 0.5f, ny + 80f * u - Mathf.Sin(now * 0.35f) * 5f * u, pw, panelH), tint, u);
+
+            // the panel: title, seed, kind, hatch
+            GUI.color = new Color(1, 1, 1, menuAlpha);
+            var tr = new Rect(x - 4 * u, y, W, 100 * u);
+            GUI.Label(new Rect(tr.x, tr.y + 6f * u, tr.width, tr.height), menuTitle.ToUpperInvariant(), mTitleShadow);
+            GUI.Label(tr, menuTitle.ToUpperInvariant(), mTitle);
+            y += 100 * u;
+            GUI.Label(new Rect(x, y, w, 30 * u), "Grow a world. Carry a bloodline through it.", mSub);
+            y += 30 * u + 52 * u;
+
+            GUI.Label(new Rect(x, y, w, 20 * u), "SEED", mLabel);
+            y = fieldY;
+            bool focused = GUI.GetNameOfFocusedControl() == "menuSeed";
+            if (focused) Glass(field, 14 * u, tint, 0.8f, u);           // the glow round it while typing
+            string typed = EvoUI.TextInput("menuSeed", field, menuSeedText, 24, "any word or number", style: mField, radius: 14 * u, alpha: menuAlpha);
             if (typed != menuSeedText) { menuSeedText = typed.Replace("\n", "").Replace("\r", ""); menuSeedEditedAt = now; }
-            if (MenuButton(new Rect(x + w - bw, y, bw, fh), "Random", new Color(1, 1, 1, 0.1f), EvoUI.Paper, u))
+            if (DieButton(dieR, tint, u))
             {
                 menuSeedText = Random.Range(1, 1000000).ToString(); menuSeedEditedAt = now - 1f;
                 GUI.FocusControl(null);
             }
-            y += fh + 8 * u;
-            GUI.Label(new Rect(x, y, w, 20 * u), "The same seed grows the same world. A word works too.", mHint);
+            y += fh + 10 * u;
+            GUI.Label(new Rect(x, y, w, 20 * u), "The same seed always grows the same world.", mHint);
             y += 46 * u;
 
-            if (startAsCreature)
-            {
-                GUI.Label(new Rect(x, y, w, 20 * u), "PLAY AS", mLabel);
-                y += 28 * u;
-                for (int q = 0; q < 3; q++)
-                {
-                    var kind = (PlayerKind)q;
-                    var r = new Rect(x, y, w, 76 * u);
-                    if (KindCard(r, kind, creatureKind == kind, u)) { creatureKind = kind; GUI.FocusControl(null); }
-                    y += 76 * u + 10 * u;
-                }
-                y += 22 * u;
-            }
-            else
-            {
-                GUI.Label(new Rect(x, y, w, 40 * u), "Start As Creature is off: you'll watch the world from above.", mHint);
-                y += 50 * u;
-            }
+            // what you start as: the classic kinds, a founding species, one of your animals or a marketplace creature
+            GUI.Label(new Rect(x, y, w, 20 * u), startAsCreature ? "HATCH AS" : "STARTING SPECIES", mLabel);
+            y += 28 * u;
+            MenuSpeciesCard(new Rect(x, y, w, 84 * u), tint, u);
+            y += 84 * u + 10 * u;
+            GUI.Label(new Rect(x, y, w, 20 * u), startAsCreature ? "Pick from the founders, your saved animals or the marketplace." : "You'll watch this world from above.", mHint);
+            y += 46 * u;
 
-            if (MenuButton(new Rect(x, y, 240 * u, 62 * u), startAsCreature ? "Begin" : "Watch", EvoUI.Teal, EvoUI.Ink, u, true)) BeginFromMenu();
-            GUI.Label(new Rect(x + 260 * u, y, w, 62 * u), "or press Enter", mHint);
+            if (GlassIconButton(new Rect(x, y, 240 * u, 62 * u), MenuIcons.Egg, startAsCreature ? "Hatch" : "Watch", EvoUI.Teal, u, true, 26)) BeginFromMenu();
 
 #if !UNITY_EDITOR
-            if (MenuButton(new Rect(W - 130 * u, 28 * u, 100 * u, 44 * u), "Quit", new Color(1, 1, 1, 0.08f), EvoUI.Paper, u)) Application.Quit();
-            if (MenuButton(new Rect(W - 300 * u, 28 * u, 160 * u, 44 * u), EvoDisplay.Fullscreen ? "Windowed" : "Fullscreen", new Color(1, 1, 1, 0.08f), EvoUI.Paper, u)) EvoDisplay.Toggle();
-            GUI.Label(new Rect(W - 300 * u, 74 * u, 160 * u, 24 * u), "F11", mHint);
+            if (GlassIconButton(new Rect(W - 76 * u, 28 * u, 48 * u, 48 * u), MenuIcons.Power, "", tint, u)) Application.Quit();
+            if (GlassIconButton(new Rect(W - 140 * u, 28 * u, 48 * u, 48 * u), EvoDisplay.Fullscreen ? MenuIcons.Shrink : MenuIcons.Expand, "", tint, u)) EvoDisplay.Toggle();
+            GUI.Label(new Rect(W - 140 * u, 80 * u, 48 * u, 20 * u), "F11", mHintC);
 #endif
+            MenuAccountChip(W, tint, u);
+            if (!string.IsNullOrEmpty(Application.version))
+                GUI.Label(new Rect(W - 330 * u, H - 44 * u, 300 * u, 20 * u), "v" + Application.version, mVersion);
             GUI.color = prev;
+            MenuOnlineDraw();                      // the account and library dialogs, over everything
         }
 
         int MenuPreviewSeed()
@@ -252,59 +281,20 @@ namespace EvolutionReplay
                                                padding = new RectOffset(0, 0, 0, 0), margin = new RectOffset(0, 0, 0, 0),
                                                normal = { textColor = c }, hover = { textColor = c } };
             var dim = new Color(EvoUI.Paper.r, EvoUI.Paper.g, EvoUI.Paper.b, 0.62f);
-            mTitle = S(84, FontStyle.Bold, EvoUI.Paper);
+            mTitle = S(92, FontStyle.Bold, EvoUI.Paper);
+            mTitleShadow = S(92, FontStyle.Bold, Color.Lerp(EvoUI.Teal, EvoUI.Ink, 0.55f));      // the cover's teal drop shadow
             mSub = S(22, FontStyle.Normal, dim);
             mLabel = S(14, FontStyle.Bold, new Color(EvoPalette.Get(42).r, EvoPalette.Get(42).g, EvoPalette.Get(42).b, 0.85f));
             mHint = S(15, FontStyle.Normal, new Color(1, 1, 1, 0.42f));
             mHint.wordWrap = true;
+            mHintC = S(15, FontStyle.Normal, new Color(1, 1, 1, 0.42f), TextAnchor.MiddleCenter);
+            mVersion = S(13, FontStyle.Normal, new Color(1, 1, 1, 0.28f), TextAnchor.MiddleRight);
+            mPlaceholder = S(22, FontStyle.Normal, new Color(EvoUI.Ink.r, EvoUI.Ink.g, EvoUI.Ink.b, 0.38f));
+            mWorld = S(30, FontStyle.Bold, EvoUI.Paper, TextAnchor.MiddleCenter);
             mKindName = S(23, FontStyle.Bold, EvoUI.Paper);
             mKindDesc = S(15, FontStyle.Normal, dim);
             mButton = S(22, FontStyle.Bold, EvoUI.Ink, TextAnchor.MiddleCenter);
-            mField = new GUIStyle(GUI.skin.textField)
-            {
-                font = font, fontSize = Mathf.RoundToInt(28 * u), alignment = TextAnchor.MiddleLeft,
-                padding = new RectOffset(Mathf.RoundToInt(20 * u), Mathf.RoundToInt(16 * u), 0, 0), border = new RectOffset(0, 0, 0, 0)
-            };
-            foreach (var st in new[] { mField.normal, mField.hover, mField.focused, mField.active, mField.onNormal, mField.onFocused })
-            { st.background = null; st.textColor = EvoUI.Paper; }
-        }
-
-        bool MenuButton(Rect r, string text, Color fill, Color ink, float u, bool big = false)
-        {
-            var mouse = Event.current.mousePosition;
-            bool hover = r.Contains(mouse) && menuClosingAt < 0f;
-            var c = hover ? Color.Lerp(fill, Color.white, fill.a < 0.5f ? 0.08f : 0.18f) : fill;
-            if (hover && fill.a < 0.5f) c.a += 0.08f;
-            if (big && Event.current.type == EventType.Repaint)
-            {   // a soft glow under the main button
-                for (int i = 1; i <= 4; i++)
-                {
-                    float s = i * 4f * u;
-                    EvoUI.Round(new Rect(r.x - s, r.y - s + 3 * u, r.width + 2 * s, r.height + 2 * s), new Color(fill.r, fill.g, fill.b, (hover ? 0.07f : 0.045f)), r.height * 0.5f + s);
-                }
-            }
-            EvoUI.Round(r, c, r.height * 0.5f);
-            var st = new GUIStyle(mButton) { fontSize = Mathf.RoundToInt((big ? 24 : 18) * u), normal = { textColor = ink } };
-            GUI.Label(r, text, st);
-            return GUI.Button(r, GUIContent.none, GUIStyle.none) && menuClosingAt < 0f;
-        }
-
-        bool KindCard(Rect r, PlayerKind kind, bool on, float u)
-        {
-            bool hover = r.Contains(Event.current.mousePosition) && menuClosingAt < 0f;
-            var kc = KindColour(kind);
-            EvoUI.Round(r, new Color(1, 1, 1, on ? 0.12f : hover ? 0.075f : 0.04f), 16 * u);
-            if (on) EvoUI.Round(r, new Color(kc.r, kc.g, kc.b, 0.95f), 16 * u, 2f * u);
-            // the kind's colour, as a small planet of its own
-            float d = 34 * u;
-            var dot = new Rect(r.x + 22 * u, r.center.y - d * 0.5f, d, d);
-            if (on) EvoUI.Round(new Rect(dot.x - 6 * u, dot.y - 6 * u, d + 12 * u, d + 12 * u), new Color(kc.r, kc.g, kc.b, 0.22f), d);
-            EvoUI.Round(dot, kc, d * 0.5f);
-            EvoUI.Round(new Rect(dot.x + d * 0.2f, dot.y + d * 0.16f, d * 0.32f, d * 0.26f), new Color(1, 1, 1, 0.35f), d * 0.2f);
-            float tx = dot.xMax + 20 * u;
-            GUI.Label(new Rect(tx, r.y + 12 * u, r.width - (tx - r.x), 30 * u), KindName(kind), mKindName);
-            GUI.Label(new Rect(tx, r.y + 42 * u, r.width - (tx - r.x) - 10 * u, 22 * u), KindBlurb(kind), mKindDesc);
-            return GUI.Button(r, GUIContent.none, GUIStyle.none) && menuClosingAt < 0f;
+            mField = EvoUI.FieldStyle(Mathf.RoundToInt(28 * u), false, font, Mathf.RoundToInt(20 * u));   // a light field, ink text (EvoUI.TextInput draws the box)
         }
 
         // ------------------------------------------------------------ the starfield (the menu and the loader)
@@ -334,7 +324,7 @@ namespace EvolutionReplay
             LoaderMat();
             GL.PushMatrix();
             loaderMat.SetPass(0);
-            GL.LoadPixelMatrix(0, Screen.width, Screen.height, 0);
+            GL.LoadPixelMatrix(0, W, H, 0);
             GL.Begin(GL.QUADS);
             for (int i = 0; i < menuStars.Length; i++)
             {
@@ -405,11 +395,19 @@ namespace EvolutionReplay
         void BuildMenuRing()
         {
             if (menuRingBack != null) return;
-            const int N = 1024, SS = 2;
+            // about screen size (the planet's radius as MenuGUI sizes it), rows in parallel
+            BakeMenuRing(Mathf.Min(Screen.height * 0.25f, Screen.width * 0.15f), out menuRingBack, out menuRingFront);
+        }
+
+        static void BakeMenuRing(float pr, out Texture2D ringBack, out Texture2D ringFront)
+        {
+            int N = Mathf.Clamp(Mathf.CeilToInt(2f * RingExtent * pr / 64f) * 64, 1024, 3072);
+            const int SS = 2;
             var n = RingNormal; var L = MenuSun;
             Color inner = EvoPalette.Get(63), outer = EvoPalette.Get(52);
             var back = new Color32[N * N]; var front = new Color32[N * N];
-            for (int py = 0; py < N; py++)
+            System.Threading.Tasks.Parallel.For(0, N, py =>
+            {
                 for (int px = 0; px < N; px++)
                 {
                     float fr = 0, fg = 0, fb = 0, fa = 0, br = 0, bg = 0, bb = 0, ba = 0;
@@ -433,8 +431,9 @@ namespace EvolutionReplay
                     front[i] = fa > 0 ? new Color(fr / fa, fg / fa, fb / fa, fa * k) : new Color(0, 0, 0, 0);
                     back[i] = ba > 0 ? new Color(br / ba, bg / ba, bb / ba, ba * k) : new Color(0, 0, 0, 0);
                 }
-            menuRingBack = MenuTex(N, back, "Menu ring (back)");
-            menuRingFront = MenuTex(N, front, "Menu ring (front)");
+            });
+            ringBack = MenuTex(N, back, "Menu ring (back)");
+            ringFront = MenuTex(N, front, "Menu ring (front)");
         }
 
         static Texture2D MenuTex(int n, Color32[] px, string name)
@@ -444,12 +443,52 @@ namespace EvolutionReplay
             return t;
         }
 
-        /// <summary>A world for this seed, as seen from space: seas, land and ice, clouds, an atmosphere, the ring's shadow on it.
-        /// A picture only (the real ground is the sim's), but each seed gets its own.</summary>
-        void BuildMenuPlanet(int seed)
+        // The planet picture is baked off the main thread (rows in parallel) at about the size it shows on screen, so a
+        // reroll never stalls the menu: the storm covers the globe until the new picture is in.
+        sealed class PlanetBake { public int seed, n; public string typed; public Color32[] px; public Color avg; }
+        System.Threading.Tasks.Task<PlanetBake> menuBake;
+        int menuBakeSeed;
+
+        struct PlanetColours { public Color deep, shallow, coast, low, high, dry, ice, air, night, dusk; }
+
+        void StartPlanetBake(int seed, float pr)
         {
-            menuPlanetSeed = seed;
-            const int N = 512;
+            int n = PlanetBakeSize(pr);
+            var pal = MenuPlanetColours();
+            string typed = menuSeedText;
+            menuBakeSeed = seed;
+            menuBake = System.Threading.Tasks.Task.Run(() =>
+            {
+                var b = new PlanetBake { seed = seed, n = n, typed = typed };
+                b.px = BakePlanet(seed, n, pal, out b.avg);
+                return b;
+            });
+        }
+
+        static int PlanetBakeSize(float pr) => Mathf.Clamp(Mathf.CeilToInt(2f * PlanetExtent * pr * 1.25f / 64f) * 64, 512, 2048);
+
+        static PlanetColours MenuPlanetColours() => new PlanetColours
+        {
+            deep = EvoPalette.Get(39), shallow = EvoPalette.Get(40), coast = EvoPalette.Get(41), low = EvoPalette.Get(30),
+            high = EvoPalette.Get(36), dry = EvoPalette.Get(26), ice = EvoPalette.Get(8), air = EvoPalette.Get(48),
+            night = EvoPalette.Get(44), dusk = EvoPalette.Get(62)
+        };
+
+        /// <summary>The bake is done: to the screen (or to the storm, to swap in under cover).</summary>
+        void FinishPlanetBake()
+        {
+            var task = menuBake; menuBake = null;
+            if (task.IsFaulted) { Debug.LogException(task.Exception); menuPlanetSeed = menuBakeSeed; return; }      // don't retry it every frame
+            var b = task.Result;
+            menuPlanetSeed = b.seed;
+            PlanetReady(MenuTex(b.n, b.px, "Menu planet"), TintFrom(b.avg), WorldName(b.typed, b.seed));
+        }
+
+        /// <summary>A world for this seed, as seen from space: warped continents, seas with a sun glint, land and ice,
+        /// clouds, an atmosphere, the ring's shadow on it. A picture only (the real ground is the sim's), but each seed
+        /// gets its own. Pure maths: safe off the main thread.</summary>
+        static Color32[] BakePlanet(int seed, int N, PlanetColours P, out Color avg)
+        {
             var n = RingNormal; var L = MenuSun;
             var e1 = Vector3.Cross(n, Vector3.forward).normalized; var e2 = Vector3.Cross(e1, n);
             var rng = new System.Random(seed);
@@ -457,12 +496,13 @@ namespace EvolutionReplay
             var cloudOff = new Vector3((float)rng.NextDouble() * 100f, (float)rng.NextDouble() * 100f, (float)rng.NextDouble() * 100f);
             float landShare = 0.47f + 0.08f * (float)rng.NextDouble();                // how much is sea
             float iceLat = 0.74f + 0.12f * (float)rng.NextDouble();
-            Color deep = EvoPalette.Get(39), shallow = EvoPalette.Get(40), coast = EvoPalette.Get(41), low = EvoPalette.Get(30),
-                  high = EvoPalette.Get(36), dry = EvoPalette.Get(26), ice = EvoPalette.Get(8), air = EvoPalette.Get(48), night = EvoPalette.Get(44),
-                  dusk = EvoPalette.Get(62);
             var px = new Color32[N * N];
+            var rowSum = new Color[N]; var rowCnt = new int[N];
             float pix = 2f * PlanetExtent / N;
-            for (int py = 0; py < N; py++)
+            var W1 = new Vector3(13.1f, 0f, 0f); var W2 = new Vector3(0f, 27.3f, 0f); var W3 = new Vector3(0f, 0f, 41.7f);
+            System.Threading.Tasks.Parallel.For(0, N, py =>
+            {
+                Color sum = Color.clear; int cnt = 0;
                 for (int pxx = 0; pxx < N; pxx++)
                 {
                     float x = ((pxx + 0.5f) / N * 2f - 1f) * PlanetExtent, y = ((py + 0.5f) / N * 2f - 1f) * PlanetExtent;
@@ -472,28 +512,33 @@ namespace EvolutionReplay
                     float sunSide = Mathf.Clamp01(Vector2.Dot(flat, new Vector2(L.x, L.y)) * 0.8f + 0.45f);
                     float halo = d > 1f ? Mathf.Exp(-(d - 1f) * 38f) * 0.6f * sunSide : 0f;
                     float cover = Mathf.Clamp01((1f - d) / pix + 0.5f);
-                    Color c = new Color(air.r, air.g, air.b, halo);
+                    Color c = new Color(P.air.r, P.air.g, P.air.b, halo);
                     if (cover > 0f)
                     {
                         float dz = Mathf.Sqrt(Mathf.Max(0f, 1f - d * d));
                         var N3 = new Vector3(x, y, dz).normalized;
                         var q = new Vector3(Vector3.Dot(N3, e1), Vector3.Dot(N3, n), Vector3.Dot(N3, e2));
                         float lat = Mathf.Abs(q.y);
-                        float h = Fbm(q * 2.1f + off, seed, 5);
-                        float landT = (h - landShare) / 0.03f;
-                        Color sea = Color.Lerp(deep, shallow, Mathf.Clamp01(1f + (h - landShare) / 0.09f));
-                        sea = Color.Lerp(sea, coast, Mathf.Clamp01(1f + (h - landShare) / 0.025f) * 0.6f);
-                        float hill = Mathf.Clamp01((h - landShare - 0.04f) / 0.14f);
-                        Color land = Color.Lerp(low, high, hill);
-                        land = Color.Lerp(land, dry, Mathf.Clamp01(1f - lat / 0.3f) * 0.55f * Mathf.Clamp01(Fbm(q * 4f + off * 0.5f, seed + 7, 3) * 2f - 0.6f));
-                        Color surf = Color.Lerp(sea, land, Mathf.Clamp01(landT * 0.5f + 0.5f));
-                        float icy = Mathf.Clamp01((lat + (h - 0.5f) * 0.25f - iceLat) / 0.04f);
-                        surf = Color.Lerp(surf, ice, icy);
-                        // clouds: soft streaks along the latitudes
-                        var cq = new Vector3(q.x * 1.6f, q.y * 4.5f, q.z * 1.6f) + cloudOff;
-                        float cl = Mathf.Clamp01((Fbm(cq, seed + 31, 4) - 0.52f) / 0.16f) * 0.85f;
-                        surf = Color.Lerp(surf, Color.white, cl);
-                        // light: soft wrap, a warm terminator, a dim blue night side, the ring's shadow
+                        // continents: the noise read through a warp of itself, so coasts curl and break into islands
+                        var bp = q * 2.1f + off;
+                        var warp = new Vector3(Fbm(bp * 0.7f + W1, seed + 3, 3), Fbm(bp * 0.7f + W2, seed + 5, 3), Fbm(bp * 0.7f + W3, seed + 9, 3)) - new Vector3(0.5f, 0.5f, 0.5f);
+                        float h = Fbm(bp + warp * 1.6f, seed, 8);
+                        float landT = (h - landShare) / 0.012f;
+                        float depth = Mathf.Clamp01(-(h - landShare) / 0.12f);
+                        Color sea = Color.Lerp(P.shallow, P.deep, Mathf.SmoothStep(0f, 1f, depth));
+                        sea = Color.Lerp(sea, P.coast, Mathf.Clamp01(1f - depth / 0.18f) * 0.65f);
+                        float hill = Mathf.Clamp01((h - landShare - 0.02f) / 0.16f);
+                        float wet = Fbm(q * 5f + off * 0.5f, seed + 7, 5);
+                        Color land = Color.Lerp(P.low, P.high, Mathf.SmoothStep(0f, 1f, hill));
+                        land = Color.Lerp(land, P.dry, Mathf.Clamp01(1.1f - lat / 0.35f) * 0.6f * Mathf.Clamp01(wet * 2.4f - 0.85f));
+                        land *= 0.9f + 0.22f * Fbm(q * 22f + off, seed + 13, 3);              // fine relief, so land isn't flat paint
+                        float isLand = Mathf.Clamp01(landT * 0.5f + 0.5f);
+                        Color surf = Color.Lerp(sea, land, isLand);
+                        float icy = Mathf.Clamp01((lat + (h - 0.5f) * 0.3f + (wet - 0.5f) * 0.08f - iceLat) / 0.03f);
+                        surf = Color.Lerp(surf, P.ice, icy);
+                        const float cl = 0f;                                  // the clouds are their own drifting layer (MenuStorm)
+                        if (cover >= 1f) { sum += surf; cnt++; }
+                        // light: soft wrap, a warm terminator, a dim blue night side, the ring's shadow, the sun on open sea
                         float ndl = Vector3.Dot(N3, L);
                         float lit = Mathf.Clamp01(ndl * 0.9f + 0.1f);
                         float ln = Vector3.Dot(L, n);
@@ -503,18 +548,25 @@ namespace EvolutionReplay
                             if (t > 0f) lit *= 1f - 0.6f * RingDensity((N3 + t * L).magnitude);
                         }
                         Color col = surf * (0.12f + 0.98f * lit);
-                        col = Color.Lerp(col, night * 0.6f + surf * 0.1f, Mathf.Clamp01(-ndl * 2.5f) * 0.6f);
-                        col += dusk * (Mathf.Exp(-ndl * ndl * 40f) * 0.18f);
+                        var R = 2f * ndl * N3 - L;
+                        float glint = Mathf.Pow(Mathf.Max(0f, R.z), 48f) * 0.4f * (1f - isLand) * (1f - icy) * (1f - cl) * lit;
+                        col += new Color(1f, 0.95f, 0.85f) * glint;
+                        col = Color.Lerp(col, P.night * 0.6f + surf * 0.1f, Mathf.Clamp01(-ndl * 2.5f) * 0.6f);
+                        col += P.dusk * (Mathf.Exp(-ndl * ndl * 40f) * 0.18f);
                         float rim = Mathf.Pow(1f - dz, 2.5f);
-                        col = Color.Lerp(col, air, rim * 0.7f * Mathf.Clamp01(ndl + 0.35f));
+                        col = Color.Lerp(col, P.air, rim * 0.7f * Mathf.Clamp01(ndl + 0.35f));
                         col.a = 1f;
                         c = Color.Lerp(c, col, cover);
                         c.a = Mathf.Max(halo, cover);
                     }
                     px[py * N + pxx] = c;
                 }
-            DestroyTex(ref menuPlanet);
-            menuPlanet = MenuTex(N, px, "Menu planet");
+                rowSum[py] = sum; rowCnt[py] = cnt;
+            });
+            Color all = Color.clear; int count = 0;
+            for (int i = 0; i < N; i++) { all += rowSum[i]; count += rowCnt[i]; }
+            avg = count > 0 ? all / count : P.coast;
+            return px;
         }
 
         // value noise in 3D (seeded), summed in octaves: 0..1

@@ -7,7 +7,9 @@ namespace EvolutionReplay
     /// attacks of three kinds, one after another, with a beat of circling and snarling between:
     ///   a pounce: it crouches and coils, springs off its feet, bites and snaps shut, shakes its head with the grip, recoils;
     ///   a rear and slam (four legs): up on its hind legs roaring with its arms up, then down hard with a swipe;
-    ///   a grip and thrash: it darts in, clamps on and wrenches side to side, pulling back.
+    ///   a grip and thrash: it darts in, clamps on and wrenches side to side, pulling back;
+    ///   a club blow (only the player, holding a stick or rock: EvoPossession.Hands): it rears back with the thing raised
+    ///   overhead, then lunges and brings it down hard (a rock pounds, with a second smaller blow).
     /// Its tail lashes, its hackles are up. Every blow that lands knocks the animal it's fighting back and twists it away
     /// (its head whips round, it yelps), with a burst at the hit; it cowers between blows. Dust kicks up where they
     /// spring, land and slam.
@@ -21,13 +23,22 @@ namespace EvolutionReplay
         /// <summary>Checks: this animal is drawn biting (fighting its nearest neighbour) whatever the sim says (-1 = none).</summary>
         [System.NonSerialized] public int forceBiteId = -1;
 
-        const int FightPounce = 0, FightRear = 1, FightThrash = 2;
+        const int FightPounce = 0, FightRear = 1, FightThrash = 2, FightClub = 3;
 
         /// <summary>A blow landed this frame on an animal (by id), taken by it when it is next drawn.</summary>
         struct Hit { public Vector3 dir; public float k; }
         readonly Dictionary<int, Hit> hits = new Dictionary<int, Hit>();
 
         /// <summary>Checks: where an animal stands (drawn) and what it's going for (its target), if it has one.</summary>
+        /// <summary>Where an animal's body was last drawn (world, before the display curve), if it has been.</summary>
+        public bool DrawnAt(int id, out Vector3 at)
+        {
+            at = Vector3.zero;
+            if (!poses.TryGetValue(id, out var p)) return false;
+            at = p.drawn.GetColumn(3);
+            return at != Vector3.zero;
+        }
+
         public bool FightInfo(int id, out Vector3 at, out Vector3 tgt)
         {
             at = tgt = Vector3.zero;
@@ -70,15 +81,18 @@ namespace EvolutionReplay
             pose.fightW = Mathf.MoveTowards(pose.fightW, fighting ? 1f : 0f, dt * 4f);
             pose.fightFwd = pose.fightSide = pose.fightLift = pose.fightHop = pose.fightPitch = pose.fightRoll = pose.fightTilt = 0f;
             pose.fightStrike = pose.fightShake = pose.fightJaw = pose.fightBendA = pose.fightBendV = 0f;
-            pose.swipeRaise = pose.swipeSlash = 0f;
-            if (pose.fightW <= 0f) { pose.fightDur = 0f; return; }
+            pose.swipeRaise = pose.swipeSlash = pose.clubRaise = pose.clubSwing = 0f;
+            if (pose.fightW <= 0f) { pose.fightDur = 0f; ThrowPose(a, pose, S); return; }
 
             int pairs = a.species < speciesPairs.Length ? speciesPairs[a.species] : 0;
             if (fighting && (pose.fightDur <= 0f || pose.fightT >= pose.fightDur))
             {   // the next attack
                 float r = Rnd(pose);
-                pose.fightKind = pairs >= 2 && r < 0.3f ? FightRear : r < 0.62f ? FightPounce : FightThrash;
-                float act = pose.fightKind == FightRear ? 1.05f : pose.fightKind == FightThrash ? 1.2f : 0.95f;
+                bool armed = a.id == heldId && heldItem.Valid && heldChain >= 0;   // the player, with a stick or rock in hand
+                pose.fightKind = armed && r < 0.8f ? FightClub
+                               : pairs >= 2 && r < 0.3f ? FightRear : r < 0.62f ? FightPounce : FightThrash;
+                float act = pose.fightKind == FightRear ? 1.05f : pose.fightKind == FightThrash ? 1.2f
+                          : pose.fightKind == FightClub ? (heldItem.IsRock ? 1.1f : 0.9f) : 0.95f;
                 pose.fightDur = act + 0.2f + Rnd(pose) * 0.7f;            // then a beat of circling
                 pose.fightT = 0f;
                 pose.fightSideK = Rnd(pose) < 0.5f ? -1f : 1f;
@@ -142,6 +156,32 @@ namespace EvolutionReplay
                     circle = 1f - Trap(t, 0f, 0.1f, 0.9f, 1.05f);
                     break;
                 }
+                case FightClub:
+                {   // wound back overhead (rearing a little), then a lunge and a chop down; a rock pounds twice
+                    bool rock = heldItem.IsRock;
+                    float wind = Trap(t, 0f, 0.32f, 0.42f, 0.48f);
+                    float chop = Trap(t, 0.42f, 0.5f, 0.6f, 0.82f);
+                    pose.clubRaise = wind;
+                    pose.clubSwing = chop;
+                    if (rock)
+                    {   // a second, smaller pound
+                        float w2 = Trap(t, 0.62f, 0.72f, 0.74f, 0.78f), c2 = Trap(t, 0.76f, 0.8f, 0.86f, 1.05f);
+                        pose.clubRaise = Mathf.Max(pose.clubRaise, 0.6f * w2);
+                        pose.clubSwing = Mathf.Max(pose.clubSwing * (1f - w2), 0.8f * c2);
+                    }
+                    pose.fightTilt = 14f * wind - 8f * chop;                 // leaning back, then over into the blow
+                    pose.fightFwd = -0.06f * S * wind + 0.3f * S * chop;
+                    pose.fightLift = -0.04f * S * chop;
+                    pose.fightPitch = -6f * chop;
+                    pose.fightRoll = 4f * pose.fightSideK * wind;
+                    pose.fightBendV = -0.04f * wind + 0.03f * chop;
+                    pose.fightJaw = 30f * Trap(t, 0.1f, 0.3f, 0.45f, 0.55f) + 14f * chop;   // a roar on the wind-up
+                    pose.fightStrike = chop;
+                    if (Crossed(0.5f)) { Strike(rock ? 1.5f : 1.25f); Dust(rock ? 0.55f : 0.4f); }
+                    if (rock && Crossed(0.8f)) { Strike(0.8f); Dust(0.4f); }
+                    circle = 1f - Trap(t, 0f, 0.1f, rock ? 0.95f : 0.8f, rock ? 1.1f : 0.9f);
+                    break;
+                }
                 default:   // grip and thrash
                 {
                     float dart = Trap(t, 0f, 0.18f, 0.95f, 1.15f);
@@ -170,7 +210,26 @@ namespace EvolutionReplay
             pose.fightFwd *= k; pose.fightSide *= k; pose.fightLift *= k; pose.fightHop *= k; pose.fightPitch *= k;
             pose.fightRoll *= k; pose.fightTilt *= k; pose.fightShake *= k; pose.fightJaw *= pose.fightW;
             pose.fightBendA *= k; pose.fightBendV *= k; pose.swipeRaise *= k; pose.swipeSlash *= k;
+            pose.clubRaise *= k; pose.clubSwing *= k;
             pose.fightStrike *= pose.fightW;
+            ThrowPose(a, pose, S);
+        }
+
+        /// <summary>The player throwing (throwId, throwT): the club blow's swing (FightClub), wound back over the shoulder
+        /// and brought through; the thing leaves the hand early in the chop (EvoPossession.ThrowRelease), and the arm
+        /// follows through. Laid over whatever else the body is doing.</summary>
+        void ThrowPose(in AnimalState a, Pose pose, float S)
+        {
+            if (a.id != throwId || throwT < 0f) return;
+            float t = throwT;
+            float wind = Trap(t, 0f, 0.3f, 0.4f, 0.5f);
+            float chop = Trap(t, 0.4f, 0.5f, 0.6f, 0.88f);
+            pose.clubRaise = Mathf.Max(pose.clubRaise, wind);
+            pose.clubSwing = Mathf.Max(pose.clubSwing, chop);
+            pose.fightTilt += 12f * wind - 6f * chop;                    // leaning back, then over into the throw
+            pose.fightFwd += -0.05f * S * wind + 0.18f * S * chop;
+            pose.fightPitch += -4f * chop;
+            pose.fightJaw = Mathf.Max(pose.fightJaw, 18f * Trap(t, 0.25f, 0.4f, 0.5f, 0.65f));   // a grunt as it goes
         }
     }
 }

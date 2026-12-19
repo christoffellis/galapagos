@@ -26,6 +26,7 @@ read better up close. The base name is the detailed mesh and `_Far` the cheap on
 | EvoFire.glb | Fire_Smoke, Fire_Ember in use (flames, lava and char are drawn by the shaders, EvoBurn.hlsl; volcanoes are shaped into the ground; Fire_Flame, Fire_Lava, Fire_Ash, Fire_Crust, Volcano_Crater are spares); each with `_Far` | flame 484 / 96, smoke 310 / 80, ember 80 / 20, lava 386 / 146, ash 442 / 90, crust 404 / 112, crater 2012 / 284 (detailed within EvoFire.closeDist, 45 m) | real size, ground at y = 0; flame ~1 m, pools ~2.4 m, crater ~6 m (x3 in game) |
 | EvoNests.glb | Nest_Den, Nest_Mound, Nest_Spawn, Nest_Cup; Egg, Spawn_Eggs (Fruit role: tinted with the parent's colour); each with `_Far` | nests <= 2800 / 500, egg 1200 / 130, spawn 800 / 160 (detailed within EvoNests.closeDist, 30 m) | real size, ground at y = 0; Egg 1 m tall (scaled in game) |
 | EvoHome.glb | Home_Bed (trampled bedding patch, ~2.4 m), Home_Stone (ring stone, ~0.45 m), Home_Standing (standing stone, ~1.1 m), Home_Cairn (stacked stones, ~0.9 m); each with `_Far` | bed 2600 / 400, stone 420 / 90, standing 800 / 160, cairn 2200 / 400 | real size, ground at y = 0; EvoNests.DrawSite lays them out by the home's or colony's stage |
+| EvoHearth.glb | Hearth_Ash, Teepee, Kindling (stage 0); Ring, Star, Woodpile (stage 1); Wall, Spit, Seat (stage 2); by diet: Quern, Slab (plant eaters), Bones, Roast, Smoker (hunters), Shells, Oven (scavengers); each with `_Far` | see BUDGET in models/evo/hearth.py | real size, ground at y = 0, fire at the origin; the hut side is -X (Blender), turned toward the home in game; EvoNests.HearthLayout ports hearth.py layout() |
 | EvoPlantMods.glb | Thorn, SeedPuff, BroadLeaf, Vine, StiltRoot, Runner (gene mods); Cactus (+ `_Far`), PricklyPad (succulent bodies) | <= 100 (Cactus 400 / 120) | origin where it attaches; leaves, roots and runners reach along the ground (the loader finds which way) |
 
 **The soft-CG ground cover (since 2026-12-08, Inspo/STYLE.md):** stones, logs, twigs, litter, flowers, moss and
@@ -37,7 +38,7 @@ In game, tussock, stubble, dune grass and frost tufts are drawn as `EvoGrassMesh
 
 To regenerate a file (from the object-gen folder), then copy it here:
 ```
-py run.py models/evo/tree_parts.py --out out/evo/glb/EvoTreeParts.glb      # nests: models/evo/nests.py -> EvoNests.glb; home: models/evo/home.py -> EvoHome.glb; fire: models/evo/fire.py -> EvoFire.glb
+py run.py models/evo/tree_parts.py --out out/evo/glb/EvoTreeParts.glb      # nests: models/evo/nests.py -> EvoNests.glb; home: models/evo/home.py -> EvoHome.glb; hearth: models/evo/hearth.py -> EvoHearth.glb; fire: models/evo/fire.py -> EvoFire.glb
 py run.py models/evo/tree_parts.py --params '{"preview": true}' --render out/evo/trees.png --views iso,front --engine eevee
 ```
 The second command renders trees assembled the way the game builds them, for checking.

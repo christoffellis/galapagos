@@ -24,7 +24,9 @@ namespace EvolutionReplay
         /// <summary>The furthest a front-heavy body rears up (radians): a two-legged animal leans like a kangaroo or a
         /// running bird, its tail as counterweight. (Allowed near upright, 1.35, a body built to walk on four stood like a
         /// meerkat with its arms out level; a slightly front-heavy lean reads far better.)</summary>
-        public static float MaxRear = 0.7f;
+        public static float MaxRear = 0.55f;
+        /// <summary>The furthest a body on two or more leg pairs pitches either way (radians, ~25 degrees).</summary>
+        public static float MaxQuad = 0.44f;
         public float neckComp = 0.85f;      // how much of the pitch the neck takes back (1: the head stays level)
         public float tailComp = 0.6f;       // how much of it the back and tail take back
         public float xNeck, xHead, xTail, xTailEnd, refY;
@@ -32,6 +34,10 @@ namespace EvolutionReplay
         /// standing hips, so the hips themselves stay where the legs hold them.</summary>
         public float archH, archA, archB;
         float3 pivot, shift;
+        /// <summary>The slope the legs give the trunk (front legs longer than the hind ones raise the shoulders, like a
+        /// giraffe's), and how far the pivot hip sits above or below its rest height on its own leg. The balance turns
+        /// from there.</summary>
+        float basePitch, pivLift;
         float lo, step;
         float2[] curve;
         const int N = 96;
@@ -82,7 +88,7 @@ namespace EvolutionReplay
 
         void Set(float p)
         {
-            pitch = p;
+            pitch = p + basePitch;
             curve ??= new float2[N + 1];
             curve[0] = new float2(lo, refY);
             for (int i = 0; i < N; i++)
@@ -91,7 +97,7 @@ namespace EvolutionReplay
                 curve[i + 1] = curve[i] + step * new float2(math.cos(a), math.sin(a));
             }
             shift = 0f;
-            shift = pivot - Raw(pivot);         // the pivot hip stays where it stands
+            shift = pivot - Raw(pivot) + new float3(0f, pivLift, 0f);   // the pivot hip stays where its leg holds it
         }
 
         // ------------------------------------------------------------ the solve
@@ -133,7 +139,15 @@ namespace EvolutionReplay
             float sLo = legs[rear].hip.x - fr, sHi = legs[front].hip.x + fr;
             if (legs[front].hip.x - legs[rear].hip.x > 0.3f * bl)
             { P.archH = arch; P.archA = legs[rear].hip.x; P.archB = legs[front].hip.x; }
-            P.pivot = legs[front].hip; P.Set(0f);
+            // the slope: each end's hips where its own legs hold them (a leg longer than the trunk's height needs raises
+            // its hip, a shorter one lowers it)
+            float LiftOf(int k) => -legs[k].footY;
+            if (front != rear && legs[front].hip.x - legs[rear].hip.x > 0.2f * bl)
+            {
+                float hf = legs[front].hip.y + LiftOf(front), hrr = legs[rear].hip.y + LiftOf(rear);
+                P.basePitch = math.clamp(math.atan2(hf - hrr, legs[front].hip.x - legs[rear].hip.x), -0.35f, 0.35f);
+            }
+            P.pivot = legs[front].hip; P.pivLift = P.basePitch != 0f ? LiftOf(front) : 0f; P.Set(0f);
             float comX = Com(P, body, legs);
             if (comX >= sLo && comX <= sHi) return P;
 
@@ -143,7 +157,7 @@ namespace EvolutionReplay
             // (its tail, its belly, or a pair of short hind legs that then plant).
             bool rearUp = comX > sHi;
             int piv = rearUp ? front : rear;
-            P.pivot = legs[piv].hip;
+            P.pivot = legs[piv].hip; P.pivLift = P.basePitch != 0f ? LiftOf(piv) : 0f;
             float target = rearUp ? sHi - 0.3f * fr : sLo + 0.3f * fr;
 
             float Bal(float t) { P.Set(t); return Com(P, body, legs) - target; }
@@ -178,6 +192,10 @@ namespace EvolutionReplay
             }
 
             float best;
+            // (a body on two or more leg pairs stays within ~25 degrees of level: steeper, it sat like a kangaroo or stood
+            // bolt upright; only a committed biped, one pair, rears further)
+            float lim = front == rear ? MaxRear : MaxQuad;
+            if (front == rear) P.neckComp = 1f;          // (a reared biped keeps its head level: the neck takes all of the pitch back)
             if (rearUp)
             {
                 best = 0f;
@@ -185,7 +203,7 @@ namespace EvolutionReplay
                 for (int q = 0; q < tails.Length; q++)
                 {
                     P.tailComp = tails[q];
-                    float t = Balance(MaxRear);
+                    float t = Balance(lim);
                     if (Clear(t)) { best = t; break; }
                     if (q == tails.Length - 1) best = Contact(t);   // can't balance without touching down: rest there
                 }
@@ -194,8 +212,10 @@ namespace EvolutionReplay
             {
                 float t = Balance(-0.45f);
                 bool ok = math.abs(Bal(t)) < 0.5f * fr && Clear(t);
-                best = ok ? t : Contact(0.9f);
+                best = ok ? t : Contact(front == rear ? 0.9f : MaxQuad);
             }
+            // (the slope from the legs' lengths adds to it: the total stays within the cap too)
+            if (front != rear) best = math.clamp(best, -MaxQuad - P.basePitch, MaxQuad - P.basePitch);
             P.Set(best);
             return P;
         }

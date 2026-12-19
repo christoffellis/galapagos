@@ -70,6 +70,7 @@ namespace EvolutionReplay
             public double started;
             public Vector4 skinStyle;
             public Vector4 spot;          // the body's spot colour (sRGB) and amount, for the per-pixel mottling
+            public float hipY;            // where the coat's regions change (CreatureBuilder.RegionSurface)
         }
 
         readonly List<Work> running = new List<Work>();
@@ -93,6 +94,14 @@ namespace EvolutionReplay
             if (!geneIndex.ContainsKey(Sim.LimbChains.NameOf(0, Sim.LimbChains.N))) raw = CreatureBuilder.WithChains(raw);   // a run from before the limb chains
             var shape = CreatureBuilder.Build(raw, seed, null, custom);
             designs[species] = shape.design;
+            RequestShape(species, lod, g, shape, cells, name);
+        }
+
+        /// <summary>Start building a creature from a shape made elsewhere (the tide pool's PondBody): the same mesher, the
+        /// same CG skin. genes is only handed back with the result.</summary>
+        public void RequestShape(int species, int lod, float[] genes, CreatureShape shape, int cells, string name)
+        {
+            var g = genes;
             // grid step from the whole creature's size, like mesh.py
             float3 cmin = new float3(1e9f), cmax = new float3(-1e9f); float rmax = 0;
             foreach (var r in shape.rows)
@@ -106,7 +115,7 @@ namespace EvolutionReplay
             var w = new Work { species = species, lod = lod, genes = g, name = name, started = Time.realtimeSinceStartupAsDouble,
                                skinStyle = new Vector4(shape.skinStyle.x, shape.skinStyle.y, shape.skinStyle.z, shape.skinStyle.w),
                                spot = new Vector4(Mathf.Pow(Mathf.Clamp01(shape.spotColour.x), 1f / 2.2f), Mathf.Pow(Mathf.Clamp01(shape.spotColour.y), 1f / 2.2f),
-                                                  Mathf.Pow(Mathf.Clamp01(shape.spotColour.z), 1f / 2.2f), shape.spotAmount) };
+                                                  Mathf.Pow(Mathf.Clamp01(shape.spotColour.z), 1f / 2.2f), shape.spotAmount), hipY = shape.hipY };
             var handles = new NativeList<JobHandle>(shape.groups.Count, Allocator.Temp);
             // neighbours to flow into: attached parts flow into the body; the body flows into its tail and trunk
             float[] bodyRows = shape.GroupRows(0);
@@ -186,7 +195,7 @@ namespace EvolutionReplay
                 {
                     P = gw.P, nPrim = np, ctx = gw.ctx, nCtx = nCtx, h = e, sc = shape.sceneScale, spotAmt = shape.spotAmount, seed = shape.noiseSeed,
                     spotCol = shape.spotColour, snapIters = 0, own = gw.outOwn.AsDeferredJobArray(),
-                    skin = shape.skin, skinUV = gw.skinUV.AsDeferredJobArray(), surfUV = gw.surfUV.AsDeferredJobArray(), pixelSpots = true, cavitySteps = cavitySteps,
+                    skin = CreatureBuilder.RegionSkin(shape.skin, gw.info.kind), skinUV = gw.skinUV.AsDeferredJobArray(), surfUV = gw.surfUV.AsDeferredJobArray(), pixelSpots = true, cavitySteps = cavitySteps,
                     joinW = gw.joinW.AsDeferredJobArray(), joinN = gw.joinN.AsDeferredJobArray(),
                     verts = gw.verts.AsDeferredJobArray(), normals = gw.normals.AsDeferredJobArray(), colours = gw.colours.AsDeferredJobArray(),
                 }.Schedule(gw.verts, 64, join);
@@ -219,12 +228,18 @@ namespace EvolutionReplay
                         m.SetNormals(gw.normals.AsArray());
                         m.SetColors(gw.colours.AsArray());
                         m.SetUVs(0, gw.skinUV.AsArray());        // skin texture mix for the shader
-                        var style = new Vector4[nv];               // and how it's worn (the whole body alike)
-                        for (int q = 0; q < nv; q++) style[q] = w.skinStyle;
+                        // how it's worn and the spot colour (sRGB) and how much, painted per pixel: by region (the pattern
+                        // on the back, a plain belly and lower legs, scales coarser on the shanks: CreatureBuilder.RegionSurface)
+                        var style = new Vector4[nv];
+                        var spot = new Vector4[nv];
+                        var vv = gw.verts.AsArray(); var nn = gw.normals.AsArray();
+                        for (int q = 0; q < nv; q++)
+                        {
+                            style[q] = w.skinStyle; spot[q] = w.spot;
+                            CreatureBuilder.RegionSurface(gw.info.kind, vv[q], nn[q], w.hipY, ref style[q], ref spot[q]);
+                        }
                         m.SetUVs(1, style);
                         m.SetUVs(2, gw.surfUV.AsArray());        // cavity, spec, pattern (the CG skin)
-                        var spot = new Vector4[nv];                // the spot colour (sRGB) and how much: painted per pixel
-                        for (int q = 0; q < nv; q++) spot[q] = w.spot;
                         m.SetUVs(3, spot);
                         m.SetIndices(gw.tris.AsArray(), MeshTopology.Triangles, 0);
                         m.RecalculateBounds();

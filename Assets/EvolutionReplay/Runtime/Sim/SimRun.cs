@@ -26,7 +26,7 @@ namespace EvolutionReplay.Sim
         // can differ only by chance (comparisons without the planet-to-planet spread)
         public int lifeSeed;
         public int ticks = 60000;
-        public int start = 2500;                  // starting animals
+        public int start = 1000;                  // starting animals
         public double scavengers = 0.04;          // share of the starting animals that are scavengers (FoundScavenger)
         public double swimmers = 0.05;            // share that are water dwellers (FoundSwimmer), started in open water
         public double predators = 0.07;           // share of the starting animals that are hunters (0 = plant eaters only).
@@ -52,6 +52,8 @@ namespace EvolutionReplay.Sim
         public bool parallelInteract = true;
         public int mateEvery;
         public bool founderBase = true;               // start grazers and hunters from the evolved templates in FounderBase.cs
+        public bool founderSpecies = true;            // ... as the six founding species (FounderSpecies.cs): each pocket one of them
+        public CustomFounder custom;                  // live play: the player's starting species, in place of one founding pocket (SimRun.Custom)
         public bool nbrSense = true, alignConfuse = true;
         public bool halfSense = true;                 // look around every other tick (SimKernel.halfSense)
         public bool waterAhead = true;                // work out the water epoch ahead on a worker (same result; off = all at the epoch)   // neighbour-sense inputs and confusion by kin running beside the prey (SimKernel)
@@ -75,7 +77,9 @@ namespace EvolutionReplay.Sim
         public double shapeWidth0 = 2.0;          // founders' shape_width: how much unlikeness of build they put up with in a mate
         public bool mating = true;                    // breeders look for a look-alike mate near them (genes and brain units from both); alone after a wait
         public bool siteFidelity = true;          // with no clutch, the own-nest inputs point to where it last nested (or was born): an evolved pull home
-        public double homeRange = 45.0;           // past this from its site an animal is turned back (0 = roam free): isolation by distance
+        public double homeRange = 25.0;           // past this from its site an animal is turned back (0 = roam free): isolation by distance
+        public bool foundPockets = true;          // founders start in pockets of 5-10 of a kind on food patches (false: spread evenly)
+        public double mateSite = 30.0;            // mates' sites must be this close (0 = off): local mating, for isolation by distance
         public bool scavenge = true;                  // carcasses rot (rotten meat poisons all but the toxin tolerant: poison_skin); antennae smell carcasses far
         // the ethogram (SimRun.Ethogram): every N ticks write each animal's senses and choices to ethogram.bin (0 = off)
         public int ethogramEvery;
@@ -103,6 +107,14 @@ namespace EvolutionReplay.Sim
         // bushes, nut trees, thorn scrub, island plants or kelp); seeds take their parent's kind, so none come back.
         // Needs lTrees.
         public bool onlyTrees = true;
+        // food niches (SimKernel.FoodEff, -simNiches): what a plant's fruit takes to eat matters more. Reaching too high for
+        // low fruit costs more and less windfall drops; thorny plants (thorn scrub founds on dry ground) are richer but
+        // need a shell or a trunk; woody (hard) fruit is richer but needs grip, horns or blunt tips to crack. Thorns also
+        // spare a plant browsers' damage. So different bodies do best on different plants.
+        public bool niches;
+        // trees' pipe model share (TreeModel.pipeArea) for tests (-simPipeArea); below 0 the model's own (1/3). A run made
+        // with another value regrows its trees slightly differently in the viewer, which always uses the model's own
+        public double pipeArea = -1;
         // fire (SimRun.Fire.cs): wildfires lightning starts (a strike tries every fireEvery ticks on average; it takes in
         // dry weather where there is enough to burn) and volcanoes on the highest peaks, each erupting about every
         // eruptEvery ticks. Animals sense it (inputs 53, 54) and it hurts them, burns plants and nests.
@@ -110,6 +122,15 @@ namespace EvolutionReplay.Sim
         public double fireEvery = 1500;
         public int volcanoes = 3;
         public double eruptEvery = 9000;
+        // the star and the air (LeafLight, set on the main menu): the light at the ground decides which leaf colour
+        // grows best. leafLight is how much: a plant at the worst hue grows (1 - leafLight) as fast as one at the best
+        // (0 = leaf colour is neutral, as before). leafFounders: founding plants start near the best hue for their
+        // latitude (each kind keeps its own shade), as if they had long lived under this star.
+        public StarType star = StarType.G;
+        public double n2 = 0.78, o2 = 0.21, co2 = 4.2e-4, ch4 = 1.9e-6;      // partial pressures, bar
+        public double leafLight = 0.3;
+        public bool leafFounders = true;
+        public Atmosphere Air => new Atmosphere { n2 = n2, o2 = o2, co2 = co2, ch4 = ch4 };
     }
 
     /// <summary>What the sim added since a viewer last looked (live play). Everything is already in the replay's terms.</summary>
@@ -147,6 +168,10 @@ namespace EvolutionReplay.Sim
         const int STORY_KILL = 4, SOC_CALL = 0, SOC_PSLOT = 2, SOC_UNBUR = 3, SOC_KIN = 6;
 
         public readonly SimConfig cfg;
+        /// <summary>The leaf hue this run's star and air favour most at the equator (LeafLight).</summary>
+        public double BestLeafHue => LeafLight.BestHue(leafTable, 0.0);
+        double[] leafTable;                        // LeafLight.Table for this run's star and air (k.leafFit holds a copy)
+        const double LEAF_EARTH = 0.31;            // the founders' leaf hues are Earth's (PG_DEF): their shades sit round this
         public long tick;                          // last tick simulated
         public bool Done => tick >= cfg.ticks;
         public int Alive => k.nEvOut.IsCreated ? k.nEvOut[1] : 0;   // animals alive after the last tick
@@ -253,7 +278,10 @@ namespace EvolutionReplay.Sim
             wrivers = new BinaryWriter(Out(Path.Combine(c.outDir, "water_rivers.bin"))); WriteRiverLines(wrivers, water.RiverLines());
             var wphase = new double[6]; for (int i = 0; i < 6; i++) wphase[i] = rng.Uniform(0, 2 * Math.PI);    // this planet's weather pattern
             k.clim = new Climate { wdirs = new NativeArray<double>(WEATHER_DIRS, P), wfreq = new NativeArray<double>(WEATHER_FREQ, P),
-                                   wspeed = new NativeArray<double>(WEATHER_SPEED, P), phase = new NativeArray<double>(wphase, P) };
+                                   wspeed = new NativeArray<double>(WEATHER_SPEED, P), phase = new NativeArray<double>(wphase, P),
+                                   warm = AirEffects.Warmth(cfg.Air) };
+            k.o2Rel = AirEffects.O2Rel(cfg.Air); k.co2Grow = AirEffects.CO2Growth(cfg.Air);    // before anyone is founded (their upkeep) or a plant grows
+            fireMul = AirEffects.FireFactor(cfg.Air); fireDamp = AirEffects.FireDamp(cfg.Air);
             // how warm each water cell is on average (a spring day): keeps the founders and their plants out of the ice
             cellTemp = new double[nwc];
             var CW = water.C;
@@ -264,6 +292,7 @@ namespace EvolutionReplay.Sim
 
             // ---------------------------------------------------------------- plants
             AllocPlants(P);
+            AllocBrowse(P);                                  // leaves and grass (SimRun.Browse)
             bool onlyTrees = c.onlyTrees && c.lTrees;
             var centres = new List<double[]>(); for (int i = 0; i < (onlyTrees ? FOUNDER_GROVES : 34); i++) centres.Add(CellPoint(anyLand));
             int b = 0, tries = 0;
@@ -332,6 +361,11 @@ namespace EvolutionReplay.Sim
                     k.bpg[b * NPG + PG_FH] = TOX_HUE + rng.Normal() * 0.03;
                 }
                 for (int g = 0; g < NPG; g++) k.bpg[b * NPG + g] = Math.Min(PG_HI[g], Math.Max(PG_LO[g], k.bpg[b * NPG + g]));
+                if (cfg.leafFounders && cfg.leafLight > 0.0)
+                {   // long settled under this star: its kind's shade moved onto the best hue for its latitude (no dice drawn: same runs otherwise)
+                    double h = k.bpg[b * NPG + PG_LH] + LeafLight.BestHue(leafTable, k.bpos[b * 3 + 2] / SimPlanet.R) - LEAF_EARTH;
+                    k.bpg[b * NPG + PG_LH] = h - Math.Floor(h);
+                }
             }
             TreesFound();
             bpg0 = k.bpg.ToArray();
@@ -343,7 +377,7 @@ namespace EvolutionReplay.Sim
                 k.bmul[b] = mul; k.bval[b] = val; k.bclim[b] = 0.5;
                 TreeMul(b);
                 Habitat(b);
-                k.bfh[b] = FruitReach(b);
+                k.bfh[b] = FruitReach(b); k.bhard[b] = FruitHard(b); LeafOf(b, true);
                 bspan[b] = Lifespan(k.bpg[b * NPG + PG_H]);
                 k.buid[b] = b;
             }
@@ -371,18 +405,46 @@ namespace EvolutionReplay.Sim
             int nPred = (int)Math.Round(c.start * Math.Min(1.0, Math.Max(0.0, c.predators)));
             int nScav = (int)Math.Round(c.start * Math.Min(1.0, Math.Max(0.0, c.scavengers)));
             int nSwim = (int)Math.Round(c.start * Math.Min(1.0, Math.Max(0.0, c.swimmers)));
+            // founding pockets (SimConfig.foundPockets): land founders start in small groups of one kind (5-10), each on a
+            // patch with plants to eat and apart from the others, instead of spread evenly at one density everywhere
+            var pockets = new List<double[]>(); double[] pocketAt = null; int pocketLeft = 0, pocketKind = -1;
+            // the founding species (FounderSpecies.cs): each pocket of grazers or hunters is one of them, taken in turn
+            var spOf = new[] { new List<int>(), new List<int>() }; var spNext = new int[2]; int pocketSp = -1;
+            if (FounderSpeciesOn) for (int s = 0; s < FounderSpecies.Kind.Length; s++) spOf[FounderSpecies.Kind[s]].Add(s);
+            CustomPlan(c.start - nPred - nScav - nSwim, nPred, nScav, nSwim);
             for (int i = 0; i < c.start; i++)
             {
                 int kind = i >= c.start - nPred ? 1 : i >= c.start - nPred - nScav ? 2 : i >= c.start - nPred - nScav - nSwim ? 3 : 0;
-                Found(i, true, kind == 1, kind);
+                double[] at = null;
+                bool newPocket = false;
+                if (c.foundPockets && kind != 3 && landCells.Length > 0)
+                {
+                    if (pocketLeft <= 0 || kind != pocketKind)
+                    {
+                        pocketAt = PocketCentre(pockets); pockets.Add(pocketAt);
+                        pocketLeft = rng.Integers(POCKET_MIN, POCKET_MAX + 1); pocketKind = kind; newPocket = true;
+                    }
+                    at = PocketMember(pocketAt); pocketLeft--;
+                }
+                foundSpecies = -1;
+                bool custom = CustomTurn(kind, newPocket, c.foundPockets && kind != 3 && landCells.Length > 0);
+                if (!custom && (kind == 0 || kind == 1) && spOf[kind].Count > 0)
+                {
+                    if (newPocket || !c.foundPockets || pocketSp < 0 || FounderSpecies.Kind[pocketSp] != kind)
+                        pocketSp = spOf[kind][spNext[kind]++ % spOf[kind].Count];
+                    foundSpecies = pocketSp;
+                }
+                Found(i, true, kind == 1, kind, at);
+                if (custom) { ApplyCustom(i, c.custom); customIds.Add(k.ids[i]); }
             }
+            foundSpecies = -1;
             k.rng.Seed((uint)(c.lifeSeed != 0 ? c.lifeSeed * 7919 + c.seed : c.seed));
             k.gestTicks = c.gestation; k.youngWeak = c.youngWeak; k.nestScale = c.nesting; k.birthChoice = c.birthChoice;
             k.parB = c.parallel && c.parallelInteract && c.birthChoice;
             k.mateEvery = c.mateEvery > 0 ? c.mateEvery : 1;
             k.eyes = c.eyes; k.fovea = c.fovea; k.nbrSense = c.nbrSense; k.alignConfuse = c.alignConfuse; k.halfSense = c.halfSense;
             k.prSeed = (ulong)(c.lifeSeed != 0 ? c.lifeSeed * 7919L + c.seed : c.seed) * 0x9E3779B97F4A7C15UL + 12345UL;
-            k.preyNonKin = c.preyNonKin; k.mimicImmune = c.mimicImmune; k.shapeMating = c.shapeMating; k.crowdN = c.crowdN; k.crowdMut = c.crowdMut; k.satiation = c.satiation; k.meatSmell = c.meatSmell; k.meatBreed = c.meatBreed; k.meatStore = c.meatStore; k.meatValue = c.meatValue; k.mating = c.mating; k.scavenge = c.scavenge; k.siteFid = c.siteFidelity; k.homeRange = c.homeRange; k.toxOn = c.toxins; k.toxHarm = c.toxinHarm; k.skinBite = c.skinBite; k.learnOn = c.learning; k.keepIO = c.imitation || c.learning; k.seeDiet = c.seeDiet; k.learnBase = c.learnBaseline; k.learnMeals = c.learnMeals; k.learnFear = c.learnFear; k.learnUpkeep = c.learnUpkeep;
+            k.niches = c.niches; k.preyNonKin = c.preyNonKin; k.mimicImmune = c.mimicImmune; k.shapeMating = c.shapeMating; k.crowdN = c.crowdN; k.crowdMut = c.crowdMut; k.satiation = c.satiation; k.meatSmell = c.meatSmell; k.meatBreed = c.meatBreed; k.meatStore = c.meatStore; k.meatValue = c.meatValue; k.mating = c.mating; k.scavenge = c.scavenge; k.siteFid = c.siteFidelity; k.homeRange = c.homeRange; k.mateSite = c.mateSite; k.toxOn = c.toxins; k.toxHarm = c.toxinHarm; k.leafSel = Math.Max(0.0, Math.Min(1.0, c.leafLight)); k.skinBite = c.skinBite; k.learnOn = c.learning; k.keepIO = c.imitation || c.learning; k.seeDiet = c.seeDiet; k.learnBase = c.learnBaseline; k.learnMeals = c.learnMeals; k.learnFear = c.learnFear; k.learnUpkeep = c.learnUpkeep;
 
             // ---------------------------------------------------------------- recorder
             storyF = new BinaryWriter(Out(Path.Combine(c.outDir, "story.bin")));
@@ -405,12 +467,13 @@ namespace EvolutionReplay.Sim
             head.AddRange(new[] { "pregnant", "nests_now", "eggs_now", "nests_laid", "nests_hatched", "nests_lost", "eggs_lost", "hatchlings",
                                   "laid_den", "laid_spawn", "laid_mound", "laid_high", "egg_layers", "egg_layer_meat", "tox_eaten", "tox_poison", "toxic_plants", "warn_hue_plants", "warn_hue_toxic", "learn_meals", "learn_bad_meals", "imitations", "imitations_parent", "pain_lessons", "alarm_lessons", "stored", "store_eaten", "store_food",
                                   "grp_align", "nb_front", "nb_side", "nb_back", "aligned_runners", "herd_share", "biggest_kind", "crowd_boosted",
-                                  "fire_cells", "fire_burnt", "wildfires", "eruptions", "fire_deaths", "plants_burnt", "nests_burnt" });
+                                  "fire_cells", "fire_burnt", "wildfires", "eruptions", "fire_deaths", "plants_burnt", "nests_burnt", "food_thorny", "food_hard", "food_plant", "leaf_fit", "leaf_hue_x", "leaf_hue_y" });
             census.WriteLine(string.Join(",", head));
             foreach (var kd in KINDS) milestones[kd] = 0;
             if (c.replayEvery > 0) Directory.CreateDirectory(Path.Combine(c.outDir, "replay"));
             Population = c.start;
             WriteRunInfo();
+            Event(FormattableString.Invariant($"WORLD LIGHT: {LeafLight.Name(c.star)} star ({LeafLight.Temperature(c.star):0} K), air {c.Air}, best leaf hue {LeafLight.BestHue(leafTable, 0):0.00} at the equator, selection {c.leafLight:0.00}"));
             clock.Start();
         }
 
@@ -419,10 +482,12 @@ namespace EvolutionReplay.Sim
         {
             k.bpos = new NativeArray<double>(NB * 3, P); k.berries = new NativeArray<double>(NB, P); k.bfert = new NativeArray<double>(NB, P);
             k.bkind = new NativeArray<long>(NB, P); k.bvig = new NativeArray<double>(NB, P); k.bfallow = new NativeArray<long>(NB, P);
-            k.belev = new NativeArray<double>(NB, P); k.bgrow = new NativeArray<double>(NB, P); k.bfh = new NativeArray<double>(NB, P); k.bpg = new NativeArray<double>(NB * NPG, P);
+            k.belev = new NativeArray<double>(NB, P); k.bgrow = new NativeArray<double>(NB, P); k.bfh = new NativeArray<double>(NB, P); k.bhard = new NativeArray<double>(NB, P); k.bpg = new NativeArray<double>(NB * NPG, P);
             k.bmul = new NativeArray<double>(NB, P); k.bval = new NativeArray<double>(NB, P); k.bclim = new NativeArray<double>(NB, P);
             k.buid = new NativeArray<long>(NB, P); k.bdry = new NativeArray<double>(NB, P); k.bnearw = new NativeArray<double>(NB, P);
             k.food_kind = new NativeArray<double>(PLANT_KINDS.Length, P);
+            leafTable = LeafLight.Table(cfg.star, cfg.Air);
+            k.leafFit = new NativeArray<double>(leafTable, P);
             k.bgrid_head = new NativeArray<long>(SimKernel.NCELL, P); k.bgrid_next = new NativeArray<long>(NB, P);
         }
 
@@ -479,7 +544,7 @@ namespace EvolutionReplay.Sim
             k.filtTake = new NativeArray<double>(N, P); k.filtCell = new NativeArray<int>(N, P);
             k.plankG = new NativeArray<double>(2, P); k.plankG[0] = 1.0;
             k.mateBrain = new NativeArray<float>(N * NWB, P); k.mateWait = new NativeArray<long>(N, P);
-            k.cborn = new NativeArray<long>(NCAR, P); k.xstat = new NativeArray<double>(12, P);   // [10] fruit carried for stores, [11] eaten from stores
+            k.cborn = new NativeArray<long>(NCAR, P); k.xstat = new NativeArray<double>(SimKernel.NX, P);   // [10] fruit carried for stores, [11] eaten from stores; [12] plant food from thorny plants (x thorns), [13] from hard fruit (x hardness), [14] all plant food; [15] grass, [16] leaves, [17] fruit
             k.crowd = new NativeArray<int>(SimKernel.CROWD_BOOSTED + 1, P);
             k.carry = new NativeArray<double>(N, P); k.storePos = new NativeArray<double>(SimKernel.NSTORE * 3, P);
             k.storeFood = new NativeArray<double>(SimKernel.NSTORE, P); k.storeCol = new NativeArray<double>(SimKernel.NSTORE * 3, P);
@@ -565,6 +630,9 @@ namespace EvolutionReplay.Sim
 
         /// <summary>How high plant b's fruit hangs (SimKernel.bfh): an L-tree's own (TreeForest.Grown.FruitReach), else its height.</summary>
         double FruitReach(int b) => trees?[b] != null ? trees[b].FruitReach * (bsize != null ? bsize[b] : 1.0) : k.bpg[b * NPG + PG_H];
+        /// <summary>How hard plant b's fruit is to open (SimKernel.bhard, 0..1): an L-tree's woody fruit (TreeForest.Grown.FruitHard);
+        /// the old nut trees count as hard; else 0.</summary>
+        double FruitHard(int b) => trees?[b] != null ? trees[b].FruitHard : k.bkind[b] == K_NUT ? 1.0 : 0.0;
 
         void Habitat(int b)
         {
@@ -718,7 +786,7 @@ namespace EvolutionReplay.Sim
                 for (int q = 0; q < NPG; q++) k.bpg[b * NPG + q] = g[q];
                 PlantCosts(g, 0, sp.kind, out double mul, out double val); k.bmul[b] = mul; k.bval[b] = val;
                 if (sp.tg != null) TreeMul(b);
-                k.bfh[b] = FruitReach(b);
+                k.bfh[b] = FruitReach(b); k.bhard[b] = FruitHard(b); k.bleaf[b * 3] = 0.0; LeafOf(b, false);     // a sprout grows its leaves in
                 bspan[b] = SpanOf(sp.spanRoll, g[PG_H]);
                 var p = sp.p;
                 births.Write((int)tick); births.Write((short)b); births.Write((byte)sp.mode); births.Write((byte)sp.kind);
@@ -842,6 +910,42 @@ namespace EvolutionReplay.Sim
             SimProf.Lap(SimProf.P_GRID, ref tp);
         }
 
+        const int POCKET_MIN = 5, POCKET_MAX = 10;
+        const double POCKET_R = 3.0;          // spread of a pocket around its centre (sd)
+        const double POCKET_FOOD_R = 12.0;    // plants counted around a candidate centre
+        const double POCKET_APART = 14.0;     // a new pocket's centre keeps this far from the others' (relaxed if it can't)
+
+        /// <summary>A founding pocket's centre: of a few candidate land points clear of the other pockets, the one with the
+        /// most plants about it (so every pocket starts beside food).</summary>
+        double[] PocketCentre(List<double[]> others)
+        {
+            double[] best = null; int bestN = -1;
+            for (int t = 0; t < 40 && (t < 8 || best == null); t++)
+            {
+                var p = CellPoint(landCells);
+                bool near = false;
+                if (t < 30)
+                    foreach (var o in others)
+                        if (SimPlanet.Dist3(o[0], o[1], o[2], p[0], p[1], p[2]) < POCKET_APART) { near = true; break; }
+                if (near) continue;
+                int n = NearPlants(p, POCKET_FOOD_R);
+                if (n > bestN) { bestN = n; best = p; }
+            }
+            return best ?? CellPoint(landCells);
+        }
+
+        /// <summary>A founder's spot in a pocket: near its centre, on dry ground (else the centre itself).</summary>
+        double[] PocketMember(double[] c)
+        {
+            for (int t = 0; t < 10; t++)
+            {
+                SimPlanet.OffsetPoint(c[0], c[1], c[2], rng.Normal(0, POCKET_R), rng.Normal(0, POCKET_R), out double x, out double y, out double z);
+                var p = new[] { x, y, z };
+                if (wsd[WCell(p)] < -3.0) return p;
+            }
+            return new[] { c[0], c[1], c[2] };
+        }
+
         int NearPlants(double[] p, double r)
         {
             int cn = SimPlanet.CellOf(p[0], p[1], p[2], NFC), n = 0;
@@ -865,11 +969,11 @@ namespace EvolutionReplay.Sim
         /// (see <see cref="FoundPredator"/>).</summary>
         /// <summary>A starting (or reseeded) animal. kind: 0 the plain grazer, 1 a hunter, 2 a scavenger, 3 a water dweller
         /// (started in open water); -1 from predator.</summary>
-        void Found(int i, bool initial, bool predator = false, int kind = -1)
+        void Found(int i, bool initial, bool predator = false, int kind = -1, double[] at = null)
         {
             if (kind < 0) kind = predator ? 1 : 0;
             k.alive[i] = true;
-            var p = kind == 3 && warmWater != null && warmWater.Length > 0 ? CellPoint(warmWater) : CellPoint(landCells);
+            var p = at != null ? at : kind == 3 && warmWater != null && warmWater.Length > 0 ? CellPoint(warmWater) : CellPoint(landCells);
             for (int q = 0; q < 3; q++) { k.pos[i * 3 + q] = p[q]; k.site[i * 3 + q] = p[q]; }     // a founder's site: where it starts
             for (int q = 0; q < 3; q++) k.hdir[i * 3 + q] = rng.Normal();
             SimPlanet.Tangent(k.pos, k.hdir, i);
@@ -916,7 +1020,7 @@ namespace EvolutionReplay.Sim
             double hue = kind == 1 ? 0.05 : kind == 2 ? 0.75 : kind == 3 ? 0.55 : 0.33;
             hue = (hue + rng.Normal(0, 0.02) + 1.0) % 1.0;
             k.genes[i * NG + G_SIG_HUE] = hue; k.genes[i * NG + G_PREF_HUE] = hue;
-            if (initial && cfg.founderBase && (kind == 0 || kind == 1) && !cfg.eyes && FounderBase.NG == NG && FounderBase.NI <= NI &&
+            if (initial && cfg.founderBase && (kind == 0 || kind == 1) && !cfg.eyes && FounderBase.NG <= NG && FounderBase.NI <= NI &&
                 FounderBase.NH == NH && FounderBase.NO == NO)
             {   // the evolved base (FounderBase.cs): a grazer or hunter taken whole -- body, colour, mating signal and inherited brain
                 // (evolved before the last inputs were added (fire, 53-54): those come in unwired)
@@ -925,17 +1029,75 @@ namespace EvolutionReplay.Sim
                 if (gs.Length > 0)
                 {
                     int t = Math.Min(gs.Length - 1, (int)(rng.Uniform(0, 1) * gs.Length));
-                    for (int g = 0; g < NG; g++) k.genes[i * NG + g] = gs[t][g];
+                    for (int g = 0; g < FounderBase.NG; g++) k.genes[i * NG + g] = gs[t][g];   // (genes added since: at their start)
                     int fin = FounderBase.NI * NH;
                     for (int q = 0; q < NI * NH; q++) k.brain[o + q] = q < fin ? bs[t][q] : 0f;
                     for (int q = 0; q < NH * NO; q++) k.brain[o + NI * NH + q] = bs[t][fin + q];
                     for (int q = 0; q < NWB; q++) k.gbrain[o + q] = k.brain[o + q];
                 }
             }
+            bool asSpecies = initial && foundSpecies >= 0 && FounderSpeciesOn;
+            if (asSpecies)
+            {   // one of the founding species (FounderSpecies.cs): its whole baked body (features, looks, colour, mating hue) and
+                // the evolved brain it was baked on; each founder a little off it (colour, hue, looks)
+                int s = foundSpecies;
+                var gs = FounderSpecies.Genes[s];
+                for (int g = 0; g < NG; g++) k.genes[i * NG + g] = gs[g];
+                var bs = FounderSpecies.Kind[s] == 1 ? FounderBase.HuntersBrains : FounderBase.GrazersBrains;
+                var br = bs[Math.Min(bs.Length - 1, FounderSpecies.Brain[s])];
+                int fin = FounderBase.NI * NH;
+                for (int q = 0; q < NI * NH; q++) k.brain[o + q] = q < fin ? br[q] : 0f;
+                for (int q = 0; q < NH * NO; q++) k.brain[o + NI * NH + q] = br[fin + q];
+                for (int q = 0; q < NWB; q++) k.gbrain[o + q] = k.brain[o + q];
+                for (int g = 12; g < 15; g++) k.genes[i * NG + g] = Math.Min(1, Math.Max(0, gs[g] + rng.Normal(0, 0.03)));
+                double sh = (gs[G_SIG_HUE] + rng.Normal(0, 0.004) + 1.0) % 1.0;   // (tight: RootFor lumps hues within 0.1)
+                k.genes[i * NG + G_SIG_HUE] = sh; k.genes[i * NG + G_PREF_HUE] = sh;
+            }
             if (cfg.fire) FireInstinct(o);
+            if (asSpecies) FormJitter(i);
+            else FoundForm(i, kind);
             DerivedManaged(i);
             kidsArr[i] = 0;
             k.ids[i] = k.next_id[0]; k.next_id[0] += 1; k.parent[i] = -1;
+        }
+
+        int foundSpecies = -1;               // the founding species the next founder is (FounderSpecies; -1 none)
+        bool FounderSpeciesOn => cfg.founderSpecies && cfg.founderBase && !cfg.eyes && FounderSpecies.NG == NG && FounderBase.NI <= NI &&
+                                 FounderBase.NH == NH && FounderBase.NO == NO;
+
+        /// <summary>A founding species member's form genes: the species' baked look, each founder a little off it (+-0.1,
+        /// hashed like FoundForm's so no one else's dice move).</summary>
+        void FormJitter(int i)
+        {
+            for (int q = FORM_BASE; q < FORM_END; q++)
+            {
+                ulong h = unchecked(k.prSeed ^ (0x51A7UL + (ulong)k.next_id[0]) * 0xD6E8FEB86659FD93UL ^ (ulong)q * 0x9E3779B97F4A7C15UL);
+                unchecked { h ^= h >> 32; h *= 0xD6E8FEB86659FD93UL; h ^= h >> 32; h *= 0xD6E8FEB86659FD93UL; h ^= h >> 32; }
+                double v = k.genes[i * NG + q] + 0.2 * ((h >> 11) * (1.0 / 9007199254740992.0) - 0.5);
+                k.genes[i * NG + q] = Math.Min(HI[q], Math.Max(LO[q], v));
+            }
+        }
+
+        /// <summary>A founder's form genes (SimTables.FORM, looks only): each founding kind its own look for this run (a hash
+        /// of the run and the kind, -0.6..0.6 per gene), each founder a little off it (+-0.1), so the kinds start apart and
+        /// there is some variation for drift to work on. Hashed, not the shared dice: the form genes must not move anyone
+        /// else's dice.</summary>
+        void FoundForm(int i, int kind)
+        {
+            static double H(ulong a, ulong b, ulong c)
+            {
+                unchecked
+                {
+                    ulong h = a ^ b * 0xD6E8FEB86659FD93UL ^ c * 0x9E3779B97F4A7C15UL;
+                    h ^= h >> 32; h *= 0xD6E8FEB86659FD93UL; h ^= h >> 32; h *= 0xD6E8FEB86659FD93UL; h ^= h >> 32;
+                    return (h >> 11) * (1.0 / 9007199254740992.0);
+                }
+            }
+            for (int q = FORM_BASE; q < FORM_END; q++)
+            {
+                double v = 1.8 * (H(k.prSeed, 0xF0F0UL + (ulong)kind, (ulong)q) - 0.5) + 0.25 * (H(k.prSeed, 0x51A7UL + (ulong)k.next_id[0], (ulong)q) - 0.5);
+                k.genes[i * NG + q] = Math.Min(HI[q], Math.Max(LO[q], v));
+            }
         }
 
         /// <summary>A founding hunter: bigger, a wide mouth, forward-facing eyes (longer, narrower sight), longer legs to
@@ -1106,9 +1268,9 @@ namespace EvolutionReplay.Sim
         /// <summary>Live play, the den studio: the animal in slot s is remade in a new body. It dies (CAUSE_REMADE: no
         /// carcass, nothing to see) and a new animal, counted as its young, takes the slot at once: where it stood, facing
         /// its way, grown, with its brain, its food and water, its load, its nest and any young on the way, and the limb
-        /// chains of chains (SimTables order; the other genes stay its own). The player's control moves to it. Returns the
-        /// new animal's id.</summary>
-        public long Remake(int s, double[] chains)
+        /// chains of chains (SimTables order; the other genes stay its own, but for the genes listed in extra, which it
+        /// takes from chains too: the studio's features). The player's control moves to it. Returns the new animal's id.</summary>
+        public long Remake(int s, double[] chains, System.Collections.Generic.IReadOnlyList<int> extra = null)
         {
             Settle();
             long old = k.ids[s];
@@ -1116,6 +1278,9 @@ namespace EvolutionReplay.Sim
             int gi = s * NG;
             for (int q = 0; q < NG; q++)
                 if (k.isChain[q] == 1) k.genes[gi + q] = Math.Min(k.hi[q], Math.Max(k.lo[q], chains[q]));
+            if (extra != null)
+                foreach (int q in extra)
+                    if (q >= 0 && q < NG && k.isChain[q] != 1) k.genes[gi + q] = Math.Min(k.hi[q], Math.Max(k.lo[q], chains[q]));
             long id = k.next_id[0]; k.next_id[0] += 1;
             k.ids[s] = id; k.parent[s] = old;
             k.age[s] = YOUNG;                                      // a young adult: grown, a whole life ahead
@@ -1460,6 +1625,7 @@ namespace EvolutionReplay.Sim
             for (int q = 0; q < PLANT_KINDS.Length; q++) row.Add(F1(k.food_kind[q]));
             row.AddRange(new[] { calling.ToString(), (kin / n).ToString("0.00", CultureInfo.InvariantCulture), young.ToString(), storyN.ToString(),
                                  F3(temp / n), F3(polar / (double)n), F3(tropical / (double)n), F3(latSum / n), (elevSum / n).ToString("0.00", CultureInfo.InvariantCulture), F3(highland / (double)n) });
+            double leafFitSum = 0, leafHx = 0, leafHy = 0;
             var pm = new double[NPG]; int live = 0, plantPolar = 0, landLive = 0; double maxLat = 0;
             var aliveKind = new int[PLANT_KINDS.Length];
             for (int b = 0; b < NB; b++)
@@ -1468,6 +1634,9 @@ namespace EvolutionReplay.Sim
                 live++; aliveKind[k.bkind[b]]++;
                 for (int g = 0; g < NPG; g++) pm[g] += k.bpg[b * NPG + g];
                 if (k.bkind[b] != K_KELP) { double lat = Math.Abs(k.bpos[b * 3 + 2]) / SimPlanet.R; maxLat = Math.Max(maxLat, lat); landLive++; if (lat > 0.8) plantPolar++; }
+                double lh = k.bpg[b * NPG + PG_LH];        // leaf colour against the light: its mean fitness, and the mean hue (on the circle)
+                leafFitSum += LeafLight.Lookup(k.leafFit, lh, k.bpos[b * 3 + 2] / SimPlanet.R);
+                leafHx += Math.Cos(2 * Math.PI * lh); leafHy += Math.Sin(2 * Math.PI * lh);
             }
             for (int g = 0; g < NPG; g++) if (g != PG_LH && g != PG_FH) row.Add(F3(pm[g] / Math.Max(1, live)));
             row.AddRange(new[] { live.ToString(), F3(maxLat), F3(plantPolar / (double)Math.Max(1, landLive)), guts.ToString() });
@@ -1520,6 +1689,11 @@ namespace EvolutionReplay.Sim
             // fire: cells burning now, then running totals
             row.AddRange(new[] { (cfg.fire ? burning.Count : 0).ToString(), cellsBurnt.ToString(), wildfires.ToString(), eruptions.ToString(),
                                  fireDeaths.ToString(), plantsBurnt.ToString(), nestsBurnt.ToString() });
+            // food niches: plant food since the last census taken from thorny plants and from hard fruit (each weighted by how
+            // thorny / hard), and all plant food
+            row.AddRange(new[] { F3(k.xstat[12]), F3(k.xstat[13]), F3(k.xstat[14]) });
+            k.xstat[12] = 0; k.xstat[13] = 0; k.xstat[14] = 0;
+            row.AddRange(new[] { F3(leafFitSum / Math.Max(1, live)), F3(leafHx / Math.Max(1, live)), F3(leafHy / Math.Max(1, live)) });
             k.xstat[4] = 0; k.xstat[5] = 0; k.xstat[6] = 0; k.xstat[7] = 0; k.xstat[8] = 0; k.xstat[9] = 0; k.xstat[10] = 0; k.xstat[11] = 0; imitations = 0; imitParent = 0;
             census.WriteLine(string.Join(",", row));
             foreach (var kd in KINDS)
@@ -1583,6 +1757,21 @@ namespace EvolutionReplay.Sim
                 }
             }
             catch (Exception e) { UnityEngine.Debug.LogWarning("[EvoSim] living.bin: " + e.Message); }
+            try
+            {   // living_pos.bin: where each of them is, for measuring pockets (isolation by distance). int32 count; then per
+                // animal int64 id, float32 x, y, z, site x, y, z
+                using var w = new BinaryWriter(File.Create(Path.Combine(cfg.outDir, "living_pos.bin")));
+                int n = 0; for (int i = 0; i < MAXN; i++) if (k.alive[i]) n++;
+                w.Write(n);
+                for (int i = 0; i < MAXN; i++)
+                {
+                    if (!k.alive[i]) continue;
+                    w.Write(k.ids[i]);
+                    for (int q = 0; q < 3; q++) w.Write((float)k.pos[i * 3 + q]);
+                    for (int q = 0; q < 3; q++) w.Write((float)k.site[i * 3 + q]);
+                }
+            }
+            catch (Exception e) { UnityEngine.Debug.LogWarning("[EvoSim] living_pos.bin: " + e.Message); }
         }
 
         public void Finish()
@@ -1644,6 +1833,8 @@ namespace EvolutionReplay.Sim
             var j = new StringBuilder();
             j.Append("{\"world\": 560.0, \"lake_inner\": 0.0, \"lake_outer\": 0.0, \"planet\": {");
             j.Append($"\"R\": {Json.Num(SimPlanet.R)}, \"day\": {SimPlanet.DAY}, \"year\": {SimPlanet.YEAR}, \"tilt\": {Json.Num(SimPlanet.TILT)}, \"lapse\": {Json.Num(SimPlanet.LAPSE)}, ");
+            // the star and the air (LeafLight, AirEffects): the viewer's sun and sky colour, warmth (snow) and leaf colours follow them
+            j.Append($"\"star\": {Json.Str(cfg.star.ToString())}, \"air\": {Json.Arr(new[] { cfg.n2, cfg.o2, cfg.co2, cfg.ch4 })}, \"warm\": {Json.Num(k.clim.warm)}, \"leaf_centre\": {Json.Num(BestLeafHue)}, ");
             j.Append("\"weather\": {\"dirs\": [");
             for (int q = 0; q < 6; q++) j.Append(q > 0 ? ", " : "").Append($"[{Json.Num(Math.Round(WEATHER_DIRS[q * 3], 6))}, {Json.Num(Math.Round(WEATHER_DIRS[q * 3 + 1], 6))}, {Json.Num(Math.Round(WEATHER_DIRS[q * 3 + 2], 6))}]");
             j.Append($"], \"freq\": {Json.Arr(WEATHER_FREQ)}, \"speed\": {Json.Arr(WEATHER_SPEED)}, \"phase\": [");

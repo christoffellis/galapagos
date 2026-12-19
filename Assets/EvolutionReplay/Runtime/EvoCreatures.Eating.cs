@@ -286,11 +286,56 @@ namespace EvolutionReplay
                     for (int q = j + 1; q <= n; q++) armCur[q] = M.MultiplyPoint3x4(armCur[q]);
                 }
             for (int s = 0; s < n; s++) armPart[s].matrices[armSlot[s]] = body * armDelta[s] * armLoc[s];
+            // the hand's claw prongs (parts of their own) go with the last segment
+            var last = arm.segs[n - 1];
+            var dw = body * armDelta[n - 1] * inv;
+            foreach (var (pp, ps, par) in prongs)
+                if (par == last) pp.matrices[ps] = dw * pp.matrices[ps];
             pose.handW = body.MultiplyPoint3x4(armCur[n]);
             pose.handOk = true;
         }
 
         // ------------------------------------------------------------ held sticks and stones
+        /// <summary>The claw prongs drawn this frame for the animal being drawn: part, slot, the segment they're on.</summary>
+        readonly List<(Part, int, PartInfo)> prongs = new List<(Part, int, PartInfo)>();
+
+        // picking something up (the player): reach down to it, close on it, lift it (seconds)
+        const float PickReach = 0.3f, PickGrab = 0.4f, PickDur = 0.85f;
+        float pickT = -1f;                       // time into the pickup (-1: none under way)
+        Vector3 heldSeen;                        // where the held thing lay when it was picked up (a new one starts a pickup)
+
+        /// <summary>Once a frame, for the player: start a pickup when something new is held, run its clock; the body's
+        /// bow toward it (degrees, nose down).</summary>
+        float PickupStep(float dt)
+        {
+            if (!heldItem.Valid) { heldSeen = Vector3.zero; pickT = -1f; return 0f; }
+            if (heldItem.Pos != heldSeen) { heldSeen = heldItem.Pos; pickT = 0f; }
+            else if (pickT >= 0f) { pickT += dt; if (pickT > PickDur) pickT = -1f; }
+            return pickT < 0f ? 0f : -18f * Trap(pickT, 0f, PickReach, PickGrab + 0.05f, PickDur);
+        }
+
+        /// <summary>How closed the holding hand's prongs are: wide open reaching for it, snapping shut on it, then
+        /// clenched while it's held (-1 open .. 1 closed).</summary>
+        float ClawCurl()
+        {
+            if (pickT < 0f) return 1f;
+            if (pickT < PickReach) return -0.6f * Smooth(0f, PickReach * 0.7f, pickT);
+            return Mathf.Lerp(-0.6f, 1f, Smooth(PickReach, PickGrab, pickT));
+        }
+
+        /// <summary>A prong turned about its root toward the hand's middle (curl 1: closed round a held thing; negative:
+        /// spread wider). Part space of its segment.</summary>
+        static Matrix4x4 ProngTurn(PartInfo info, float curl)
+        {
+            if (Mathf.Abs(curl) < 1e-3f || info.parent == null) return Matrix4x4.identity;
+            var seg = info.parent;
+            var f = (seg.tip - seg.pivot).normalized;
+            var outv = info.pivot - info.tip; outv -= f * Vector3.Dot(outv, f);
+            if (outv.sqrMagnitude < 1e-10f || f.sqrMagnitude < 1e-10f) return Matrix4x4.identity;
+            var axis = Vector3.Cross(outv.normalized, f);
+            return Matrix4x4.Translate(info.pivot) * Matrix4x4.Rotate(Quaternion.AngleAxis(curl * 42f, axis)) * Matrix4x4.Translate(-info.pivot);
+        }
+
         readonly Part[] heldPart = new Part[16];
         readonly int[] heldSlot = new int[16];
 
@@ -306,12 +351,26 @@ namespace EvolutionReplay
                 if (heldChain >= 0 && arm.segs[0].chain == heldChain) return arm;
                 pick ??= arm;
             }
+            // held in a front leg (EvoPossession.GraspLimb lets a front paw clutch): thigh, then shin, gripped at the foot
+            if (heldChain >= 0)
+            {
+                PartInfo thigh = null, shin = null;
+                foreach (var p in list)
+                    if (p.info.chain == heldChain)
+                    {
+                        if (p.info.kind == "leg") thigh = p.info;
+                        else if (p.info.kind == "shin") shin = p.info;
+                    }
+                if (thigh != null)
+                    return new Arm { segs = shin != null ? new[] { thigh, shin } : new[] { thigh }, tip = (shin ?? thigh).tip };
+            }
             return pick;
         }
 
         /// <summary>The held item at the arm's tip as drawn this frame: a stick gripped near its end, raised like a club
-        /// ahead of the body; a rock in the hand.</summary>
-        void DrawHeld(Arm arm, in Matrix4x4 body, float S)
+        /// ahead of the body; a rock in the hand. In a blow (pose.clubRaise/clubSwing) it's wound back overhead, then
+        /// brought down ahead of the body.</summary>
+        void DrawHeld(Arm arm, in Matrix4x4 body, float S, Pose pose)
         {
             var cover = world.cover;
             int last = arm.segs.Length - 1;
@@ -323,13 +382,51 @@ namespace EvolutionReplay
             var fwd = body.MultiplyVector(Vector3.right).normalized;
             var up = body.MultiplyVector(Vector3.up).normalized;
             bool rock = heldItem.IsRock;
-            float want = rock ? 0.3f * S : 0.95f * S;                       // a rock fills the hand; a stick about a body long
+            // sized to the limb holding it (model units, by the body's scale): a stick about one and a half limbs long,
+            // a rock a good fistful; never smaller than the thing lay on the ground
+            float limb = arm.len > 1e-4f ? arm.len : (arm.tip - arm.segs[0].pivot).magnitude;
+            limb *= body.lossyScale.x;
+            float natural = len * heldItem.m.lossyScale.x;
+            float want = Mathf.Max(rock ? 0.45f * limb : 1.6f * limb, natural);
             float sc = want / len;
             var dir = rock ? fwd : (fwd * 0.75f + up * 0.65f).normalized;
+            // a blow: tipped back over the shoulder as it winds up, then chopped down past level
+            float swingDeg = -80f * pose.clubRaise + 110f * pose.clubSwing;
+            if (Mathf.Abs(swingDeg) > 0.01f)
+            {
+                var side = Vector3.Cross(up, fwd).normalized;              // turning about it takes forward toward down
+                dir = Quaternion.AngleAxis(swingDeg, side) * dir;
+            }
             var rot = Quaternion.FromToRotation(axis, dir);
             var pos = rock ? tip + fwd * (want * 0.35f) : tip + dir * (want * 0.3f);
             var m = Matrix4x4.TRS(pos, rot, Vector3.one * sc) * Matrix4x4.Translate(-mesh.bounds.center);
             cover.DrawItem(heldItem, m);
+            heldPos = pos; heldRot = rot; heldScale = sc; heldFwd = fwd; heldDrawnT = Time.unscaledTime;
+            // lit (EvoPossession.Lit): a flame on its far end, rising straight up whatever the swing
+            var end = pos + dir * (want * 0.48f);
+            if (!rock) { heldEnd = end; heldEndT = Time.unscaledTime; }
+            if (heldLit > 0f && !rock && world.fire != null)
+            {
+                var skyUp = data.IsPlanet ? end.normalized : Vector3.up;
+                world.fire.Torch(end, skyUp, Mathf.Clamp(want * 0.45f, 0.25f, 1.2f), heldLit, this, 3.1f);
+            }
+        }
+
+        Vector3 heldPos, heldFwd; Quaternion heldRot; float heldScale, heldDrawnT = -100f;
+        /// <summary>The held thing as last drawn: its middle, rotation and scale (as DrawItem takes them, about the mesh's
+        /// centre), and the way the body faces; false if not drawn just now (EvoPossession throws it from here).</summary>
+        public bool HeldDrawn(out Vector3 pos, out Quaternion rot, out float scale, out Vector3 facing)
+        {
+            pos = heldPos; rot = heldRot; scale = heldScale; facing = heldFwd;
+            return Time.unscaledTime - heldDrawnT < 0.3f;
+        }
+
+        Vector3 heldEnd; float heldEndT = -100f;
+        /// <summary>The far end of the stick you hold, as last drawn (where it catches fire): false if not drawn just now.</summary>
+        public bool HeldTip(out Vector3 tip)
+        {
+            tip = heldEnd;
+            return Time.unscaledTime - heldEndT < 0.3f;
         }
 
         /// <summary>Draw the fruit being eaten: where it hung, in the mouth, or in the hand, shrinking with each bite.</summary>

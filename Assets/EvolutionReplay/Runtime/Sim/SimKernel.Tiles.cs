@@ -26,7 +26,7 @@ namespace EvolutionReplay.Sim
         public const int OP_CARCASS = 1, OP_SEED = 2, OP_DELIVER = 3, OP_LAY = 4, OP_MATEPAY = 5, OP_NESTCLEAR = 6, OP_STORE = 7, OPW = 7;
         public const double TILE = 32.0;
         public const int TD = 2 * ((int)(SimPlanet.R / TILE) + 2), TH = TD / 2, TH3 = TH * TH * TH, NTILE = 8 * TH3;   // TD * TILE / 2 > R (22 at R 316)
-        public const int EV_PER = 10, OP_PER = 12, NX = 12, NFK = 16;
+        public const int EV_PER = 10, OP_PER = 12, NX = 18, NFK = 16;     // NX: every xstat slot (SimRun allocates xstat to match)
 
         // Storage, packed into a few arrays: every NativeArray field makes each job struct that carries the kernel bigger,
         // and Mono refuses to pass one over ~10 KB.

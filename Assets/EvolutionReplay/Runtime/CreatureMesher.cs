@@ -144,8 +144,9 @@ namespace EvolutionReplay
                 }
             }
             pat = (int)P[dom * Np + 27];
-            // paint: soft-edged colour inside paint ellipsoids (nostrils, markings)
-            for (int i = 0; i < n; i++)
+            // paint: soft-edged colour inside paint ellipsoids (nostrils, markings); only on skin (a face mask runs
+            // through the eyes, stockings over the hooves)
+            for (int i = 0; i < n && (pat == CreatureShape.PatSkin || pat == CreatureShape.PatWarn); i++)   // (skin only: not eyes, hooves, claws, horn)
             {
                 int o = i * Np;
                 if (P[o] != 3f) continue;
@@ -156,7 +157,7 @@ namespace EvolutionReplay
                 float k0 = math.length(l / new float3(P[o + 9], P[o + 10], P[o + 11]));
                 if (k0 < 1f)
                 {
-                    float w = math.saturate((1f - k0) / 0.45f); w = w * w * (3f - 2f * w);
+                    float w = math.saturate((1f - k0) / (P[o + 21] > 0f ? P[o + 21] : 0.45f)); w = w * w * (3f - 2f * w);
                     col = math.lerp(col, new float3(P[o + 22], P[o + 23], P[o + 24]), w);
                 }
             }
@@ -850,7 +851,10 @@ namespace EvolutionReplay
                 float band = (float)math.sin((hx * q * 1.7 + nse * 2.5) * 3.0);
                 int o = dom * Np;
                 float w = math.saturate((band - 0.15f) * 4f) * P[o + 31];
+                w *= math.lerp(0.25f, 1f, math.smoothstep(-0.6f, 0.4f, n.y));   // brightest over the back, faint on the belly (CreatureCoat)
                 c = c * (1 - w) + new float3(P[o + 28], P[o + 29], P[o + 30]) * w;
+                float bel = math.saturate(-n.y * 1.6f - 0.1f) * 0.45f;
+                c += (1 - c) * bel * new float3(0.7f, 0.7f, 0.6f);
             }
             else if (pat == CreatureShape.PatShell)
             {

@@ -106,7 +106,7 @@ namespace EvolutionReplay.Trees
             s.mass = mass;
             if (mass > 0) { mx /= mass; mz /= mass; }
             s.comOffset = Math.Sqrt(mx * mx + mz * mz);
-            double rb = b.BaseRadius;
+            double rb = b.PlateRadius;          // the root plate anchors it (at pipeArea 1: the trunk's base)
             // with no wind and no load-bearing wood this is the reference's mass x offset / (300 r^3) / anchorage
             double moment = b.baseGravityMoment + b.baseWindMoment;
             s.windShare = moment > 0 ? b.baseWindMoment / moment : 0;

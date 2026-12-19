@@ -13,6 +13,9 @@ namespace EvolutionReplay
     {
         public CreatureShape shapeNow, shapeBase;
         public Bounds bounds = new Bounds(Vector3.zero, Vector3.one);   // the design's shape, body space
+        // the blueprint's spine offsets shapeNow was built from: mid-drag (no full build) the drawn spine is shapeNow's
+        // nodes moved by how far the blueprint has moved since (SpineNow)
+        public readonly Vector3[] spineShown = new Vector3[CreatureBlueprint.SpineK];
 
         static Func<string, float> Genes(float[] g) => n => SimTables.G.TryGetValue(n, out int i) && i < g.Length ? g[i] : (n == "coat" ? -1f : 0f);
         static float[] F(double[] row) { var f = new float[row.Length]; for (int i = 0; i < f.Length; i++) f[i] = (float)row[i]; return f; }
@@ -23,6 +26,17 @@ namespace EvolutionReplay
         {
             shapeNow = CreatureBuilder.Build(Genes(F(row)), seed, null, shape);
             bounds = ShapeBounds(shapeNow);
+            for (int k = 0; k < spineShown.Length; k++) spineShown[k] = shape != null ? shape.spine[k] : Vector3.zero;
+        }
+
+        /// <summary>Spine node k (body space) as the blueprint has it now: the last build's node, moved along and up by
+        /// the blueprint's change since (in units of the body's size, as the drag moves it).</summary>
+        public Vector3 SpineNow(int k, CreatureBlueprint shape)
+        {
+            Vector3 p = shapeNow.spineCtl[k];
+            if (shape == null) return p;
+            var d = (shape.spine[k] - spineShown[k]) * Mathf.Max(0.05f, shapeNow.S);
+            return p + new Vector3(d.x, d.y, 0f);
         }
 
         static Bounds ShapeBounds(CreatureShape s)
@@ -47,6 +61,9 @@ namespace EvolutionReplay
             // it as drawn): a segment's pivot is on that segment, the end on the last; a leg's hip and knee on the thigh, its
             // foot on the shin
             public readonly List<List<int>> parts = new List<List<int>>();
+            // a leg's shin joints between its knee and foot, per side (PartInfo.mids; on the shin, part parts[side][2]):
+            // drawn only, never handles (the handles stay hip, knee, foot)
+            public readonly List<Vector3[]> mids = new List<Vector3[]>();
         }
 
         /// <summary>Every limb chain in a shape, with its points (legs: hip, knee, foot; other limbs: each joint, then the end).</summary>
@@ -91,6 +108,7 @@ namespace EvolutionReplay
                     pts.Add(segs[segs.Count - 1].tip); ids.Add(index[segs[segs.Count - 1]]);
                 }
                 limb.sides.Add(pts); limb.parts.Add(ids); limb.sideSign.Add(segs[0].side < 0 ? -1f : 1f);
+                limb.mids.Add(segs[0].kind == "leg" ? segs[0].mids : null);
             }
             return list;
         }

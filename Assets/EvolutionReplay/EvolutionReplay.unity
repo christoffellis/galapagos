@@ -288,7 +288,7 @@ MonoBehaviour:
   startAsCreature: 1
   creatureKind: 0
   skipHomepage: 0
-  menuTitle: Evolution
+  menuTitle: Galapagos
   runFolder: D:\Programming\Python\animal-sim\runs\ph_dev
   live: 1
   liveSeed: 5

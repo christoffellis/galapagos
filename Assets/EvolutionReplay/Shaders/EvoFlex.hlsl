@@ -6,6 +6,8 @@
 //     the body's length from -1 at the rump to 1 at the chest. Every cross-section turns with the curve, so the trunk
 //     bends rather than shears. A = (a, c, v, cy), B = (cx, invL, 0, 1). EvoCreatures.BendAt moves the parts fixed to it
 //     (head, legs, tail, fins) the same way: keep the two in step.
+//   modes 3 and 4 (the tide pool's swimmers): a wave down the body and tail, and ripples across a fin; see below and
+//     PondCreatures, which mirrors them for the parts it carries.
 //   mode 2, the head: the jaw drops. What lies below the mouth line (the hinge (A.xy) to the mouth (A.zw)) and forward
 //     of the hinge turns down about it by B.x radians, eased over a band B.y wide about the line, so the dark lip
 //     ridge stretches open like a mouth, shaded as the inside of one (dark red) the wider it gapes. Pale bits (teeth)
@@ -35,7 +37,7 @@ half EvoFlex(inout float3 p, inout float3 n, half3 col)
         float3 m = float3(n.x * cp - n.y * sp, n.x * sp + n.y * cp, n.z);
         n = float3(m.x * ct - m.z * st, m.y, m.x * st + m.z * ct);
     }
-    else if (B.w > 1.5 && abs(B.x) > 1e-4)
+    else if (B.w > 1.5 && B.w < 2.5 && abs(B.x) > 1e-4)
     {
         float2 h = A.xy, d = A.zw - A.xy;
         float L = max(length(d), 1e-5); d /= L;
@@ -53,6 +55,33 @@ half EvoFlex(inout float3 p, inout float3 n, half3 col)
         // the stretched band between the lips: the inside of the mouth
         float inner = 4 * wb * (1 - wb) * fore * saturate(B.x / 0.3) * (1 - step(0.55, mx) * step(mx - mn, 0.12 * mx));
         return saturate(inner * 1.2);
+    }
+    else if (B.w > 2.5 && B.w < 3.5)
+    {
+        // mode 3, a swimmer (Pond): a wave runs from the head down the tail, growing as it goes, so the body and the
+        // fin fold round it ripple like a tadpole's. u = (xHead - x) * invL: 0 at the head, 1 at the tail tip.
+        // A = (amplitude, wave number (radians over the length), phase, xHead), B = (turn bend, invL, 0, 3)
+        float u = clamp((A.w - p.x) * B.y, 0, 1.45);              // (a veil trailing past the tail tip follows it, no wilder)
+        float env = 0.12 + 0.88 * u * u, envD = 1.76 * u;
+        float s, c; sincos(A.y * u - A.z, s, c);
+        float zo = A.x * env * s + B.x * u * u;
+        float dzdu = A.x * (envD * s + env * A.y * c) + 2 * B.x * u;
+        float th = atan(-dzdu * B.y);                         // the slope along x (u runs backwards)
+        float st, ct; sincos(th, st, ct);
+        p = float3(p.x - p.z * st, p.y, zo + p.z * ct);
+        n = float3(n.x * ct - n.z * st, n.y, n.x * st + n.z * ct);
+    }
+    else if (B.w > 3.5 && B.w < 4.5)
+    {
+        // mode 4, a rippling fin (Pond): ripples run out from its root across the membrane, bigger toward the edge.
+        // A = (root xyz, amplitude), B = (wave number, phase, 0, 4)
+        float2 d = p.xz - A.xz;
+        float r = length(d);
+        float s, c; sincos(B.x * r - B.y, s, c);
+        float g = A.w * (s + r * B.x * c);                    // d(offset)/dr
+        p.y += A.w * r * s;
+        float2 dir = d / max(r, 1e-4);
+        n = normalize(n + float3(-g * dir.x, 0, -g * dir.y) * sign(n.y + 1e-4));
     }
     return 0;
 }

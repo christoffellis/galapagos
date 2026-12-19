@@ -87,8 +87,9 @@ namespace EvolutionReplay
             {
                 var data = cam.GetUniversalAdditionalCameraData();
                 data.renderPostProcessing = true;
-                data.antialiasing = AntialiasingMode.SubpixelMorphologicalAntiAliasing;
-                data.antialiasingQuality = AntialiasingQuality.High;
+                // edges come from the pipeline's 4x MSAA (the leaf cards need it: alpha-to-coverage); SMAA on top was a
+                // full-screen pass that changed nothing visible (side-by-side, 2026-12-14)
+                data.antialiasing = AntialiasingMode.None;
                 cam.clearFlags = CameraClearFlags.Skybox;
                 cam.farClipPlane = 1500f;
                 cam.nearClipPlane = 0.1f;
@@ -162,7 +163,7 @@ namespace EvolutionReplay
             float elev = Vector3.Dot(up, sunDir);                 // the sun's height in the sky where we look (-1..1)
             float light = Mathf.Max(0f, elev);
             sun.transform.rotation = Quaternion.LookRotation(-sunDir);
-            Color warm = EvoPalette.Light(62, 0.95f), noon = EvoPalette.Light(63, 1.13f);
+            Color warm = EvoPalette.Light(62, 0.95f) * planet.sunTint, noon = EvoPalette.Light(63, 1.13f) * planet.sunTint;   // the star's light through this air (white: the Sun through Earth's)
             float low = 1f - Mathf.Clamp01(elev * 2.5f);
             sun.color = Color.Lerp(noon, warm, low);
             sun.intensity = 1.9f;                                 // the sun always shines; the night side faces away from it
@@ -173,7 +174,7 @@ namespace EvolutionReplay
             // nights: a blue night sky and a moon opposite the sun; dark (2026-12-08: about 60% darker than before), so
             // night reads as night and the glowing fruit, luminous trees, fireflies and aurora carry it
             float nb = Mathf.Max(0f, nightBrightness);
-            Color skyDay = EvoPalette.Light(43, 0.82f), skyNight = EvoPalette.Light(45, 0.27f) * nb, skyDusk = EvoPalette.Light(62, 0.96f);
+            Color skyDay = EvoPalette.Light(43, 0.82f) * planet.skyTint, skyNight = EvoPalette.Light(45, 0.27f) * nb, skyDusk = EvoPalette.Light(62, 0.96f) * planet.sunTint;
             bool day = elev > -0.05f;
             moon.transform.rotation = Quaternion.LookRotation(sunDir);
             moon.intensity = fullSun && !forceNight ? 0f : 0.2f * nb;
@@ -194,7 +195,7 @@ namespace EvolutionReplay
             if (sky != null)
             {
                 sky.SetFloat("_Exposure", Mathf.Lerp(Mathf.Lerp(0.07f, 1.25f, Mathf.Clamp01(light * 1.3f)), 0.02f, space));
-                sky.SetColor("_SkyTint", Color.Lerp(Color.Lerp(EvoPalette.Light(40, 1.01f), EvoPalette.Light(41, 1.08f), light), Color.black, space));   // a teal alien sky
+                sky.SetColor("_SkyTint", Color.Lerp(Color.Lerp(EvoPalette.Light(40, 1.01f), EvoPalette.Light(41, 1.08f) * planet.skyTint, light), Color.black, space));   // a teal alien sky
                 sky.SetColor("_GroundColor", Color.Lerp(RenderSettings.fogColor, Color.black, space));
             }
             dof.active = depthOfField;

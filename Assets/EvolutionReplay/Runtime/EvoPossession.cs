@@ -90,6 +90,10 @@ namespace EvolutionReplay
             hooked = run; run.onBirth = OnBirth;
         }
 
+        /// <summary>Watch the run's births without taking anyone over, so custom shapes pass to young (a spawned species'
+        /// shape lives on before the player is anyone). Taking an animal over hooks it anyway.</summary>
+        public void Watch(SimRun run) { if (hooked != run) { hooked = run; run.onBirth = OnBirth; } }
+
         /// <summary>A birth in the sim (mother: her slot, -1 for a hatchling): young of the design's maker get the design (and
         /// the first one pays for it); every young gets its custom shape from its parents'.</summary>
         void OnBirth(int s, int mother)
@@ -118,7 +122,7 @@ namespace EvolutionReplay
             int spineOwed = design.SpineOwed;
             if (!design.ApplyTo(ref k, s, true)) { if (mine) hooked.DerivedManaged(s); return; }
             hooked.DerivedManaged(s);
-            int total = Pay(owed, spineOwed);
+            int total = Pay(owed, spineOwed, 0);
             if (first == 0 || total > 0) notice = "A young one is born with your design";
             quests.Done("design", levels);
         }
@@ -137,20 +141,24 @@ namespace EvolutionReplay
                 for (int f = 0; f < LimbChains.PER; f++)
                     k.genes[gi + o + f] = alive ? k.genes[pi + o + f] : design.baseRow[o + f];
             }
+            // and its features (the parts you added or took away, the mouth and every style you picked)
+            foreach (int q in EvoCreatorDesign.FeatureGenes)
+                k.genes[gi + q] = alive ? k.genes[pi + q] : design.baseRow[q];
         }
 
         /// <summary>Spend what the design owes from the limbs' levels (the spine from whichever limbs have points to spare,
         /// the richest first). Returns the points spent.</summary>
-        int Pay(int[] owed, int spineOwed)
+        int Pay(int[] owed, int spineOwed, int featOwed)
         {
             int total = 0;
             for (int c = 0; c < LimbChains.MAXC; c++) { levels.spent[c] += owed[c]; design.paid[c] += owed[c]; total += owed[c]; }
-            for (int q = 0; q < spineOwed; q++)
+            for (int q = 0; q < spineOwed + featOwed; q++)
             {
                 int best = -1, most = 0;
                 for (int c = 0; c < LimbChains.MAXC; c++) { int f = levels.Points(c); if (f > most) { most = f; best = c; } }
                 if (best < 0) break;
-                levels.spent[best]++; design.paidSpine++; total++;
+                levels.spent[best]++; total++;
+                if (q < spineOwed) design.paidSpine++; else design.paidFeat++;
             }
             return total;
         }
@@ -164,12 +172,13 @@ namespace EvolutionReplay
             if (!AliveIn(run) || !design.HasBase || design.parentId != id || !design.AnyChange) return -1;
             int[] owed = new int[LimbChains.MAXC];
             for (int c = 0; c < LimbChains.MAXC; c++) owed[c] = design.Owed(c);
-            Pay(owed, design.SpineOwed);
+            Pay(owed, design.SpineOwed, design.FeatOwed);
             var row = design.Designed(design.edits);
+            var extra = design.FeatTouched();
             var sh = design.ShapeChanged ? design.shape.Clone() : ShapeOf(id)?.Clone();
             int old = id;
             ref var k = ref run.k;
-            id = (int)run.Remake(slot, row);
+            id = (int)run.Remake(slot, row, extra);
             k.ctrlSlot = slot; k.ctrlId = id;
             if (sh != null) { sh.line = true; shapes[id] = sh; }
             line.Remade(old, id);
@@ -275,6 +284,9 @@ namespace EvolutionReplay
             if (kb.bKey.wasPressedThisFrame) Breed(run, data);
             RallyKey(run, data, kb, dt);
             TabKey(run, data, kb, dt);
+#if UNITY_EDITOR
+            if (kb.f9Key.wasPressedThisFrame) TestFireKit(run, data);     // editor testing: fire + hearth kit
+#endif
         }
 
         // ------------------------------------------------------------ eating
@@ -483,19 +495,33 @@ namespace EvolutionReplay
         /// <summary>Holding Q to make a home: seconds into the gathering (-1: not), and where (Unity space).</summary>
         public float HomeGatherT => gatherT;
         public Vector3 HomeGatherAt => gatherAt;
-        public float HomeGather01 => gatherT < 0f ? -1f : Mathf.Clamp01(gatherT / HomeHoldSecs);
+        public float HomeGather01 => gatherT >= 0f ? Mathf.Clamp01(gatherT / HomeHoldSecs) : hearthT >= 0f ? Mathf.Clamp01(hearthT / HomeHoldSecs) : -1f;
         const long RallyCooldown = 200, RallyTicks = 300;
         const double RallyCost = 0.6;
 
         void RallyKey(SimRun run, ReplayData data, Keyboard kb, float dt)
         {
             ref var k = ref run.k;
-            if (kb.qKey.wasPressedThisFrame) { qHeld = 0f; qDone = false; gatherT = -1f; }
+            if (kb.qKey.wasPressedThisFrame) { qHeld = 0f; qDone = false; gatherT = -1f; hearthT = -1f; }
             if (qHeld < 0f) return;
             if (kb.qKey.isPressed)
             {
                 qHeld += dt;
                 if (qDone || qHeld < TapSecs) return;
+                // knowing fire, near your home: the hold builds a hearth there instead (EvoPossession.Hearth)
+                if (gatherT < 0f && hearthT < 0f && HearthHere(run, out string hwhy))
+                {
+                    if (hwhy != null) { notice = hwhy; qDone = true; return; }
+                    hearthT = 0f; hearthGatherAt = HandsAt(run, out _);
+                    return;
+                }
+                if (hearthT >= 0f)
+                {
+                    if (k.last_spd[slot] > 0.05) { notice = "You moved off: the hearth wasn't built"; hearthT = -1f; qDone = true; return; }
+                    hearthT += dt;
+                    if (hearthT >= HomeHoldSecs) { hearthT = -1f; qDone = true; BuildHearth(run); }
+                    return;
+                }
                 if (gatherT < 0f)
                 {
                     // held: can a home go here?
@@ -512,8 +538,9 @@ namespace EvolutionReplay
             else
             {
                 if (gatherT >= 0f) notice = "Hold Q until the ring fills to make a home";
+                else if (hearthT >= 0f) notice = "Hold Q until the ring fills to build the hearth";
                 else if (!qDone && qHeld < TapSecs) Rally(run, data, false);
-                gatherT = -1f;
+                gatherT = -1f; hearthT = -1f;
                 qHeld = -1f;
             }
         }
@@ -570,6 +597,10 @@ namespace EvolutionReplay
                 journal.SetHome(px, py, pz, b);
                 journal.current.colour = new Color((float)k.genes[gi + 12], (float)k.genes[gi + 13], (float)k.genes[gi + 14]);
                 homeMadeAt = Time.realtimeSinceStartup;            // you scrape it out (EvoCreatures) as the ring goes down (EvoNests)
+                if (hearthOn && (hearthAt - EvoPlanet.ToUnity(new Vector3((float)px, (float)py, (float)pz))).magnitude > HearthRange)
+                {   // a home moved away: the old hearth is left behind (cold)
+                    hearthOn = false; hearthLit = false;
+                }
                 notice = n > 0 ? $"A home in the {EvoJournal.BiomeNames[(int)b]} · {n} will stay near it" : $"A home in the {EvoJournal.BiomeNames[(int)b]} (no one heard you)";
             }
             else notice = n == 0 ? "No one of your kind heard you" : n == 1 ? "One answered your call" : $"{n} answered your call";
@@ -809,6 +840,28 @@ namespace EvolutionReplay
                 case "body_len": return up ? "longer body" : "shorter body";
                 case "nest": return up ? "leans to laying eggs" : "leans to live birth";
                 case "body_depth": return up ? "slimmer, taller body" : "broader, lower body";
+                // the form genes (SimTables.FORM: looks only)
+                case "neck_root": return up ? "neck set higher" : "neck set lower";
+                case "knees": return up ? "knees bent forward" : "knees bent back";
+                case "hump": return up ? "a shoulder hump" : "heavier haunches";
+                case "pinch": return up ? "a more segmented body" : "a smoother body";
+                case "skull_len": return up ? "longer skull" : "shorter, deeper skull";
+                case "snout": return up ? "longer snout" : "flatter face";
+                case "hook": return up ? "a hooked snout" : "an upturned snout";
+                case "jaw": return up ? "heavier jaw" : "slimmer jaw";
+                case "crest": return up ? "a bigger crest" : "a smaller crest";
+                case "cheek": return up ? "wider cheeks" : "narrower cheeks";
+                case "keratin": return up ? "more of a beak" : "less of a beak";
+                case "row_peak": return up ? "back growths further forward" : "back growths further back";
+                case "row_span": return up ? "growths along more of the back" : "growths along less of the back";
+                case "row_flat": return up ? "flatter back plates" : "rounder back spines";
+                case "row_web": return up ? "more webbing between back spines" : "less webbing between back spines";
+                case "row_count": return up ? "more, smaller back growths" : "fewer, bigger back growths";
+                case "row_curl": return up ? "back growths swept back" : "back growths leaning forward";
+                case "horn_curl": return up ? "more curled horns" : "straighter horns";
+                case "horn_flat": return up ? "flatter horns" : "rounder horns";
+                case "horn_branch": return up ? "more branched horns" : "less branched horns";
+                case "frill_web": return up ? "a webbed frill" : "a spiny frill";
                 default: return (up ? "more " : "less ") + gene.Replace('_', ' ');
             }
         }

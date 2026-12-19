@@ -77,6 +77,9 @@ namespace EvolutionReplay.Trees
             /// <summary>Where its fruit hangs: the lower quartile of the fruit cells' heights (metres). What an animal
             /// reaching up has to reach (SimKernel.FoodEff), rather than the top of the crown.</summary>
             public double fruitHeight;
+            /// <summary>Where its leaves hang: the lower quartile of the leaf cells' heights (metres), what a browser reaches
+            /// for (SimKernel.bleaf, BrowseEff).</summary>
+            public double leafHeight;
 
             [ThreadStatic] static TreeBody scratch;     // the body is only read here, so each thread grows into one of its own
 
@@ -100,6 +103,10 @@ namespace EvolutionReplay.Trees
                 for (int i = 0; i < body.count; i++) if (body.type[i] == Cell.F) fy.Add(body.end[i].y);
                 fy.Sort();
                 fruitHeight = fy.Count > 0 ? fy[fy.Count / 4] : stats.height;
+                fy.Clear();
+                for (int i = 1; i < leaf.Length; i += 3) fy.Add(leaf[i]);
+                fy.Sort();
+                leafHeight = fy.Count > 0 ? fy[fy.Count / 4] : 0.5 * stats.height;
                 balance = stats.viable ? stats.soloLight * stats.waterFactor / Math.Max(stats.cost, 1e-6) : 0;
             }
 
@@ -107,8 +114,13 @@ namespace EvolutionReplay.Trees
             public double Height => Math.Max(0.3, stats.height * Scale);
             /// <summary>Planet units: how high an animal must reach for most of its fruit (see fruitHeight).</summary>
             public double FruitReach => Math.Max(0.05, fruitHeight * Scale);
+            /// <summary>Planet units: how high a browser must reach for most of its leaves (see leafHeight).</summary>
+            public double LeafReach => Math.Max(0.05, leafHeight * Scale);
             /// <summary>Planet thorns gene: the wood's spikiness (it already pays for the thorns).</summary>
             public double Thorns => Math.Min(1, (genome.traits[0].spikiness + genome.traits[1].spikiness) / 2);
+            /// <summary>How hard the fruit is to open (0..1): its woodiness past 0.3, full at 0.8 (a bush's soft berries ~0, a
+            /// small tree's ~0.15, a jungle tree's nuts ~0.85). What it takes to crack: SimKernel.FoodEff (niches).</summary>
+            public double FruitHard => Math.Min(1, Math.Max(0, (genome.traits[3].woodiness - 0.3) / 0.5));
             /// <summary>Planet wind gene: the fruit's fluff.</summary>
             public double Wind => Math.Min(1, 0.05 + 0.9 * genome.traits[3].spikiness);
             /// <summary>Fruit production relative to a starting tree: fruit cells, and how well the tree pays its way.</summary>

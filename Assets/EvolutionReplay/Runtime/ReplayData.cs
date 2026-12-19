@@ -35,6 +35,9 @@ namespace EvolutionReplay
         // where a chain segment ends (body space)
         [NonSerialized] public int chain = -1;
         [NonSerialized] public Vector3 tip;
+        // a leg's thigh: the joints its shin bends at between the knee and the foot (the hock, a fetlock: body space, on the
+        // shin), so the den studio's bones follow the leg as drawn
+        [NonSerialized] public Vector3[] mids;
         [NonSerialized] public Matrix4x4 shinLocal;   // scratch: the shin's motion, worked out with its thigh's
         [NonSerialized] public bool shinSet;
         public int nv, nt;
@@ -225,6 +228,7 @@ namespace EvolutionReplay
             r.lakeInner = F(Get(world, "lake_inner"));
             r.lakeOuter = F(Get(world, "lake_outer"));
             var pl = Get(world, "planet");
+            EvoPlanet.Warm = 0f;                                  // (a planet run sets its own)
             if (pl != null) r.planet = EvoPlanet.FromJson(O(pl));
             var wat = Get(world, "water");
             if (wat != null)

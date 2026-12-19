@@ -1,0 +1,370 @@
+// Planet Forge particle physics (one substep = HashClear, Insert, Forces, Integrate; gravity and the shadow volume
+// are refreshed once per frame).
+//
+// Matter is a set of spheres. Pieces of one body are held by explicit BONDS (spring + damper, 12 slots each) that
+// break when stretched past their strain limit or heated to melting. Touching solid pieces that meet slowly fuse:
+// each picks its nearest slow, unbonded contact and a bond forms only when the choice is mutual, so both sides of a
+// bond always agree. Unbonded neighbours interact through CONTACTS: Hookean repulsion with a damper, Coulomb friction
+// and a short-range cohesive pull (much stronger when molten: surface tension). All the energy dampers and friction
+// remove becomes HEAT, which conducts between neighbours and radiates from exposed surfaces (T^4). Hot matter melts
+// (no bonds, low friction), boils to vapour (no cohesion, soft pressure) and glows.
+// Gravity: particle masses are binned into a coarse grid of monopoles (mass, centre of mass); the occupied cells are
+// compacted into a list and every particle sums the softened pull of all of them.
+
+#pragma kernel HashClear
+#pragma kernel Insert
+#pragma kernel GravClear
+#pragma kernel GravBin
+#pragma kernel GravCompact
+#pragma kernel Gravity
+#pragma kernel Forces
+#pragma kernel Integrate
+#pragma kernel VolClear
+#pragma kernel VolSplat
+#pragma kernel VolResolve
+
+#include "ForgeCommon.hlsl"
+
+RWStructuredBuffer<Particle> _P;
+RWStructuredBuffer<Deriv> _D;
+RWStructuredBuffer<float4> _Grav;
+RWStructuredBuffer<int> _Bonds;
+RWStructuredBuffer<int> _Prop;
+RWStructuredBuffer<int> _Head;
+RWStructuredBuffer<int> _Next;
+RWStructuredBuffer<float4> _PosR;    // compact copy of position + radius (radius < 0: dead) for the neighbour search
+RWStructuredBuffer<int> _GAcc;       // 4 ints per gravity cell: mass, mass*dx, mass*dy, mass*dz (fixed point)
+RWStructuredBuffer<float4> _GCells;  // compacted occupied cells: centre of mass, mass
+RWStructuredBuffer<uint> _GCount;
+RWStructuredBuffer<uint> _VolAcc;
+RWTexture3D<float> _Vol;
+
+uint _Count, _HashMask, _GRes, _VRes, _ClearCount;
+float _Dt, _Cell;
+float _W, _W2, _Zeta, _BondZeta, _BondStiff, _Shear, _TanRatio;
+float _Mu, _CohS, _CohL, _AdhRange, _StickV, _BondBreak;
+float _HeatGain, _Cond, _Rad, _TBg, _MaxSpeed;
+float3 _GOrigin; float _GCell; float _Eps2; float _G;
+float3 _VOrigin; float _VVoxel;
+
+#define MSCALE 256.0
+
+int3 CellOf(float3 p) { return (int3)floor(p / _Cell); }
+
+// strain at which the bond between two particles snaps: weaker near melting, stronger for iron. Symmetric in the pair.
+float BreakStrain(float compA, float compC, float tmax, float meltMin)
+{
+    float thermal = saturate((meltMin - tmax) / (0.3 * meltMin));
+    return _BondBreak * (0.6 + 0.8 * min(compA, compC)) * lerp(0.3, 1.0, thermal);
+}
+uint HashCell(int3 c) { return (((uint)c.x * 73856093u) ^ ((uint)c.y * 19349663u) ^ ((uint)c.z * 83492791u)) & _HashMask; }
+
+// ------------------------------------------------------------------------------------------------- spatial hash
+
+[numthreads(256, 1, 1)]
+void HashClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ClearCount) _Head[id.x] = -1;
+}
+
+[numthreads(128, 1, 1)]
+void Insert(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count) return;
+    Particle p = _P[i];
+    _PosR[i] = float4(p.pos, Alive(p) ? p.radius : -1.0);
+    if (!Alive(p)) { _Next[i] = -1; return; }
+    int prev;
+    InterlockedExchange(_Head[HashCell(CellOf(p.pos))], (int)i, prev);
+    _Next[i] = prev;
+}
+
+// ------------------------------------------------------------------------------------------------- gravity
+
+[numthreads(256, 1, 1)]
+void GravClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ClearCount) _GAcc[id.x] = 0;
+    if (id.x == 0) _GCount[0] = 0;
+}
+
+[numthreads(128, 1, 1)]
+void GravBin(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count) return;
+    Particle p = _P[i];
+    if (!Alive(p)) return;
+    float3 g = (p.pos - _GOrigin) / _GCell;
+    int3 c = clamp((int3)floor(g), 0, (int)_GRes - 1);
+    float3 rel = clamp(g - (float3(c) + 0.5), -0.5, 0.5);
+    uint gi = ((uint)c.z * _GRes + (uint)c.y) * _GRes + (uint)c.x;
+    int mq = (int)(p.mass * MSCALE + 0.5);
+    InterlockedAdd(_GAcc[gi * 4 + 0], mq);
+    InterlockedAdd(_GAcc[gi * 4 + 1], (int)round(rel.x * mq));
+    InterlockedAdd(_GAcc[gi * 4 + 2], (int)round(rel.y * mq));
+    InterlockedAdd(_GAcc[gi * 4 + 3], (int)round(rel.z * mq));
+}
+
+[numthreads(256, 1, 1)]
+void GravCompact(uint3 id : SV_DispatchThreadID)
+{
+    uint gi = id.x;
+    if (gi >= _GRes * _GRes * _GRes) return;
+    int m = _GAcc[gi * 4];
+    if (m <= 0) return;
+    uint x = gi % _GRes, y = (gi / _GRes) % _GRes, z = gi / (_GRes * _GRes);
+    float3 rel = float3(_GAcc[gi * 4 + 1], _GAcc[gi * 4 + 2], _GAcc[gi * 4 + 3]) / (float)m;
+    float3 com = _GOrigin + (float3(x, y, z) + 0.5 + rel) * _GCell;
+    uint slot;
+    InterlockedAdd(_GCount[0], 1u, slot);
+    _GCells[slot] = float4(com, m / MSCALE);
+}
+
+// every thread walks the same cell list in the same order, so the loads are cache broadcasts
+[numthreads(128, 1, 1)]
+void Gravity(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count) return;
+    uint n = _GCount[0];
+    float3 pos = _P[i].pos;
+    float3 acc = 0;
+    [loop] for (uint j = 0; j < n; j++)
+    {
+        float4 c = _GCells[j];
+        float3 d = c.xyz - pos;
+        float r2 = dot(d, d) + _Eps2;
+        acc += c.w * d * rsqrt(r2 * r2 * r2);
+    }
+    _Grav[i] = float4(acc * _G, 0);
+}
+
+// ------------------------------------------------------------------------------------------------- forces & heat
+
+[numthreads(128, 1, 1)]
+void Forces(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count) return;
+    Particle a = _P[i];
+    Deriv o = (Deriv)0;
+    if (!Alive(a)) { _D[i] = o; _Prop[i] = -1; return; }
+
+    float meltA = MeltT(a.comp), vapA = VaporT(a.comp), cpA = HeatCap(a.comp);
+    float heatW = a.mass * cpA;
+
+    int b[BOND_SLOTS];
+    int nFree = 0;
+    [unroll] for (int k = 0; k < BOND_SLOTS; k++) { b[k] = _Bonds[i * BOND_SLOTS + k]; nFree += b[k] < 0 ? 1 : 0; }
+    bool changed = false;
+
+    float3 f = 0;
+    float power = 0, burst = 0, cond = 0, ncount = 0, worst = 0;
+    float3 nsum = 0;
+
+    // ---- bonds
+    [unroll] for (int kb = 0; kb < BOND_SLOTS; kb++)
+    {
+        int j = b[kb];
+        if (j < 0) continue;
+        Particle c = _P[j];
+        float3 dv = c.pos - a.pos;
+        float d = length(dv);
+        float3 n = dv / max(d, 1e-6);
+        float rest = a.radius + c.radius;
+        float strain = (d - rest) / rest;
+        float tmax = max(a.temp, c.temp);
+        float meltMin = min(meltA, MeltT(c.comp));
+        float sb = BreakStrain(a.comp, c.comp, tmax, meltMin);
+        float mEff = 2.0 * a.mass * c.mass / (a.mass + c.mass);
+        float kk = _W2 * mEff * _BondStiff;
+        if (!Alive(c) || strain > sb || strain < -0.45 || tmax >= meltMin)
+        {
+            if (strain > sb) burst += 0.25 * kk * (d - rest) * (d - rest);   // our half of the strain energy a snap releases
+            b[kb] = -1; changed = true;
+            continue;
+        }
+        float3 vrel = c.vel - a.vel;
+        float vn = dot(vrel, n);
+        float3 vt = vrel - vn * n;
+        float cn = 2.0 * _BondZeta * _W * mEff * sqrt(_BondStiff);
+        float cs = cn * _Shear;
+        f += (kk * (d - rest) + cn * vn) * n + cs * vt;
+        power += 0.5 * (cn * vn * vn + cs * dot(vt, vt));
+        float wc = c.mass * HeatCap(c.comp);
+        cond += (c.temp - a.temp) * (2.0 * wc / (heatW + wc));
+        nsum -= n; ncount += 1.0;
+        worst = max(worst, abs(strain) / sb);
+    }
+
+    // ---- contacts with everything else nearby (27 cells; a bucket shared by two cells is walked once)
+    int3 c0 = CellOf(a.pos);
+    int best = -1; float bestD = 1e9;
+    float adhK = 1.0 + _AdhRange;
+    uint seen[27];
+    uint nSeen = 0;
+    for (int dz = -1; dz <= 1; dz++)
+    for (int dy = -1; dy <= 1; dy++)
+    for (int dx = -1; dx <= 1; dx++)
+    {
+        uint hb = HashCell(c0 + int3(dx, dy, dz));
+        bool dup = false;
+        for (uint sI = 0; sI < nSeen; sI++) dup = dup || (seen[sI] == hb);
+        if (dup) continue;
+        seen[nSeen++] = hb;
+        int j = _Head[hb];
+        uint guard = 0;
+        [loop] while (j >= 0 && guard++ < 512)
+        {
+            float4 pr = _PosR[j];          // 16-byte rejection test before touching the full particle
+            int jn = _Next[j];
+            float3 dv = pr.xyz - a.pos;
+            float d2 = dot(dv, dv);
+            float rest = a.radius + pr.w;
+            float reach = rest * 1.3;
+            if ((uint)j != i && pr.w > 0 && d2 < reach * reach && d2 > 1e-12)
+            {
+                bool bonded = false;
+                [unroll] for (int q = 0; q < BOND_SLOTS; q++) bonded = bonded || (b[q] == j);
+                if (!bonded)
+                {
+                    Particle c = _P[j];
+                    float d = sqrt(d2);
+                    float3 n = dv / d;
+                    float tmax = max(a.temp, c.temp);
+                    float meltMin = min(meltA, MeltT(c.comp));
+                    float vapMin = min(vapA, VaporT(c.comp));
+                    bool liquid = tmax >= meltMin;
+                    bool vapor = tmax >= vapMin;
+                    float mEff = 2.0 * a.mass * c.mass / (a.mass + c.mass);
+                    float kk = _W2 * mEff;
+                    float cn = 2.0 * _Zeta * _W * mEff;
+                    float3 vrel = c.vel - a.vel;
+                    float vn = dot(vrel, n);
+
+                    nsum -= n; ncount += 1.0;
+                    float wc = c.mass * HeatCap(c.comp);
+                    cond += (c.temp - a.temp) * (2.0 * wc / (heatW + wc));
+
+                    // vapour pushes on a wider, softer shell so a hot plume expands; gas collisions are nearly
+                    // elastic (light damping, no heat), or one boiling particle would boil its neighbours in a chain
+                    float restE = vapor ? rest * 1.3 : rest;
+                    float kE = vapor ? kk * 0.2 : kk;
+                    float cE = vapor ? cn * 0.25 : cn;
+                    float overlap = restE - d;
+                    if (overlap > 0)
+                    {
+                        float fr = kE * overlap - cE * vn;
+                        f -= fr * n;
+                        if (!vapor) power += 0.5 * cn * vn * vn;
+                        float3 vt = vrel - vn * n;
+                        float vtl = length(vt);
+                        if (vtl > 1e-5 && !vapor)
+                        {
+                            float mu = liquid ? _Mu * 0.05 : _Mu;
+                            float cap = mu * (max(kk * overlap, 0) + (liquid ? 0 : _CohS * kk * rest));
+                            float ft = min(cn * _TanRatio * vtl, cap);
+                            f += ft * vt / vtl;
+                            power += 0.5 * ft * vtl;
+                        }
+                    }
+                    if (!vapor && d < rest * adhK)
+                    {
+                        float A = (liquid ? _CohL : _CohS) * kk * rest;
+                        A *= saturate((rest * adhK - d) / (rest * _AdhRange * 0.5));
+                        f += A * n;
+                    }
+                    // fuse only well inside the breaking strain (hysteresis), or hot bonds would form and snap every substep
+                    if (nFree > 0 && !liquid && d < rest * (1.0 + 0.35 * BreakStrain(a.comp, c.comp, tmax, meltMin)) && length(vrel) < _StickV && d < bestD)
+                    { bestD = d; best = j; }
+                }
+            }
+            j = jn;
+        }
+    }
+
+    if (changed) { [unroll] for (int kw = 0; kw < BOND_SLOTS; kw++) _Bonds[i * BOND_SLOTS + kw] = b[kw]; }
+
+    float T = a.temp;
+    float surf = saturate((11.0 - ncount) / 7.0);
+    float rad = _Rad * 1e-11 * surf * (T * T * T * T - _TBg * _TBg * _TBg * _TBg) / cpA;
+    o.acc = f / a.mass;
+    o.dT = _HeatGain * (power + burst / _Dt) / heatW + _Cond * cond - rad;
+    o.nrm = nsum;
+    o.surf = surf;
+    o.info = float4(worst, ncount, power / a.mass, 0);
+    _D[i] = o;
+    _Prop[i] = nFree > 0 ? best : -1;
+}
+
+// ------------------------------------------------------------------------------------------------- integrate
+
+[numthreads(128, 1, 1)]
+void Integrate(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count) return;
+    Particle p = _P[i];
+    if (!Alive(p)) return;
+    Deriv d = _D[i];
+
+    // fuse: a bond forms when both picked each other this substep
+    int j = _Prop[i];
+    uint nb = 0;
+    bool placed = !(j >= 0 && _Prop[j] == (int)i);
+    [unroll] for (int k = 0; k < BOND_SLOTS; k++)
+    {
+        int s = _Bonds[i * BOND_SLOTS + k];
+        if (s < 0 && !placed) { _Bonds[i * BOND_SLOTS + k] = j; s = j; placed = true; }
+        nb += s >= 0 ? 1u : 0u;
+    }
+    p.flags = (p.flags & ~0xF00u) | (min(nb, 15u) << 8);
+
+    float3 v = p.vel + (d.acc + _Grav[i].xyz) * _Dt;
+    float sp = length(v);
+    if (sp > _MaxSpeed) v *= _MaxSpeed / sp;
+    p.vel = v;
+    p.pos += v * _Dt;
+    p.temp = clamp(p.temp + d.dT * _Dt, _TBg, 25000.0);
+    _P[i] = p;
+}
+
+// ------------------------------------------------------------------------------------------------- shadow volume
+// Occupancy (fraction of each voxel filled with matter) for sun shadows and ambient occlusion in the render shaders.
+
+[numthreads(256, 1, 1)]
+void VolClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ClearCount) _VolAcc[id.x] = 0;
+}
+
+[numthreads(128, 1, 1)]
+void VolSplat(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count) return;
+    Particle p = _P[i];
+    if (!Alive(p) || p.temp >= VaporT(p.comp)) return;
+    // trilinear splat onto the voxel centres around the particle, so occupancy (and its gradient) is smooth
+    float3 g = (p.pos - _VOrigin) / _VVoxel - 0.5;
+    if (any(g < 0) || any(g >= (float)_VRes - 1.0)) return;
+    uint3 c = (uint3)g;
+    float3 f = g - (float3)c;
+    float frac = 4.18879 * p.radius * p.radius * p.radius / (_VVoxel * _VVoxel * _VVoxel) / 0.74;
+    [unroll] for (uint k = 0; k < 8; k++)
+    {
+        uint3 o = uint3(k & 1u, (k >> 1) & 1u, (k >> 2) & 1u);
+        float3 wv = lerp(1.0 - f, f, (float3)o);
+        uint3 q = c + o;
+        InterlockedAdd(_VolAcc[(q.z * _VRes + q.y) * _VRes + q.x], (uint)(frac * wv.x * wv.y * wv.z * 4096.0 + 0.5));
+    }
+}
+
+[numthreads(4, 4, 4)]
+void VolResolve(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= _VRes)) return;
+    _Vol[id] = min(_VolAcc[(id.z * _VRes + id.y) * _VRes + id.x] / 4096.0, 1.0);
+}

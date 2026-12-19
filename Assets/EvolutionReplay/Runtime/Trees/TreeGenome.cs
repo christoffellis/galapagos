@@ -102,10 +102,10 @@ namespace EvolutionReplay.Trees
             new[] { 0.208, 0.701, 0.378, 0.000, 0.746, 0.724, 0.656, 0.182, -1.200 },
             new[] { 0.976, 0.839, 0.518, -0.582, 0.638 }, new[] { 0.700, 1.000, 0.707, 0.545 });
 
-        /// <summary>Jungle tree: ~17.5 m, a clear trunk under the lowest ~half, crown ~12 m wide; ~940 fruit cells.
-        /// Robust: ~88% of its once-mutated copies are viable (treesim check10, seed 2). Its height is held by the
-        /// 4,000-cell compute guard (TreeModel.maxCells), not by physics.</summary>
-        public static TreeGenome JungleTree() => Make("TTB", "FLLF", 0.100, 0.994, 0.447, 20,
+        /// <summary>Jungle tree: ~28 m (14 units; 32 passes, was 20 at ~18 m), a clear trunk under the lowest ~half, crown
+        /// ~12 m wide. ~85% of its once-mutated copies are viable (pipeArea 1/3; nicheprobe cap). More passes grow the trunk
+        /// on up; a bigger cell guard (TreeModel.maxCells) only widens the crown and costs viability.</summary>
+        public static TreeGenome JungleTree() => Make("TTB", "FLLF", 0.100, 0.994, 0.447, 32,
             new[] { 0.687, 0.818, 0.418, 0.000, 0.777, 0.188, 0.679, 0.406, 0.226 },
             new[] { 0.335, 0.726, 0.507, 0.075, 0.982, 0.000, -0.366, 0.670, 0.199 },
             new[] { 0.120, 0.767, 0.903, 0.797, 0.977, 0.812, -0.034, 0.004, 0.601 },

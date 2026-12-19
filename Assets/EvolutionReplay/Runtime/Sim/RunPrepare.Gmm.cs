@@ -93,7 +93,8 @@ namespace EvolutionReplay.Sim
         {
             if (usable != null) return;
             var u = new List<int>();
-            for (int q = 0; q < NG; q++) if (IS_MIRROR[q] == 0 && HI[q] > LO[q]) u.Add(q);
+            // (not the form genes: neutral looks, they would only add drift noise to the split)
+            for (int q = 0; q < NG; q++) if (IS_MIRROR[q] == 0 && IS_FORM[q] == 0 && HI[q] > LO[q]) u.Add(q);
             usable = u.ToArray();
         }
 
