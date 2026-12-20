@@ -110,9 +110,10 @@ namespace EvolutionReplay
             return d <= pd.r ? 1f : d >= pd.r + pd.fade ? 0f : 1f - Mathf.SmoothStep(0f, 1f, (d - pd.r) / pd.fade);
         }
 
-        void Level(List<Pad> want)
+        /// <summary>Every grid corner's direction, bucketed (CornersNear finds the corners round a point without testing all).</summary>
+        void EnsureCorners()
         {
-            if (cornerDirs == null)
+            if (cornerDirs != null) return;
             {
                 cornerDirs = new Vector3[6 * PS * PS];
                 for (int f = 0; f < 6; f++)
@@ -132,6 +133,35 @@ namespace EvolutionReplay
                 var fill = (int[])cbStart.Clone();
                 for (int k = 0; k < cornerDirs.Length; k++) cbItems[fill[bin[k]]++] = k;
             }
+        }
+
+        /// <summary>The grid corners within R of a point on the planet (c on the sphere of BaseR), added to into.</summary>
+        void CornersNear(Vector3 c, float R, HashSet<int> into)
+        {
+            EnsureCorners();
+            float R2 = R * R;
+            // every corner within R has each direction component within R / BaseR of c's (one bucket of slack for rounding)
+            float rr = R / BaseR; var cu = c / BaseR;
+            int x0 = Mathf.Max(0, CBin(cu.x - rr) - 1), x1 = Mathf.Min(CB - 1, CBin(cu.x + rr) + 1);
+            int y0 = Mathf.Max(0, CBin(cu.y - rr) - 1), y1 = Mathf.Min(CB - 1, CBin(cu.y + rr) + 1);
+            int z0 = Mathf.Max(0, CBin(cu.z - rr) - 1), z1 = Mathf.Min(CB - 1, CBin(cu.z + rr) + 1);
+            for (int bx = x0; bx <= x1; bx++)
+                for (int by = y0; by <= y1; by++)
+                    for (int bz = z0; bz <= z1; bz++)
+                    {
+                        int q = (bx * CB + by) * CB + bz;
+                        for (int s = cbStart[q], e = cbStart[q + 1]; s < e; s++)
+                        {
+                            int k = cbItems[s];
+                            var d = cornerDirs[k] * BaseR - c;
+                            if (d.sqrMagnitude < R2) into.Add(k);
+                        }
+                    }
+        }
+
+        void Level(List<Pad> want)
+        {
+            EnsureCorners();
             // each pad's level: the ground at its middle as the bigger pads have levelled it (the biggest first), so a
             // hearth beside the home is levelled onto the home's terrace rather than cutting a step into it
             var pads = new List<Pad>(want);
@@ -147,27 +177,7 @@ namespace EvolutionReplay
             }
             // the corners the old pads or the new ones reach
             var touched = new HashSet<int>();
-            void Reach(Pad pd)
-            {
-                var c = pd.p.normalized * BaseR; float R = pd.r + pd.fade + 0.5f, R2 = R * R;
-                // every corner within R has each direction component within R / BaseR of c's (one bucket of slack for rounding)
-                float rr = R / BaseR; var cu = c / BaseR;
-                int x0 = Mathf.Max(0, CBin(cu.x - rr) - 1), x1 = Mathf.Min(CB - 1, CBin(cu.x + rr) + 1);
-                int y0 = Mathf.Max(0, CBin(cu.y - rr) - 1), y1 = Mathf.Min(CB - 1, CBin(cu.y + rr) + 1);
-                int z0 = Mathf.Max(0, CBin(cu.z - rr) - 1), z1 = Mathf.Min(CB - 1, CBin(cu.z + rr) + 1);
-                for (int bx = x0; bx <= x1; bx++)
-                    for (int by = y0; by <= y1; by++)
-                        for (int bz = z0; bz <= z1; bz++)
-                        {
-                            int q = (bx * CB + by) * CB + bz;
-                            for (int s = cbStart[q], e = cbStart[q + 1]; s < e; s++)
-                            {
-                                int k = cbItems[s];
-                                var d = cornerDirs[k] * BaseR - c;
-                                if (d.sqrMagnitude < R2) touched.Add(k);
-                            }
-                        }
-            }
+            void Reach(Pad pd) => CornersNear(pd.p.normalized * BaseR, pd.r + pd.fade + 0.5f, touched);
             foreach (var pd in padsOn) Reach(pd);
             foreach (var pd in pads) Reach(pd);
             padsOn.Clear(); padsOn.AddRange(pads); padsH.Clear(); padsH.AddRange(hs);
@@ -183,6 +193,15 @@ namespace EvolutionReplay
                 grid[k] = h;
                 SmMark(k / (PS * PS), (k / PS) % PS, k % PS);
             }
+            PatchMesh(touched, old);
+            groundVersion++;
+            smDirty = true;                        // the spline normals follow (EvoWorld.Smooth)
+        }
+
+        /// <summary>The terrain mesh where these grid corners moved (old: the grid before): the cells round them and their
+        /// neighbours (whose smooth normals lean on them), patched in place and uploaded by runs of rows.</summary>
+        void PatchMesh(HashSet<int> touched, float[] old)
+        {
             // the mesh: the cells round every corner that moved, and their neighbours (whose smooth normals lean on them)
             var cells = new HashSet<int>();                // f * PG * PG + i * PG + j
             foreach (int k in touched)
@@ -240,8 +259,6 @@ namespace EvolutionReplay
                 terrainMesh.SetVertexBufferData(v, start, start, count, 0, F);
                 a = e + 1;
             }
-            groundVersion++;
-            smDirty = true;                        // the spline normals follow (EvoWorld.Smooth)
         }
     }
 }

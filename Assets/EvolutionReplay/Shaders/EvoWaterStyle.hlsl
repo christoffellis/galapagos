@@ -102,6 +102,47 @@ float3 EvoWaterRipple(float3 pw, float3 up, float t, float amp)
     return normalize(up - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * amp * far);
 }
 
+// ---- rain on the water: rings spreading from where the drops land, where it rains (EvoClimate.hlsl EvoRain), not
+// where it snows, and only while the rain is falling round the camera (_EvoRainShow, EvoWeatherFx, eased). Each cell of
+// a 3D grid (cut by the surface) holds one drop at a time: it lands at a random spot, its ring spreads and fades, then
+// the next lands somewhere else in the cell. Two grids, offset, so the rings don't line up. The rings bend the normal
+// (they catch the light) and return a little brightness. Gone past ~40 m, where a ring would be under a pixel.
+float _EvoRainShow;
+
+float EvoRingLayer(float3 pw, float3 up, float t, float cell, float seed, float dens, inout float3 bend)
+{
+    float3 c = floor(pw / cell);
+    float period = 0.85 + 0.3 * EvoHash13(c + seed);
+    float ph = t / period + EvoHash13(c + seed + 7.1);
+    float cyc = floor(ph), tt = frac(ph);
+    float3 h = float3(EvoHash13(c + cyc * 17.3 + seed), EvoHash13(c + cyc * 31.7 + seed + 3.3), EvoHash13(c + cyc * 11.1 + seed + 5.9));
+    if (EvoHash13(c + cyc * 7.7 + seed + 9.4) > dens) return 0;              // no drop here this time (light rain)
+    float3 ctr = (c + 0.3 + 0.4 * h) * cell;
+    float3 v = pw - ctr; v -= up * dot(v, up);                                // across the surface
+    float dist = length(v);
+    float r = tt * 0.3 * cell, w = (0.018 + 0.03 * tt) * cell;
+    float fadeT = (1 - tt) * (1 - tt);
+    float x = (dist - r) / w;
+    float ring = exp(-x * x) * fadeT;
+    bend += (v / max(dist, 1e-4)) * (2 * x / w * ring) * 0.004 * cell;        // the slope of the ring's bump
+    float splash = exp(-dist * dist / (0.0009 * cell * cell)) * smoothstep(0.18, 0.0, tt);   // the drop going in
+    return ring + splash * 1.5;
+}
+
+half EvoRainRings(inout float3 n, float3 pw, float3 up, float t)
+{
+    if (_EvoRainShow <= 0.001 || _EvoPlanetR <= 0) return 0;
+    float far = saturate(1.6 - distance(_WorldSpaceCameraPos, pw) / 25.0) * saturate(1 - length(fwidth(pw)) * 5);
+    if (far <= 0.001) return 0;
+    float k = _EvoRainShow * EvoRainK(pw) * smoothstep(0.1, 0.16, EvoTemperature(pw));
+    if (k <= 0.001) return 0;
+    float3 bend = 0;
+    float b = EvoRingLayer(pw, up, t, 1.1, 0.0, 0.35 + 0.6 * k, bend)
+            + EvoRingLayer(pw + 0.55, up, t * 1.13, 0.8, 41.0, 0.25 + 0.55 * k, bend);
+    n = normalize(n - bend * k * far);
+    return (half)saturate(b * k * far);
+}
+
 struct EvoUnder
 {
     half3 bed;       // the scene under the water (refracted)

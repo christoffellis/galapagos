@@ -30,6 +30,10 @@ float EvoRain(float3 p)
     return saturate(0.5 + 0.7 * wr);
 }
 
+float _EvoRainForce;          // tests: rain everywhere (EvoWeatherFx.force)
+// how hard it rains here, 0..1, where the rain band is wet enough to fall (wet ground, rings on the water, the drops)
+float EvoRainK(float3 p) { return max(smoothstep(0.6, 0.8, EvoRain(p)), _EvoRainForce); }
+
 float EvoCloudNoise(float3 p)
 {
     float3 i = floor(p), f = frac(p);

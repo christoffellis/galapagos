@@ -27,6 +27,9 @@ namespace EvolutionReplay
         /// <summary>Someone else is flying the camera (the game's opening): no orbiting, picking or swinging in behind the
         /// animal; yaw, pitch and distance are theirs to set.</summary>
         public bool hold;
+        /// <summary>A world tool has the left button (EvoReplayDirector.Terra): it neither orbits nor picks; the right button
+        /// still orbits and the wheel zooms.</summary>
+        public bool toolMouse;
         float lastClickAt = -10f;
         float lastDrag = -10f;
         Vector3 smoothTarget;
@@ -39,6 +42,8 @@ namespace EvolutionReplay
         Vector3 refFwd = Vector3.forward;       // planet: the "forward" yaw is measured from, carried along the surface
 
         public float cinematicShotSeconds = 14f;
+        /// <summary>The farthest the camera zooms out (planet: the whole globe in view).</summary>
+        public float MaxDistance { get; private set; } = 600f;
         bool Planet => data.IsPlanet;
         float R => data.IsPlanet ? data.planet.R : 0f;
 
@@ -75,11 +80,13 @@ namespace EvolutionReplay
         {
             var mouse = Mouse.current; var kb = Keyboard.current;
             float maxDist = Planet ? R * 4.5f : 600f;
+            MaxDistance = maxDist;
             if (mouse != null && !blockMouse && !hold)
             {
                 Vector2 d = mouse.delta.ReadValue();
-                if (mouse.leftButton.wasPressedThisFrame || mouse.rightButton.wasPressedThisFrame) { pressPos = mouse.position.ReadValue(); dragged = false; }
-                if (mouse.leftButton.isPressed || mouse.rightButton.isPressed)
+                bool leftDown = mouse.leftButton.wasPressedThisFrame && !toolMouse, leftHeld = mouse.leftButton.isPressed && !toolMouse;
+                if (leftDown || mouse.rightButton.wasPressedThisFrame) { pressPos = mouse.position.ReadValue(); dragged = false; }
+                if (leftHeld || mouse.rightButton.isPressed)
                 {
                     if ((mouse.position.ReadValue() - pressPos).sqrMagnitude > 16) dragged = true;
                     if (dragged) { yaw += d.x * 0.25f; pitch = Mathf.Clamp(pitch - d.y * 0.2f, 3f, 85f); cinematic = false; lastDrag = Time.realtimeSinceStartup; }
@@ -88,7 +95,8 @@ namespace EvolutionReplay
                 float s = mouse.scroll.ReadValue().y;
                 if (s > 0.01f) distance *= 0.88f; else if (s < -0.01f) distance *= 1.14f;
                 distance = Mathf.Clamp(distance, 2.5f, maxDist);
-                if (mouse.leftButton.wasReleasedThisFrame && !dragged && !possessed) Pick(animals, creatures, mouse.position.ReadValue());
+                if (toolMouse) { }
+                else if (mouse.leftButton.wasReleasedThisFrame && !dragged && !possessed) Pick(animals, creatures, mouse.position.ReadValue());
                 else if (mouse.leftButton.wasReleasedThisFrame && !dragged && possessed && Planet
                          && world.RayToSurface(cam.ScreenPointToRay(mouse.position.ReadValue()), out var hit))
                 {

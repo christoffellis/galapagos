@@ -160,6 +160,7 @@ namespace EvolutionReplay
                 waterFrameCount++;
             }
             if (f.water.Count > 0) TrimWater();
+            if (f.waterRedo.HasValue) ReplaceNewestWater(f.waterRedo.Value);
             endTick = Mathf.Max(endTick, (int)run.tick);
             f.Clear();
             if (endTick - LiveHistoryTicks - trimmedTo > LiveHistoryTicks / 4) TrimHistory(endTick - LiveHistoryTicks);
@@ -187,6 +188,36 @@ namespace EvolutionReplay
                     while (k + 1 < l.Count && l[k + 1].tick <= before) k++;
                     if (k > 0) l.RemoveRange(0, k);
                 }
+        }
+
+        /// <summary>Bumped when a held water epoch is replaced (the land was reshaped: SimRun.Terra), so the world rebuilds
+        /// its ground and water even though the epoch hasn't moved on.</summary>
+        public int waterVersion;
+
+        /// <summary>The water worked out again for the land the player reshaped: it replaces the newest epoch held.</summary>
+        void ReplaceNewestWater((sbyte[] frame, short[] surf, List<DamP> dams, sbyte[] still, float[] rivers) w)
+        {
+            int nn = waterCells;
+            lock (decodedWater) lock (decodedSurf) lock (decodedStill) lock (decodedRivers)
+            {
+                int rel = waterFrameCount - 1 - waterBase;
+                if (rel < 0) return;
+                if (waterFrames != null && w.frame != null && waterFrames.Length >= (rel + 1) * nn) Buffer.BlockCopy(w.frame, 0, waterFrames, rel * nn, nn);
+                if (waterSurfFrames != null && w.surf != null)
+                {
+                    int sf = waterSurfFrames.Length / nn;
+                    if (sf > 0) Buffer.BlockCopy(w.surf, 0, waterSurfFrames, (sf - 1) * nn * 2, nn * 2);
+                }
+                if (stillFrames != null && w.still != null)
+                {
+                    int sf = stillFrames.Length / nn;
+                    if (sf > 0) Buffer.BlockCopy(w.still, 0, stillFrames, (sf - 1) * nn, nn);
+                    if (riverFrames.Count > 0 && w.rivers != null) riverFrames[riverFrames.Count - 1] = w.rivers;
+                }
+                if (damsP.Count > 0 && w.dams != null) damsP[damsP.Count - 1] = w.dams;
+                decodedWater.Clear(); decodedSurf.Clear(); decodedStill.Clear(); decodedRivers.Clear();
+            }
+            waterVersion++;
         }
 
         /// <summary>Drop water epochs older than the window (the world's worker thread reads these under the same locks).</summary>

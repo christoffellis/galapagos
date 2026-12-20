@@ -31,7 +31,10 @@ namespace EvolutionReplay.Sim
         }
 
         public sealed class Lake { public int[] cells; public double spill, bottom; public double[] centre; public int area; }
-        public sealed class River { public double[] pts; public double phase; public bool toSea; public double cAmp, cPeriod, cPhase; public int Count => pts.Length / 3; }
+        public sealed class River { public double[] pts; public double phase; public bool toSea; public double cAmp, cPeriod, cPhase; public int Count => pts.Length / 3;
+            /// <summary>Water gathered on top of the land's own (acc), growing to this at the mouth: a river the player made
+            /// (SimRun.AddRiver) carries it, so it isn't a trickle where the land itself gathers little. 0 for the land's own rivers.</summary>
+            public double flow; }
         sealed class Oxbow { public double[] pts, w, lev; public double dry; }
         sealed class Dam { public int river; public double[] p; public double baseH, H, reach, fill; public int age, life; }
 
@@ -46,6 +49,62 @@ namespace EvolutionReplay.Sim
         public int[] volcanoVents; public int[][] volcanoCrater, volcanoRim;
         /// <summary>The gradient again, after E has been reshaped.</summary>
         public void Regrade() => G = Gradient(E);
+
+        /// <summary>The gradient again at these cells only (and nothing else), after the player reshaped the land there
+        /// (SimRun.Terra): pass the reshaped cells and their neighbours.</summary>
+        public void RegradeCells(List<int> cells)
+        {
+            foreach (int i in cells)
+            {
+                double gx = 0, gy = 0, gz = 0; int m = 0;
+                for (int ox = -1; ox <= 1; ox++)
+                    for (int oy = -1; oy <= 1; oy++)
+                    {
+                        int j = T[i * TW + (ox + K) * S + (oy + K)];
+                        if (j < 0 || j == i) continue;
+                        double dx = C[j * 3] - C[i * 3], dy = C[j * 3 + 1] - C[i * 3 + 1], dz = C[j * 3 + 2] - C[i * 3 + 2];
+                        double w = (E[j] - E[i]) / (dx * dx + dy * dy + dz * dz);
+                        gx += w * dx; gy += w * dy; gz += w * dz; m++;
+                    }
+                G[i * 3] = m > 0 ? gx * 2 / m : 0; G[i * 3 + 1] = m > 0 ? gy * 2 / m : 0; G[i * 3 + 2] = m > 0 ? gz * 2 / m : 0;
+            }
+        }
+
+        /// <summary>The sea after the land at these cells was reshaped: sea floor raised above the water becomes land, and
+        /// land dug below sea level next to the sea floods (on through any low ground it opens up to).</summary>
+        public void ReflowSea(List<int> cells)
+        {
+            var q = new List<int>();
+            foreach (int c in cells)
+            {
+                if (ocean[c] && E[c] > 0.05) ocean[c] = false;
+                else if (!ocean[c] && E[c] < 0.0)
+                    for (int n = 0; n < TW; n++) { int j = T[c * TW + n]; if (j >= 0 && ocean[j]) { ocean[c] = true; q.Add(c); break; } }
+            }
+            for (int h = 0; h < q.Count && q.Count < nc; h++)
+            {
+                int c = q[h];
+                for (int n = 0; n < TW; n++)
+                {
+                    int j = T[c * TW + n];
+                    if (j < 0 || ocean[j] || E[j] >= 0.0 || island[j]) continue;
+                    ocean[j] = true; q.Add(j);
+                }
+            }
+        }
+
+        /// <summary>A river the player laid (SimRun.AddRiver): its line from spring to mouth (sim space, 3 per point; resampled
+        /// and put on the sphere here), carrying flow on top of what the land gathers. It meanders, dries and floods from
+        /// now on like the land's own.</summary>
+        public River AddRiver(double[] pts, double flow, uint seed)
+        {
+            var P = Resample(pts);
+            var r = new SimRng(seed);
+            var s = new River { pts = P, phase = r.Uniform(0, 6.28), toSea = ocean[CellOfPt(P, P.Length / 3 - 1)],
+                                cAmp = r.Uniform(0.2, 0.45), cPeriod = r.Uniform(60, 140), cPhase = r.Uniform(0, 6.28), flow = flow };
+            rivers.Add(s);
+            return s;
+        }
         public double[] acc; public int[] down;
         public bool[] ocean, island;
         public readonly List<Lake> lakes = new List<Lake>();
@@ -754,7 +813,7 @@ namespace EvolutionReplay.Sim
         double Flow(River s) => Math.Min(1.0, Math.Max(0.1, 0.75 + s.cAmp * Math.Sin(2 * Math.PI * epoch / s.cPeriod + s.cPhase)));
 
         /// <summary>Width (grows with the water gathered) and water level (just below the valley floor) along a river.</summary>
-        void RiverProfile(double[] P, double phase, bool toSea, out double[] width, out double[] level, out int[] cells)
+        void RiverProfile(double[] P, double phase, bool toSea, out double[] width, out double[] level, out int[] cells, double flow = 0.0)
         {
             int m = P.Length / 3;
             width = new double[m]; level = new double[m]; cells = new int[m];
@@ -762,7 +821,8 @@ namespace EvolutionReplay.Sim
             for (int i = 0; i < m; i++)
             {
                 int c = cells[i] = CellOfPt(P, i);
-                width[i] = (0.7 + 0.55 * Math.Log(1 + acc[c] / 140.0)) * (1 + 0.15 * Math.Sin(P[i * 3] * 0.07 + P[i * 3 + 2] * 0.05 + phase));
+                double a = flow > 0.0 ? acc[c] + flow * (0.35 + 0.65 * i / Math.Max(1.0, m - 1.0)) : acc[c];
+                width[i] = (0.7 + 0.55 * Math.Log(1 + a / 140.0)) * (1 + 0.15 * Math.Sin(P[i * 3] * 0.07 + P[i * 3 + 2] * 0.05 + phase));
                 run = Math.Min(run, E[c] - 0.3);
                 level[i] = toSea ? Math.Max(run, 0.02) : run;
             }
@@ -846,7 +906,7 @@ namespace EvolutionReplay.Sim
         void RiverNow(int si, out double[] w, out double[] level, out bool[] keep)
         {
             var s = rivers[si]; int m = s.Count;
-            RiverProfile(s.pts, s.phase, s.toSea, out var width, out level, out _);
+            RiverProfile(s.pts, s.phase, s.toSea, out var width, out level, out _, s.flow);
             double fl = Flow(s);
             keep = new bool[m]; for (int i = 0; i < m; i++) keep[i] = true;
             foreach (var d in dams)
@@ -1056,7 +1116,7 @@ namespace EvolutionReplay.Sim
                 {
                     int mm = Q.Length / 3;
                     if (mm <= gap + 2) break;
-                    RiverProfile(Q, s.phase, false, out var w, out _, out _);
+                    RiverProfile(Q, s.phase, false, out var w, out _, out _, s.flow);
                     int ci = -1, cj = -1;
                     for (int i = 0; i < mm && ci < 0; i++)
                         for (int j = mm - 1; j > i + gap; j--)
@@ -1069,7 +1129,7 @@ namespace EvolutionReplay.Sim
                     {
                         var op = new double[(cj - 1 - (ci + 2)) * 3];
                         Array.Copy(Q, (ci + 2) * 3, op, 0, op.Length);
-                        RiverProfile(op, s.phase, false, out var ow, out var ol, out _);
+                        RiverProfile(op, s.phase, false, out var ow, out var ol, out _, s.flow);
                         oxbows.Add(new Oxbow { pts = op, w = ow, lev = ol, dry = 1.0 });
                     }
                     var cut = new double[(ci + 1 + mm - cj) * 3];

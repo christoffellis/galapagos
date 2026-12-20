@@ -147,9 +147,13 @@ namespace EvolutionReplay.Sim
         public readonly List<byte[]> bushTrack = new List<byte[]>();
         public readonly List<(sbyte[] frame, short[] surf, List<ReplayData.DamP> dams, sbyte[] still, float[] rivers)> water =
             new List<(sbyte[], short[], List<ReplayData.DamP>, sbyte[], float[])>();
+        /// <summary>The water worked out again mid-epoch after the player reshaped the land (SimRun.Terra): it replaces the
+        /// newest epoch's (no new epoch starts).</summary>
+        public (sbyte[] frame, short[] surf, List<ReplayData.DamP> dams, sbyte[] still, float[] rivers)? waterRedo;
         public void Clear()
         {
             snapshots.Clear(); births.Clear(); deaths.Clear(); kills.Clear(); story.Clear(); events.Clear(); plants.Clear(); nests.Clear(); bushTrack.Clear(); water.Clear();
+            waterRedo = null;
         }
     }
 
@@ -1473,8 +1477,16 @@ namespace EvolutionReplay.Sim
         void StartWater()
         {
             if (waterTask != null) return;
-            mainThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            SettleTerra();                  // (a refresh after the player reshaped the land reads the rivers Evolve moves)
             water.Evolve(wrng);
+            HookWaterJobs();
+            waterTask = System.Threading.Tasks.Task.Run(ComputeWater);
+        }
+
+        /// <summary>The water's Burst jobs, asked for on the worker, run from the main thread (PumpWater).</summary>
+        void HookWaterJobs()
+        {
+            mainThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
             water.jobHook = (start, finish) =>
             {
                 if (System.Threading.Thread.CurrentThread.ManagedThreadId == mainThreadId) { start().Complete(); finish(); return; }
@@ -1483,13 +1495,12 @@ namespace EvolutionReplay.Sim
                 item.Item3.Wait();
                 if (item.Item4[0] != null) throw item.Item4[0];
             };
-            waterTask = System.Threading.Tasks.Task.Run(ComputeWater);
         }
 
         /// <summary>Start the worker's jobs and hand back the finished ones (main thread; cheap when there are none).</summary>
         void PumpWater()
         {
-            if (waterTask == null) return;
+            if (waterTask == null && terraTask == null) return;
             while (wjobQ.TryDequeue(out var js))
             {
                 try { wjobRun.Add((js.start(), js.finish, js.done, js.err)); }
@@ -1508,6 +1519,7 @@ namespace EvolutionReplay.Sim
         /// <summary>The worked-out epoch, waiting for it (and keeping its jobs going) if it isn't done yet.</summary>
         WaterNext TakeWater()
         {
+            SettleTerra();
             if (waterTask == null) { water.Evolve(wrng); return ComputeWater(); }   // (not started ahead: a run that began mid-way)
             while (!waterTask.IsCompleted) { PumpWater(); System.Threading.Thread.Yield(); }
             PumpWater();
@@ -1517,27 +1529,39 @@ namespace EvolutionReplay.Sim
         }
 
         /// <summary>Let a pending epoch finish (before anything reads the water whole: the end of a run, dispose).</summary>
-        void SettleWater() { if (waterTask != null) { while (!waterTask.IsCompleted) { PumpWater(); System.Threading.Thread.Yield(); } PumpWater(); } }
+        void SettleWater() { SettleTerra(); if (waterTask != null) { while (!waterTask.IsCompleted) { PumpWater(); System.Threading.Thread.Yield(); } PumpWater(); } }
 
         void WaterEpoch()
         {
             long tw = SimProf.Now;
             var wn = TakeWater();
-            var nw = wn.nw; var nn = wn.nn; var nf = wn.nf;
             SimProf.Lap(SimProf.W_FIELD, ref tw);
+            ApplyWater(wn, true);
+            SimProf.Lap(SimProf.W_REST, ref tw);
+        }
+
+        /// <summary>The worked-out water goes in: at an epoch (recorded, and a new epoch for the viewer), or mid-epoch after
+        /// the player reshaped the land (SimRun.Terra: the newest epoch is replaced, nothing recorded).</summary>
+        void ApplyWater(WaterNext wn, bool epoch)
+        {
+            var nw = wn.nw; var nn = wn.nn; var nf = wn.nf;
             Array.Copy(nw, wsd, nwc); Array.Copy(nf, fresh, nwc);
             k.wsd.CopyFrom(nw); k.wnear.CopyFrom(nn); k.fresh.CopyFrom(nf);
             var qf = wn.qf; var qs = wn.qs; var qst = wn.qst; var rl = wn.rl;
-            WriteShorts(wsurf, qs);
-            WriteSbytes(wframes, qf); nWframes++;
-            WriteSbytes(wstill, qst); WriteRiverLines(wrivers, rl);
+            if (epoch)
+            {
+                WriteShorts(wsurf, qs);
+                WriteSbytes(wframes, qf); nWframes++;
+                WriteSbytes(wstill, qst); WriteRiverLines(wrivers, rl);
+            }
             if (cfg.live)
             {
                 var dl = new List<ReplayData.DamP>();
                 foreach (var d in water.damLog[water.damLog.Count - 1])
                     dl.Add(new ReplayData.DamP { p = EvoPlanet.ToUnity(new UnityEngine.Vector3((float)d[0], (float)d[1], (float)d[2])),
                                                  t = EvoPlanet.ToUnity(new UnityEngine.Vector3((float)d[3], (float)d[4], (float)d[5])), fill = (float)d[6] });
-                feed.water.Add((qf, qs, dl, qst, rl));
+                if (epoch) feed.water.Add((qf, qs, dl, qst, rl));
+                else feed.waterRedo = (qf, qs, dl, qst, rl);
             }
             RefreshCellSets();
             if (cfg.fire) FuelBase();
@@ -1552,7 +1576,6 @@ namespace EvolutionReplay.Sim
             for (int b = 0; b < NB; b++) Habitat(b);
             foreach (int b in drowned) { k.bvig[b] = 0.0; k.berries[b] = 0.0; k.bfallow[b] = 1; }    // its slot frees at once
             BuildRiverMap();
-            SimProf.Lap(SimProf.W_REST, ref tw);
         }
 
         // replay "planet1" snapshot (layout: SimKernel.PackSnapshot), packed in Burst and written in one go

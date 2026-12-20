@@ -240,54 +240,58 @@ namespace EvolutionReplay.Sim
             }
             var crater = new int[vents.Count][]; var rim = new int[vents.Count][];
             for (int vi = 0; vi < vents.Count; vi++)
-            {
-                int v = vents[vi];
-                double vx = C[v * 3], vy = C[v * 3 + 1], vz = C[v * 3 + 2], vl = Math.Sqrt(vx * vx + vy * vy + vz * vz);
-                double ux = vx / vl, uy = vy / vl, uz = vz / vl;
-                double ex = -uy, ey = ux, ez = 0.0, el = Math.Sqrt(ex * ex + ey * ey);    // a frame on the ground there
-                if (el < 1e-6) { ex = 1; ey = 0; el = 1; }
-                ex /= el; ey /= el;
-                double nx = uy * ez - uz * ey, ny = uz * ex - ux * ez, nz = ux * ey - uy * ex;
-                double breachAz = vr.Uniform(0, 2 * Math.PI);
-                var near = new List<int>(); var dist = new List<double>(); var az = new List<double>();
-                for (int c = 0; c < nwc; c++)
-                {
-                    double dx = C[c * 3] - vx, dy = C[c * 3 + 1] - vy, dz = C[c * 3 + 2] - vz;
-                    double d = dx * dx + dy * dy + dz * dz;
-                    if (d >= CONE_R * CONE_R) continue;
-                    near.Add(c); dist.Add(Math.Sqrt(d)); az.Add(Math.Atan2(dx * nx + dy * ny + dz * nz, dx * ex + dy * ey + dz * ez));
-                }
-                // the cone and the lip of the rim, on the land as it was; the notch cut through the rim
-                double rimSum = 0; int rimN = 0;
-                for (int q = 0; q < near.Count; q++)
-                {
-                    int c = near[q]; double d = dist[q];
-                    if (d < CRATER_R) continue;
-                    double t = 1.0 - d / CONE_R, x = (d - CRATER_R) / 2.5;
-                    E[c] += CONE_H * t * t + CRATER_LIP * Math.Exp(-x * x);
-                    if (d < CRATER_R + 2.0) { rimSum += E[c]; rimN++; }
-                }
-                double rimE = rimN > 0 ? rimSum / rimN : E[v] + CONE_H;
-                // the bowl: from the rim down to a floor CRATER_DEEP below it
-                var fl = new List<int>(); var rl = new List<int>();
-                for (int q = 0; q < near.Count; q++)
-                {
-                    int c = near[q]; double d = dist[q];
-                    if (d < CRATER_R)
-                    {
-                        double r = d / CRATER_R;
-                        E[c] = rimE - CRATER_DEEP * (1.0 - r * r);
-                        if (d < CRATER_R - 1.5) fl.Add(c);
-                    }
-                    double da = Math.Abs(Math.IEEERemainder(az[q] - breachAz, 2 * Math.PI));
-                    if (d > CRATER_R - 2.0 && d < CRATER_R + 8.0 && da < 0.4)
-                        E[c] -= BREACH_DEEP * (1.0 - da / 0.4) * (1.0 - Math.Max(0.0, d - CRATER_R) / 8.0);
-                    if (d >= CRATER_R && d < CRATER_R + 2.5) rl.Add(c);
-                }
-                crater[vi] = fl.ToArray(); rim[vi] = rl.ToArray();
-            }
+                ShapeVent(vents[vi], vr.Uniform(0, 2 * Math.PI), out crater[vi], out rim[vi]);
             water.volcanoVents = vents.ToArray(); water.volcanoCrater = crater; water.volcanoRim = rim;
             water.Regrade();
+        }
+
+        /// <summary>One volcano built into the ground at cell v (ShapeVolcanoes; a new one the player raises, SimRun.Terra):
+        /// the cone, the crater bowl and the notch in its rim, facing breachAz. crater: its floor cells; rim: its rim's.</summary>
+        void ShapeVent(int v, double breachAz, out int[] craterOut, out int[] rimOut)
+        {
+            var E = water.E; var C = water.C;
+            double vx = C[v * 3], vy = C[v * 3 + 1], vz = C[v * 3 + 2], vl = Math.Sqrt(vx * vx + vy * vy + vz * vz);
+            double ux = vx / vl, uy = vy / vl, uz = vz / vl;
+            double ex = -uy, ey = ux, ez = 0.0, el = Math.Sqrt(ex * ex + ey * ey);    // a frame on the ground there
+            if (el < 1e-6) { ex = 1; ey = 0; el = 1; }
+            ex /= el; ey /= el;
+            double nx = uy * ez - uz * ey, ny = uz * ex - ux * ez, nz = ux * ey - uy * ex;
+            var near = new List<int>(); var dist = new List<double>(); var az = new List<double>();
+            for (int c = 0; c < nwc; c++)
+            {
+                double dx = C[c * 3] - vx, dy = C[c * 3 + 1] - vy, dz = C[c * 3 + 2] - vz;
+                double d = dx * dx + dy * dy + dz * dz;
+                if (d >= CONE_R * CONE_R) continue;
+                near.Add(c); dist.Add(Math.Sqrt(d)); az.Add(Math.Atan2(dx * nx + dy * ny + dz * nz, dx * ex + dy * ey + dz * ez));
+            }
+            // the cone and the lip of the rim, on the land as it was; the notch cut through the rim
+            double rimSum = 0; int rimN = 0;
+            for (int q = 0; q < near.Count; q++)
+            {
+                int c = near[q]; double d = dist[q];
+                if (d < CRATER_R) continue;
+                double t = 1.0 - d / CONE_R, x = (d - CRATER_R) / 2.5;
+                E[c] += CONE_H * t * t + CRATER_LIP * Math.Exp(-x * x);
+                if (d < CRATER_R + 2.0) { rimSum += E[c]; rimN++; }
+            }
+            double rimE = rimN > 0 ? rimSum / rimN : E[v] + CONE_H;
+            // the bowl: from the rim down to a floor CRATER_DEEP below it
+            var fl = new List<int>(); var rl = new List<int>();
+            for (int q = 0; q < near.Count; q++)
+            {
+                int c = near[q]; double d = dist[q];
+                if (d < CRATER_R)
+                {
+                    double r = d / CRATER_R;
+                    E[c] = rimE - CRATER_DEEP * (1.0 - r * r);
+                    if (d < CRATER_R - 1.5) fl.Add(c);
+                }
+                double da = Math.Abs(Math.IEEERemainder(az[q] - breachAz, 2 * Math.PI));
+                if (d > CRATER_R - 2.0 && d < CRATER_R + 8.0 && da < 0.4)
+                    E[c] -= BREACH_DEEP * (1.0 - da / 0.4) * (1.0 - Math.Max(0.0, d - CRATER_R) / 8.0);
+                if (d >= CRATER_R && d < CRATER_R + 2.5) rl.Add(c);
+            }
+            craterOut = fl.ToArray(); rimOut = rl.ToArray();
         }
 
         /// <summary>The volcanoes (as ShapeVolcanoes built them): their crater floors hold lava from the start.</summary>
@@ -333,6 +337,7 @@ namespace EvolutionReplay.Sim
             if (tick % FIRE_STEP == 0)
             {
                 VolcanoTick();
+                if (fissures.Count > 0) FissureTick();        // (the player's: SimRun.Terra)
                 if (burning.Count > 0) SpreadStep();
                 if (fireStoryT >= 0 && tick >= fireStoryT) WildfireStory();
                 if (nearDirty) RebuildNear();
@@ -491,43 +496,51 @@ namespace EvolutionReplay.Sim
                     continue;
                 }
                 RefreshPlantsIn();
-                for (int f = v.fronts.Count - 1; f >= 0; f--)
-                {
-                    int cur = v.fronts[f];
-                    double tot = 0.0;
-                    for (int q = 0; q < TW; q++)
-                    {
-                        int n = T[cur * TW + q];
-                        if (n < 0 || n == cur || fireLv[n] == SimKernel.FIRE_LAVA || inCrater[n]) continue;
-                        double drop = E[cur] - E[n] + 0.02;
-                        if (drop > 0.0) tot += drop;
-                    }
-                    if (tot <= 0.0 || v.runs[f] >= FLOW_MAX) { v.fronts.RemoveAt(f); v.runs.RemoveAt(f); continue; }   // a hollow: it pools and sets
-                    double pick = frng.Random() * tot; int next = -1;
-                    for (int q = 0; q < TW; q++)
-                    {
-                        int n = T[cur * TW + q];
-                        if (n < 0 || n == cur || fireLv[n] == SimKernel.FIRE_LAVA || inCrater[n]) continue;
-                        double drop = E[cur] - E[n] + 0.02;
-                        if (drop <= 0.0) continue;
-                        next = n; pick -= drop;
-                        if (pick <= 0.0) break;
-                    }
-                    if (wsd[next] > 0.0) { v.fronts.RemoveAt(f); v.runs.RemoveAt(f); continue; }        // it hisses into the water and stops
-                    LavaAt(next, burning);
-                    v.fronts[f] = next; v.runs[f] += 1;
-                    if (frng.Random() < 0.3)
-                    {   // the flow widens: a cell beside it that isn't above it
-                        int s = T[next * TW + frng.Integers(TW)];
-                        if (s >= 0 && fireLv[s] != SimKernel.FIRE_LAVA && !inCrater[s] && wsd[s] <= 0.0 && E[s] <= E[next] + 0.05) LavaAt(s, burning);
-                    }
-                }
+                AdvanceFronts(v.fronts, v.runs);
                 if (frng.Random() < 0.35)
                 {   // a burning bomb lands round the crater
                     var C = water.C; int c0 = v.vent;
                     SimPlanet.OffsetPoint(C[c0 * 3], C[c0 * 3 + 1], C[c0 * 3 + 2], frng.Normal(0, 9), frng.Normal(0, 9), out double x, out double y, out double z);
                     int b = SimPlanet.CellOf(x, y, z, PlanetWater.NW);
                     if (fireLv[b] == 0 && Fuel(b) >= FUEL_MIN) Ignite(b, burning);
+                }
+            }
+        }
+
+        /// <summary>Lava fronts (a volcano's flows, a fissure's) each move a cell downhill (spreading a little sideways); a
+        /// front stops in a hollow, in water, or when it has run FLOW_MAX cells.</summary>
+        void AdvanceFronts(List<int> fronts, List<int> runs)
+        {
+            var E = water.E; var T = water.T; int TW = PlanetWater.TW;
+            for (int f = fronts.Count - 1; f >= 0; f--)
+            {
+                int cur = fronts[f];
+                double tot = 0.0;
+                for (int q = 0; q < TW; q++)
+                {
+                    int n = T[cur * TW + q];
+                    if (n < 0 || n == cur || fireLv[n] == SimKernel.FIRE_LAVA || inCrater[n]) continue;
+                    double drop = E[cur] - E[n] + 0.02;
+                    if (drop > 0.0) tot += drop;
+                }
+                if (tot <= 0.0 || runs[f] >= FLOW_MAX) { fronts.RemoveAt(f); runs.RemoveAt(f); continue; }   // a hollow: it pools and sets
+                double pick = frng.Random() * tot; int next = -1;
+                for (int q = 0; q < TW; q++)
+                {
+                    int n = T[cur * TW + q];
+                    if (n < 0 || n == cur || fireLv[n] == SimKernel.FIRE_LAVA || inCrater[n]) continue;
+                    double drop = E[cur] - E[n] + 0.02;
+                    if (drop <= 0.0) continue;
+                    next = n; pick -= drop;
+                    if (pick <= 0.0) break;
+                }
+                if (wsd[next] > 0.0) { fronts.RemoveAt(f); runs.RemoveAt(f); continue; }        // it hisses into the water and stops
+                LavaAt(next, burning);
+                fronts[f] = next; runs[f] += 1;
+                if (frng.Random() < 0.3)
+                {   // the flow widens: a cell beside it that isn't above it
+                    int s = T[next * TW + frng.Integers(TW)];
+                    if (s >= 0 && fireLv[s] != SimKernel.FIRE_LAVA && !inCrater[s] && wsd[s] <= 0.0 && E[s] <= E[next] + 0.05) LavaAt(s, burning);
                 }
             }
         }

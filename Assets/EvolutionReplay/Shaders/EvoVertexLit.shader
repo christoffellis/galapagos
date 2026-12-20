@@ -287,13 +287,36 @@ Shader "Evolution/VertexLit"
                 return float2(dome, ring);
             }
 
-            float EvoGroundHeight(float3 wp, float grassK, float sandK, float soilK, float rockK, float landK, float dirtK,
-                                  float wetK, float canopy, float fine, out float grassH, float earthK = 0)
+            // Mountain rock (STYLE.md: smooth big forms, the detail painted in; soft blue-grey like the stones on it):
+            // soft layers in the cliffs. s counts the layers up the height (warped, so they wander and tilt); each is a
+            // flat tread then a short rise, so a slope reads as a stair of rounded ledges. Shared by the bump and the
+            // colour (the rises a step darker, the treads catching moss).
+            float EvoRockLayers(float3 wp, out float rise)
             {
+                float hgt = _EvoPlanetR > 0 ? length(wp) - _EvoPlanetR : wp.y;
+                float s = hgt * 0.45 + (EvoNoise(wp * 0.07 + 5) - 0.5) * 4.0 + (EvoNoise(wp * 0.23 + 9) - 0.5) * 0.9;
+                float f = frac(s);
+                rise = smoothstep(0.4, 1.0, f);
+                return floor(s) + rise - s;                 // the stair less the slope: in [-0.4, 0], periodic
+            }
+
+            float EvoRockHeight(float3 wp)
+            {
+                float rise;
+                float ledge = EvoRockLayers(wp, rise);
+                float lumps = EvoNoise(wp * 0.55 + 13) * 0.65 + EvoNoise(wp * 1.6 + 17) * 0.35;   // big soft boulders
+                float grain = EvoNoise(wp * 7.0 + 21);
+                return ledge * 0.55 + lumps * 0.35 + grain * 0.035;   // (gentle: steep cones went striped)
+            }
+
+            float EvoGroundHeight(float3 wp, float grassK, float sandK, float soilK, float rockK, float landK, float dirtK,
+                                  float wetK, float canopy, float fine, out float grassH, float earthK = 0, float mossK = 0)
+            {
+                float mossCav;
+                float mossH = mossK > 0.001 ? EvoMossCushion(wp, 1.1, mossCav) : 0;   // moss cushions on the rock
                 grassH = EvoNoise(wp * 1.5) * 0.65 + EvoNoise(wp * 3.8 + 11) * 0.28 + EvoNoise(wp * 9.0 + 23) * 0.07;
                 float sandH = EvoNoise(wp * 9.0 + 3) * 0.6 + (EvoNoise(wp * 22.0 + 7) - 0.5) * 0.4 * fine + 0.2;
-                float crack = 1 - abs(EvoNoise(wp * 2.2 + 31) * 2 - 1);
-                float rockH = crack * crack * crack + 0.3 * EvoNoise(wp * 7.0 + 13);
+                float rockH = EvoRockHeight(wp);
                 float dirtH = EvoNoise(wp * 4.5 + 17) * 0.7 + EvoNoise(wp * 11.0 + 19) * 0.3;
                 float3 upv = normalize(wp);
                 float3 along = normalize(cross(upv, float3(0, 1, 0)) + float3(1e-4, 0, 1e-4));
@@ -302,7 +325,8 @@ Shader "Evolution/VertexLit"
                 return grassK * grassH * 0.15 * (1 + 0.4 * canopy) * (1 - 0.6 * earthK)
                      + earthK * (peb * 0.02 + dirtH * 0.03)
                      + sandK * soilK * sandH * 0.03
-                     + rockK * landK * rockH * 0.06
+                     + rockK * landK * rockH
+                     + mossK * mossH * 0.3
                      + dirtK * soilK * dirtH * 0.07
                      + wetK * (ripple * ripple * 0.03 * fine + sandH * 0.008);
             }
@@ -400,6 +424,17 @@ Shader "Evolution/VertexLit"
                 plate = EvoNoise3(q * (fibre * 0.4) + a * sAl * (fibre * 0.06) + 3.0);
                 return plate * 0.35 - crev;
             }
+            // moss's cushions in the light: the bump from their height a small step either way (amp: their height in
+            // metres), shade down between them, and a soft lit top
+            void EvoMossBump(inout half3 albedo, inout float3 n, float3 p, float f, float amp, float k, float3 t1, float3 t2, float e)
+            {
+                float cav, c1, c2;
+                float h0 = EvoMossCushion(p, f, cav);
+                float h1 = EvoMossCushion(p + t1 * e, f, c1), h2 = EvoMossCushion(p + t2 * e, f, c2);
+                n = normalize(n - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * amp * k);
+                albedo *= lerp(1, (0.72 + 0.28 * h0) * (1 + 0.08 * h0 * h0), k);
+            }
+
             half EvoSurfaceDetail(inout half3 albedo, inout float3 n, float4 surf, float3 p, float3 up)
             {
                 float kind = surf.x; float3 a = surf.yzw;
@@ -423,7 +458,9 @@ Shader "Evolution/VertexLit"
                         float upF = saturate((dot(n, up) - 0.45) * 2.5), base = smoothstep(0.45, 0.0, dot(p, up)) * saturate(abs(dot(a, up)) * 2 - 0.6);
                         float mossN = EvoNoise3(p * 3.1 + 11.0) * 0.7 + EvoNoise3(p * 11.0 + 5.0) * 0.3;
                         float moss = saturate(max(upF * 0.8, base) * smoothstep(0.5, 0.64, mossN) * 1.4);
-                        albedo = lerp(albedo, _MossCol.rgb * (0.82 + 0.36 * EvoNoise3(p * 26.0) * fine), moss);
+                        albedo = lerp(albedo, EvoLeafHue(_MossCol.rgb) * (0.82 + 0.36 * EvoNoise3(p * 26.0) * fine), moss);
+                        float eM = clamp(fw * 0.75, 0.003, 0.02);
+                        EvoMossBump(albedo, n, p, 22.0, 0.012, moss * coarse, t1, t2, eM);
                         sheenOut = 0.3 * moss;
                     }
                 }
@@ -445,7 +482,12 @@ Shader "Evolution/VertexLit"
                     albedo = lerp(albedo, albedo * half3(0.72, 0.58, 0.45), b * 0.6 * coarse);
                 }
                 else
-                {   // moss (5): velvet, a fine fuzz of light and dark and a soft sheen at the edge
+                {   // moss (5): the colour this world's plants favour; soft cushions (swollen in the vertex shader too),
+                    // velvet over them, a fine fuzz of light and dark and a soft sheen at the edge
+                    albedo = EvoLeafHue(albedo);
+                    float eM = clamp(fw * 0.75, 0.003, 0.02);
+                    EvoMossBump(albedo, n, p, 9.0, 0.022, coarse, t1, t2, eM);          // (as the swelling: same cushions)
+                    EvoMossBump(albedo, n, p, 30.0, 0.005, fine, t1, t2, eM);           // and small tufts on them
                     albedo *= lerp(1, 0.8 + 0.4 * EvoNoise3(p * 32.0), fine) * (0.9 + 0.2 * EvoNoise3(p * 5.0));
                     sheenOut = 0.45;
                 }
@@ -463,6 +505,16 @@ Shader "Evolution/VertexLit"
                 posOS = EvoEmerge(posOS, v.emerge);
                 #endif
                 float3 wp = TransformObjectToWorld(posOS);
+                #if defined(_EVO_FOLIAGE) && !defined(_EVO_SKIN) && !defined(_EVO_TEXTURED) && !defined(_EVO_GROUND)
+                if (v.surf.x > 4.5 && v.surf.x < 5.5)
+                {
+                    // moss (5) swells in soft cushions, so its outline is lumpy too, not only its shading. Pushed out,
+                    // never in: the depth and shadow passes draw the unswollen surface, which stays just behind it
+                    float3 mp = wp - TransformObjectToWorld(float3(0, 0, 0));
+                    float mcav;
+                    wp += normalize(TransformObjectToWorldNormal(nrmOS)) * EvoMossCushion(mp, 9.0, mcav) * 0.022;
+                }
+                #endif
                 #if defined(_EVO_SWAY) || defined(_EVO_BREATHE)
                 // motion by height above the plant's base, in world units (any model scale works)
                 float3 root = TransformObjectToWorld(float3(0, 0, 0));
@@ -691,6 +743,7 @@ Shader "Evolution/VertexLit"
                 }
                 #endif
                 half groundRock = 0;
+                half groundWet = 0;
                 half3 volcEmit = 0;
                 #if defined(_EVO_GROUND)
                 {
@@ -720,7 +773,7 @@ Shader "Evolution/VertexLit"
                     // break the rock's edge up with a little noise, so it wanders instead of following the triangles
                     float edgeN = EvoNoise(wp * 0.45 + 51) * 0.7 + EvoNoise(wp * 1.3 + 53) * 0.3;
                     float rockE = saturate(rockK + (edgeN - 0.5) * 0.9 * saturate(rockK * (1 - rockK) * 4));
-                    albedo = lerp(albedo, SRGBToLinear(half3(0.498, 0.439, 0.541)), saturate(rockE - rockK) * 0.8);   // palette 6
+                    // (the rock's own colour, below, follows the wandering edge)
                     rockK = rockE;
                     groundRock = rockK;
                     if (_EvoPlanetR > 0)
@@ -757,9 +810,8 @@ Shader "Evolution/VertexLit"
                         wetK = wetS;                 // (ground.z is the river distance on the planet, not wetness)
                         rockK *= 1 - wetS;
                     }
-                    // rock is chiselled: lean toward each triangle's flat face by the rock amount (soft ground stays smooth)
-                    float3 faceN = i.faceWS.xyz;
-                    if (dot(faceN, faceN) > 0.25) n = normalize(lerp(n, normalize(faceN), rockK * 0.4));   // (a hint: the style keeps big forms soft)
+                    // (rock used to lean toward each triangle's flat face here: chiselled facets, which the style has no
+                    // place for. Its forms stay as smooth as the rest; its detail is the layers below.)
                     float landK = 1 - wetK;
                     float soilK = (1 - rockK) * landK;                       // anything that isn't rock or under water
                     float grassK = (1 - sandK) * (1 - dirtK) * soilK;
@@ -815,19 +867,82 @@ Shader "Evolution/VertexLit"
                         float under = canopy * (1 - sandK) * soilK;
                         albedo = lerp(albedo, forestC, under * 0.45) * (1 - 0.12 * under);
                     }
+                    float rockMoss = 0;
+                    if (rockK > 0.001)
+                    {
+                        // Rock, painted: cool blue-grey (palette 7, as the stones lying on it) a step down in value, warmer
+                        // and darker in big patches, streaked down the slope by the rain, the layers' rises in shade, and
+                        // lime moss on the treads and the flatter tops (as the stones' moss caps) where it is mild
+                        float3 upR = _EvoPlanetR > 0 ? normalize(wp) : float3(0, 1, 0);
+                        float hgtR = _EvoPlanetR > 0 ? length(wp) - _EvoPlanetR : wp.y;
+                        half3 stoneC = SRGBToLinear(half3(0.608, 0.671, 0.698)) * 0.78;            // palette 7
+                        half3 deepC = SRGBToLinear(half3(0.384, 0.333, 0.396));                    // palette 2
+                        half3 paleC = SRGBToLinear(half3(0.780, 0.863, 0.816)) * 0.8;              // palette 8
+                        float bigR = EvoNoise(wp * 0.05 + 71) * 0.65 + EvoNoise(wp * 0.17 + 73) * 0.35;
+                        half3 rc = lerp(deepC, stoneC, smoothstep(0.2, 0.7, bigR));
+                        rc = lerp(rc, paleC, smoothstep(0.62, 0.9, bigR) * 0.45);
+                        float3 lat = wp - upR * dot(wp, upR);                                       // streaks: long down the slope
+                        float streak = EvoNoise(lat * 0.9 + upR * hgtR * 0.06 + 77);
+                        rc *= 0.9 + 0.18 * streak;
+                        float rise;
+                        EvoRockLayers(wp, rise);
+                        float riseBand = rise * (1 - rise) * 4;                                     // mid-rise: the ledge's face
+                        rc *= 1 - 0.08 * riseBand - 0.04 * rise;
+                        float Tm = _EvoPlanetR > 0 ? EvoGroundTemperature(wp) : 0.5;
+                        float mild = smoothstep(0.2, 0.32, Tm) * (1 - smoothstep(0.84, 0.95, Tm));
+                        float flat = smoothstep(0.55, 0.85, dot(n, upR));
+                        float mossN = EvoNoise(wp * 0.6 + 83) * 0.7 + EvoNoise(wp * 2.3 + 87) * 0.3;
+                        float moss = saturate(flat * (1 - rise) * 1.3 + flat * 0.3) * smoothstep(0.45, 0.65, mossN) * mild;
+                        int mvi; float mvd;
+                        if (_EvoVentN > 0) moss *= 1 - smoothstep(0.1, 0.5, EvoVolcanoK(wp, mvi, mvd));   // not on a live cone
+                        half3 mossC = lerp(SRGBToLinear(half3(0.635, 0.663, 0.278)), SRGBToLinear(half3(0.569, 0.859, 0.412)), mossN) * 0.8;   // palette 23, 32
+                        mossC = EvoLeafHue(mossC);                                                   // the colour this world's plants favour
+                        float mcav;
+                        float mdome = EvoMossCushion(wp, 1.1, mcav);
+                        // it grows in cushions: its edge breaks up round them instead of fading smoothly, and it is shaded
+                        // down between them and lit on their tops
+                        moss = saturate(moss * (0.35 + 1.1 * mdome)) * smoothstep(0.08, 0.3, moss);
+                        mossC *= 0.62 + 0.46 * mdome;
+                        rc = lerp(rc, mossC, moss * 0.72);
+                        rockMoss = moss * 0.72 * rockK;
+                        // close up: soft mottling and the odd dark fleck (STYLE.md 9, as the stones)
+                        float fleckR = smoothstep(0.74, 0.88, EvoNoise(wp * 16.0 + 93));
+                        rc *= lerp(1, (0.88 + 0.24 * EvoNoise(wp * 1.3 + 91)) * (1 - 0.22 * fleckR), gfade);
+                        // a soft dark seam where the rock meets the soil (STYLE.md: contact darkening)
+                        float seam = saturate(rockK * (1 - rockK) * 4);
+                        rc *= 1 - 0.2 * seam;
+                        albedo = lerp(albedo, rc, rockK);
+                    }
                     // the bump from the height a small step either way along the ground, not from screen-space
                     // derivatives (shared by each 2x2 block of pixels: blocky on rock). The step grows with the pixel's
                     // footprint, which smooths the pattern into the distance instead of letting it alias.
                     float grassH, gh_;
                     float fine = smoothstep(0.25, 0.08, length(fwidth(wp)));   // the pixel's footprint on the ground
-                    float h0 = EvoGroundHeight(wp, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, grassH, earthK);
+                    if (_EvoPlanetR > 0)
+                    {
+                        // wet where it rains (EvoClimate.hlsl EvoRain, as the clouds and the falling drops), not where it
+                        // snows: darker (soil and rock most, the grass a little), and glossy (below, in the light)
+                        float wetR = EvoRainK(wp) * smoothstep(0.12, 0.18, EvoTemperature(wp)) * landK;
+                        albedo *= 1 - wetR * lerp(0.32, 0.14, grassK);
+                        groundWet = wetR;
+                    }
+                    #if defined(_EVO_SNOW)
+                    // snow lying on rock fills its ledges and cracks: the bump fades under it (_EVO_SNOW paints it white
+                    // below; the ledges showed through as dark stripes)
+                    if (_EvoPlanetR > 0 && rockK > 0.001)
+                    {
+                        float snowLie = smoothstep(0.17, 0.07, EvoTemperature(wp));
+                        rockK *= 1 - 0.8 * snowLie; rockMoss *= 1 - snowLie;
+                    }
+                    #endif
+                    float h0 = EvoGroundHeight(wp, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, grassH, earthK, rockMoss);
                     if (gfade > 0.001)
                     {
                         float3 t1 = normalize(cross(n, abs(n.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
                         float3 t2 = cross(n, t1);
                         float e = clamp(length(fwidth(wp)) * 0.75, 0.01, 0.2);
-                        float h1 = EvoGroundHeight(wp + t1 * e, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, gh_, earthK);
-                        float h2 = EvoGroundHeight(wp + t2 * e, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, gh_, earthK);
+                        float h1 = EvoGroundHeight(wp + t1 * e, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, gh_, earthK, rockMoss);
+                        float h2 = EvoGroundHeight(wp + t2 * e, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, gh_, earthK, rockMoss);
                         n = normalize(n - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * gfade);
                     }
                     float mott = EvoNoise(wp * 0.9 + 5);
@@ -855,7 +970,7 @@ Shader "Evolution/VertexLit"
                         indirectAO *= 1 - 0.2 * pb.y * coarseK;
                         albedo = lerp(albedo, e, earthK);
                     }
-                    albedo *= lerp(1, 0.9 + 0.2 * EvoNoise(wp * 6.0 + 9), gfade * rockK);
+                    albedo *= lerp(1, 0.94 + 0.12 * EvoNoise(wp * 6.0 + 9), gfade * rockK);   // a fine grain close up
                     volcEmit = EvoVolcanoGround(albedo, wp, groundRock);     // a volcano's dark cone, its crater's glow (EvoBurn.hlsl)
                 }
                 #endif
@@ -883,8 +998,10 @@ Shader "Evolution/VertexLit"
                 s.wrap = _Wrap; s.rim = _Rim; s.spec = _Smoothness * lerp(1, specK, 0.5) * 0.6;   // per-hair / per-scale highlights stay subtle (no sparkle)
                 s.gloss = _Smoothness; s.sheen = sheen;
                 s.sss = 0.12 + 0.5 * _Wrap;                                            // soft skin and leaves glow more at the edge
-                // rock is hard: crisper light, a little shine, no soft glow at the terminator
-                s.wrap *= 1 - 0.75 * groundRock; s.spec += 0.3 * groundRock; s.gloss = lerp(s.gloss, 0.7, groundRock); s.sss *= 1 - groundRock;
+                // rock is stone, not plastic: a little crisper than soil, matte, a faint sheen
+                s.wrap *= 1 - 0.3 * groundRock; s.spec += 0.06 * groundRock; s.gloss = lerp(s.gloss, 0.4, groundRock); s.sss *= 1 - 0.6 * groundRock;
+                // wet ground: a sheen of water on it (sharper and brighter on bare earth and rock than in the grass)
+                s.spec += groundWet * 0.45; s.gloss = lerp(s.gloss, 0.86, groundWet);
                 #if defined(_EVO_SKIN)
                 half cgWet = 0;
                 if (cgOn > 0.5)

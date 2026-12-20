@@ -167,6 +167,7 @@ Shader "Evolution/River"
                 // smooth and rippling, nudged by the streaks so the light glints along the flow
                 float3 n = EvoWaterRipple(pw, up, t, _Ripple);
                 n = normalize(n + (streak - 0.5) * 0.25 * normalize(cross(up, ddx(pw) + 1e-5)));
+                half rainRing = EvoRainRings(n, pw, up, t);                                     // drops landing
                 float3 viewDir = normalize(_WorldSpaceCameraPos - pw);
                 Light light = GetMainLight(TransformWorldToShadowCoord(pw));
                 half shadow = EvoWaterShadow(light, pw);
@@ -181,6 +182,7 @@ Shader "Evolution/River"
                 EvoUnder under = EvoWaterUnder(i.positionCS, pw, n, _Bend);
                 half3 color = EvoWaterSeen(under, EvoWaterShade(water, pw, n, light, shadow, fres, lerp(0.3, 1.0, inWater)), _Shallow.rgb, _Absorb, fres, light, shadow, t, up)
                             + EvoWaterGlint(n, viewDir, light, shadow) * (0.5 + streak);
+                color += rainRing * 0.3 * EvoFoamColor(_Foam.rgb, up, light, shadow);
 
                 // bank foam in the sea's surf style (Evolution/Water): a solid band hugging the waterline that laps in and
                 // out along the bank, and thin lines out from it, parallel to the bank, broken into dashes and thinning

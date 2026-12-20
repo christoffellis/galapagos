@@ -118,6 +118,7 @@ Shader "Evolution/Water"
             {
                 // smooth, softly rippling (the stylized CG look; it used to be one flat normal per triangle)
                 float3 n = EvoWaterRipple(i.positionWS, normalize(i.normalWS), _Time.y, _Ripple);
+                half rainRing = EvoRainRings(n, i.positionWS, normalize(i.normalWS), _Time.y);   // drops landing
                 float3 viewDir = normalize(_WorldSpaceCameraPos - i.positionWS);
                 float big = _EvoPlanetR > 0 ? i.shore.w : 0;
                 // the distance from the shore, per pixel where the field is up (see ShoreSd), wandering a little
@@ -148,6 +149,7 @@ Shader "Evolution/Water"
                 half alpha = 1;
                 half3 foamCol = EvoFoamColor(_Foam.rgb, up, light, shadow);
                 color = lerp(color, foamCol, EvoContactFoam(under, pw, _Time.y, _Rim) * 0.9);   // a rim round rocks, legs, the shore
+                color = lerp(color, foamCol, rainRing * 0.35);                                  // the rain's rings, faintly white
 
                 // surf (sea and big lakes): foam lines rolling in to the beach, breaking up along the shore, and a band of
                 // white where the wash runs up the sand

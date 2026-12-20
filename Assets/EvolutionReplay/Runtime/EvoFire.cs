@@ -46,6 +46,8 @@ namespace EvolutionReplay
         int lastFrame = -2; float lastTick = float.NegativeInfinity; int stamp;
         // cell centres on the ground (Unity space), worked out when first needed
         readonly Dictionary<int, Vector3> cellPos = new Dictionary<int, Vector3>();
+        /// <summary>The ground moved (the player reshaped it, or it was rebuilt): the cell positions are worked out again.</summary>
+        public void GroundMoved() => cellPos.Clear();
 
         readonly Dictionary<Mesh, List<Matrix4x4>> fx = new Dictionary<Mesh, List<Matrix4x4>>(), solid = new Dictionary<Mesh, List<Matrix4x4>>();
         readonly Matrix4x4[] chunk = new Matrix4x4[1023];

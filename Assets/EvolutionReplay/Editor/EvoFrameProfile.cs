@@ -87,6 +87,7 @@ namespace EvolutionReplay.Editor
                         }
                         if (SunData() != null) SunData().softShadowQuality = v ? SoftShadowQuality.High : soft0;
                     }
+                    EvoWeatherFx.skipDraw = a == "noweather" && v;
                     if (a == "softmed" && SunData() != null) SunData().softShadowQuality = v ? SoftShadowQuality.Medium : soft0;
                     EvoPlants.skipLTrees = a == "noltree" && v; EvoPlants.skipPlants = a == "noplants" && v;
                     EvoGroundCover.skipDraw = a == "nocover" && v; EvoCreatures.skipSubmit = a == "nocreatures" && v;
@@ -96,6 +97,7 @@ namespace EvolutionReplay.Editor
                     if (a == "old") { EvoMeshPool.enabled = !v; EvoCull.tightBounds = !v; EvoCreatures.sizedArrays = !v; }   // every render change at once
                 }
 
+                EvoWeatherFx.force = EvoReplaySetup.Arg("-profRain") == "1";     // rain everywhere (to price the weather)
                 var d = EvoReplaySetup.BuildScene();
                 d.live = true; d.skipHomepage = true; d.liveSeed = seed;
                 d.liveRunsFolder = EvoReplaySetup.Arg("-evoRuns") ?? System.IO.Path.GetFullPath("../_claude_scratch/frameprof_runs");

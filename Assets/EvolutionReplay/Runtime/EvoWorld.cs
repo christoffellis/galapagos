@@ -57,6 +57,7 @@ namespace EvolutionReplay
         float[] grid;
         float[] builtSd;                         // the water map the current terrain was built from
         public int builtFrame = -1;              // which water epoch that is
+        int builtVersion;                        // and which version of it (ReplayData.waterVersion: the land was reshaped)
 
         float[] BuildGrid(float[] sd)
         {
@@ -121,12 +122,12 @@ namespace EvolutionReplay
         {
             gn = Mathf.Max(8, Mathf.RoundToInt(W / TargetFacet));
             gstep = W / gn;
-            return MakeWaterBuild(data.WaterFrameAt(tick));
+            return MakeWaterBuild(data.WaterFrameAt(tick), data.waterVersion);
         }
 
-        WaterBuild MakeWaterBuild(int frame)
+        WaterBuild MakeWaterBuild(int frame, int version)
         {
-            var b = new WaterBuild { frame = frame, sd = data.WaterFrame(frame) };
+            var b = new WaterBuild { frame = frame, version = version, sd = data.WaterFrame(frame) };
             if (Planet)
             {
                 b.surf = data.WaterSurfFrame(frame);
@@ -155,6 +156,7 @@ namespace EvolutionReplay
         {
             var r = prepared ?? Prepare(tick);
             builtFrame = r.frame; builtSd = r.sd; builtSurf = r.surf; builtStill = r.still; builtRivers = r.rivers; grid = r.grid;
+            builtVersion = r.version;
             data.waterSd = builtSd; data.waterFrame = builtFrame;
             if (Planet) UploadShore(r.shore);
             else Shader.SetGlobalVector(SmId, Vector4.zero);      // (the flat world: no spline ground)
@@ -203,7 +205,7 @@ namespace EvolutionReplay
         // ------------------------------------------------------------ moving water
         public sealed class WaterBuild
         {
-            public int frame;
+            public int frame, version;
             public float[] sd, surf, still, grid;
             public ushort[] shore;
             public RiverIndex rivers;
@@ -217,11 +219,12 @@ namespace EvolutionReplay
         /// and water surface on a worker thread and swap them in when ready (wait = finish it now).</summary>
         public void UpdateWater(float tick, bool wait = false)
         {
-            if (!data.WaterMoves) return;
+            if (!data.WaterMoves && data.waterVersion == builtVersion && pending == null) return;
             if (pending != null && (pending.IsCompleted || wait))
             {
                 var r = pending.Result; pending = null;
-                grid = r.grid; builtSd = r.sd; builtSurf = r.surf; builtFrame = r.frame;
+                bool reshaped = r.version != builtVersion;
+                grid = r.grid; builtSd = r.sd; builtSurf = r.surf; builtFrame = r.frame; builtVersion = r.version;
                 builtStill = r.still; builtRivers = r.rivers;
                 data.waterSd = r.sd; data.waterFrame = r.frame;
                 long wp = EvoFrameProf.Now;
@@ -233,11 +236,13 @@ namespace EvolutionReplay
                 EvoFrameProf.Lap(EvoFrameProf.W_WMESH, ref wp);
                 if (riverMesh != null && r.riverArrays != null) r.riverArrays.Apply(riverMesh, true);
                 EvoFrameProf.Lap(EvoFrameProf.W_RMESH, ref wp);
+                if (Planet) { fire?.GroundMoved(); if (reshaped) cover?.Invalidate(); }
             }
             int want = data.WaterFrameAt(tick);
-            if (want != builtFrame && pending == null)
+            if ((want != builtFrame || data.waterVersion != builtVersion) && pending == null)
             {
-                pending = System.Threading.Tasks.Task.Run(() => MakeWaterBuild(want));      // (the shore's pixels too: only its upload waits for the swap)
+                int ver = data.waterVersion;
+                pending = System.Threading.Tasks.Task.Run(() => MakeWaterBuild(want, ver));      // (the shore's pixels too: only its upload waits for the swap)
                 if (wait) UpdateWater(tick, true);
             }
         }
@@ -322,7 +327,7 @@ namespace EvolutionReplay
             float n = Noise(x, y, 32), n2 = Noise(x, y, 64);
             var grass = Color.Lerp(GrassCol, GrassGreenCol, n);
             var dry = DryCol;
-            var rock = RockCol;
+            var rock = CliffCol;
             var sand = SandCol;
             var mud = MudCol;
             Color col = Color.Lerp(grass, dry, Mathf.Clamp01((Noise(x, y, 16) - 0.62f) * 4));
@@ -507,18 +512,24 @@ namespace EvolutionReplay
                 for (int i = 0; i < PS; i++)
                     for (int j = 0; j < PS; j++)
                     {
-                        var dir = CornerDir(f, i, j);
-                        float h = SmoothHeightP(sd, surf, dir, still, rivers, out bool carved);
-                        // corners on an edge are shared with the next face: their lift comes from their position
-                        // (not the running sequence), so both faces agree and no crack opens
-                        float jitR = Hash(Mathf.RoundToInt(dir.x * 4000), Mathf.RoundToInt(dir.y * 4000), Mathf.RoundToInt(dir.z * 4000));
-                        // chiselled lift on the mountains (rock facets); soft land stays smooth
-                        float jit = (jitR - 0.5f) * (h > 8f ? 0.9f : h > 0.6f ? 0.18f : h > 0f ? 0.06f : 0.04f);
-                        if (carved) jit = (jitR - 0.5f) * 0.05f;     // river beds and banks stay smooth (no rock poking through)
-                        g[(f * PS + i) * PS + j] = h + jit;
+                        g[(f * PS + i) * PS + j] = CornerHeight(CornerDir(f, i, j), sd, surf, still, rivers);
                         rng.Next();
                     }
             return g;
+        }
+
+        /// <summary>A grid corner's height (BuildGridP; EvoWorld.Terra redoes the corners of reshaped land with it).</summary>
+        float CornerHeight(Vector3 dir, float[] sd, float[] surf, float[] still, RiverIndex rivers)
+        {
+            float h = SmoothHeightP(sd, surf, dir, still, rivers, out bool carved);
+            // corners on an edge are shared with the next face: their lift comes from their position
+            // (not the running sequence), so both faces agree and no crack opens
+            float jitR = Hash(Mathf.RoundToInt(dir.x * 4000), Mathf.RoundToInt(dir.y * 4000), Mathf.RoundToInt(dir.z * 4000));
+            // a little irregularity, never spikes: mountains used to get +-0.45 (chiselled shards), which the style has no
+            // place for (smooth big forms; the rock's detail is the shader's)
+            float jit = (jitR - 0.5f) * (h > 0.6f ? 0.16f : h > 0f ? 0.06f : 0.04f);
+            if (carved) jit = (jitR - 0.5f) * 0.05f;     // river beds and banks stay smooth (no rock poking through)
+            return h + jit;
         }
 
         float GP(float[] g, int f, int i, int j) => g[(f * PS + Mathf.Clamp(i, 0, PG)) * PS + Mathf.Clamp(j, 0, PG)];
@@ -563,14 +574,17 @@ namespace EvolutionReplay
         }
 
         // The art style (shared with creatures and plants, see Shaders/EvoStyle.hlsl): soft, painterly ground with
-        // smooth light and colour gradients, and crisp chiselled facets only where it is rock (steep high ground).
-        // the ground's palette (EvoPalette): sage grass greening by water, khaki dry belt, pale sage tundra, lavender-grey
-        // rock (as the authored stones), tan earth, mauve dirt, peach sand
+        // smooth light and colour gradients; rock (steep high ground) smooth too, its layers and moss painted on.
+        // the ground's palette (EvoPalette): sage grass greening by water, khaki dry belt, pale sage tundra, blue-grey
+        // rock (CliffCol, as the stones on it), tan earth, mauve dirt, peach sand
         static readonly Color GrassCol = EvoPalette.Get(36), GrassGreenCol = EvoPalette.Get(30), LushCol = EvoPalette.Get(29),
                               DryCol = EvoPalette.Get(4), TundraCol = EvoPalette.Get(38), IceCol = EvoPalette.Get(8),
                               RockCol = EvoPalette.Get(6), EarthCol = EvoPalette.Get(4), DirtCol = EvoPalette.Get(3),
                               SandCol = EvoPalette.Get(63), MudCol = EvoPalette.Get(35),
                               PatchLight = EvoPalette.Get(37), PatchDeep = EvoPalette.Get(35);
+        // the mountains' rock: the cool blue-grey of the stones lying on it (palette 7), a step down in value (the shader
+        // paints it further: layers, moss, streaks; EvoVertexLit _EVO_GROUND)
+        static readonly Color CliffCol = EvoPalette.Light(7, 0.78f);
 
         /// <summary>Planet: what the ground is made of at a point, shared by the terrain colour and the ground cover so
         /// grass grows where the ground is green. dirt: bare-earth patches (0..1); sand: the beach band along any shore
@@ -643,7 +657,7 @@ namespace EvolutionReplay
                         float steepC = Mathf.Clamp01((0.93f - Vector3.Dot(nn, up)) * 5f) * offBank;
                         float gRock = Mathf.Max(hgt > 0.6f ? Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.35f, 0.8f, steepC)) : 0f,
                                                 Mathf.Clamp01((hgt - (data.elevation != null ? 11f : 4.5f)) / 4f));
-                        if (!under || shoreInShader) { col = Color.Lerp(col, RockCol, gRock * 0.85f * (under ? 0f : 1f)); col.a = 0; CC[k] = col; }
+                        if (!under || shoreInShader) { col = Color.Lerp(col, CliffCol, gRock * 0.85f * (under ? 0f : 1f)); col.a = 0; CC[k] = col; }
                         if (shoreInShader)
                             // z: distance from the nearest river's water's edge (the shader puts sand along the banks
                             // by it: by height it followed the carved banks' sawtooth)
@@ -696,7 +710,7 @@ namespace EvolutionReplay
             var dry = DryCol;
             var tundra = TundraCol;
             var ice = IceCol;
-            var rock = RockCol;
+            var rock = CliffCol;
             var sand = SandCol;
             var mud = MudCol;
             float T = EvoPlanet.MeanTemperature(p, h) + (n - 0.5f) * 0.06f;

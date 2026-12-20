@@ -111,4 +111,34 @@ float EvoNoise3(float3 p)
     return lerp(lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y), lerp(lerp(e, g, u.x), lerp(h, k, u.x), u.y), u.z);
 }
 
+
+// ---- moss follows the light: the leaf hue this world's star and air favour (Sim.LeafLight, EvoPlants.LeafCentre) less
+// Earth's green (0.31), set globally by the director. Moss is drawn green for Earth; under a redder star it turns the
+// way the plants do. 0 on Earth and on runs made before stars could be chosen (moss as authored).
+float _EvoLeafShift;
+
+half3 EvoLeafHue(half3 c)
+{
+    if (abs(_EvoLeafShift) < 1e-4) return c;
+    half4 K = half4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    half4 p = c.g < c.b ? half4(c.bg, K.wz) : half4(c.gb, K.xy);
+    half4 q = c.r < p.x ? half4(p.xyw, c.r) : half4(c.r, p.yzx);
+    half d = q.x - min(q.w, q.y);
+    half3 hsv = half3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-4)), d / (q.x + 1e-4), q.x);
+    hsv.x = frac(hsv.x + _EvoLeafShift);
+    half3 r = abs(frac(hsv.xxx + half3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return hsv.z * lerp(half3(1, 1, 1), saturate(r - 1.0), hsv.y);
+}
+
+// ---- moss cushions: soft round domes packed together (f: cushions a metre), 0 between them, 1 on top, with rounded
+// shoulders, never sharp. cav: how far down between them (for the shade there).
+float EvoMossCushion(float3 p, float f, out float cav)
+{
+    float v = EvoNoise3(p * f) * 0.72 + EvoNoise3(p * (f * 2.6) + 17.0) * 0.28;
+    float dome = smoothstep(0.26, 0.74, v);
+    dome = sqrt(dome) * (2 - sqrt(dome));          // full round shoulders: a cushion, not a cone
+    cav = 1 - dome;
+    return dome;
+}
+
 #endif

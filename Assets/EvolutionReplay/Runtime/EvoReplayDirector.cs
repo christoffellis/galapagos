@@ -90,6 +90,8 @@ namespace EvolutionReplay
         public Shader flameShader;       // small fires: a lit stick, the hearth (Evolution/Flame)
         public Shader plumeShader;       // the volcanoes' ash plumes and steam (Evolution/Plume)
         EvoAurora aurora;
+        public Shader weatherShader;     // rain and snow round the camera (Evolution/Weather)
+        EvoWeatherFx weather;
         EvoAmbient ambient;
         Material markerMat;                 // the point-and-click marker (EvoPossession.Move)
         [Tooltip("Planet runs: how bright nights are (moonlight and night-sky ambient). 1 = default, 0 = pitch dark.")]
@@ -265,6 +267,7 @@ namespace EvolutionReplay
             Phase("Shaping the ground, water and plants");
             yield return null;
             EvoPlants.LeafCentre = data.planet != null ? data.planet.leafCentre : 0.31f;   // leaves drawn round the hue this world's light favours (live or replay)
+            Shader.SetGlobalFloat("_EvoLeafShift", EvoPlants.LeafCentre - 0.31f);          // and moss turns the way the plants do (EvoStyle.hlsl EvoLeafHue)
             world = new EvoWorld(data, 1234);
             if (data.IsPlanet) { groundMat.EnableKeyword("_EVO_SNOW"); plantMat.EnableKeyword("_EVO_SNOW"); grassMat?.EnableKeyword("_EVO_SNOW"); }
             groundMat.EnableKeyword("_EVO_GROUND");                       // bumpy, mottled ground up close
@@ -287,6 +290,9 @@ namespace EvolutionReplay
                 world.fire?.SetPlumeShader(plumeShader);
                 if (auroraShader == null) auroraShader = Shader.Find("Evolution/Aurora");
                 if (auroraShader != null) aurora = new EvoAurora(data, auroraShader);
+                if (weatherShader == null) weatherShader = Shader.Find("Evolution/Weather");
+                if (weatherShader != null) { weather?.Dispose(); weather = new EvoWeatherFx(weatherShader); }
+                else Debug.LogWarning("[EvolutionReplay] Evolution/Weather shader missing: no rain or snow falls");
             }
             Phase("Getting the creatures ready");
             yield return null;
@@ -341,7 +347,8 @@ namespace EvolutionReplay
         void OnDestroy()
         {
             try { online?.Dispose(); } catch (System.Exception e) { Debug.LogException(e); }
-            try { world?.plants?.DisposePool(); soundscape?.Dispose(); soundscape = null; creatures?.Dispose(); tilt?.Dispose(); paper?.Dispose(); proto?.Dispose(); proto = null; }
+            try { DisposeTerra(); } catch (System.Exception e) { Debug.LogException(e); }
+            try { world?.plants?.DisposePool(); soundscape?.Dispose(); soundscape = null; weather?.Dispose(); weather = null; creatures?.Dispose(); tilt?.Dispose(); paper?.Dispose(); proto?.Dispose(); proto = null; }
             catch (System.Exception e) { Debug.LogException(e); }
             finally
             {
@@ -606,6 +613,9 @@ namespace EvolutionReplay
         }
 
         /// <summary>Planet: the cloud layer, a shell above the ground cloudy where the weather map rains.</summary>
+        Material cloudMat;
+        float cloudOpacity = 0.8f;
+
         void BuildClouds()
         {
             if (cloudShader == null) cloudShader = Shader.Find("Evolution/Clouds");
@@ -619,7 +629,8 @@ namespace EvolutionReplay
             var go = new GameObject("Evo Clouds");
             go.AddComponent<MeshFilter>().sharedMesh = m;
             var mr = go.AddComponent<MeshRenderer>();
-            mr.sharedMaterial = new Material(cloudShader) { name = "Evo Clouds" };
+            mr.sharedMaterial = cloudMat = new Material(cloudShader) { name = "Evo Clouds" };
+            cloudOpacity = cloudMat.GetFloat("_Opacity"); cloudFadeSet = -1f;
             mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
         }
 
@@ -711,8 +722,10 @@ namespace EvolutionReplay
             }
             if (logMemory && Time.realtimeSinceStartup >= nextMemLog) { nextMemLog = Time.realtimeSinceStartup + 60f; LogMemory(); }
             if (data == null || !ready) return;
+            if (liveRun != null && !liveRun.InFlight) liveRun.TerraFrame();      // the water after the world tools reshaped the land
             var kb = Keyboard.current;
             bool ctl = possess.Active;
+            rig.toolMouse = false;                      // (the world tools take the left button again below, while one is in use)
             rig.possessed = ctl;                        // set before the keys, so the Esc that lets go doesn't also stop following
             OnlineFrame();
             if (kb != null && !(stopFieldFocused && NoGraphicsNow) && !OnlineOpen && !IntroKeys(kb))
@@ -813,6 +826,7 @@ namespace EvolutionReplay
                 return;
             }
             if (liveRun != null) LiveStep();
+            if (liveRun != null) TerraUpdate(dt);       // the world tools (zoomed out over the planet)
             float before = tick;
             if (playing && story.active) tick = story.Advance(tick, dt, animals);
             else if (playing) tick += Speeds[speedIndex] * dt;
@@ -893,6 +907,7 @@ namespace EvolutionReplay
             }
             else if (soundscape != null) { soundscape.Dispose(); soundscape = null; }
             if (draw && markerMat != null) possess.DrawMarker(markerMat, cam.transform.position, dt);
+            if (draw) weather?.Draw(data, cam.transform.position, rig.target, tick, dt);
             EvoFrameProf.Lap(EvoFrameProf.AMBIENT, ref fp);
             tilt.FocusOn(rig.target);
             lighting.nightBrightness = nightBrightness;
@@ -1966,7 +1981,7 @@ namespace EvolutionReplay
         Rect TimelineRect => new Rect(Margin, Screen.height - Margin - TimelineH, Screen.width - 2 * Margin, TimelineH);
         Rect HudRect => new Rect(Margin, Margin, HudW, hudH);
         Rect LegendRect => new Rect(Screen.width - LegendW - Margin, Margin, LegendW,
-                                    Mathf.Min(Screen.height - TimelineH - 3 * Margin - 8, 62 + 38 * (data?.species.Count ?? 0)));
+                                    Mathf.Min(Screen.height - TimelineH - 3 * Margin - 8 - ToolsReserve, 62 + 38 * (data?.species.Count ?? 0)));
         Rect GraphRect => new Rect(TimelineRect.x + 12, TimelineRect.y + 12, TimelineRect.width - 24, TimelineRect.height - 24);
 
         bool MouseOverUI()
@@ -1976,7 +1991,8 @@ namespace EvolutionReplay
             var p = Mouse.current.position.ReadValue();
             var gp = new Vector2(p.x, Screen.height - p.y);
             return TimelineRect.Contains(gp) || HudRect.Contains(gp) || LegendRect.Contains(gp) || (rig.followId >= 0 && followRect.Contains(gp))
-                || browserRect.Contains(gp) || (showSpeciesTimeline && SpeciesTimelineRect.Contains(gp));
+                || browserRect.Contains(gp) || (showSpeciesTimeline && SpeciesTimelineRect.Contains(gp))
+                || toolsRect.Contains(gp) || toolOptsRect.Contains(gp) || toolsButtonRect.Contains(gp);
         }
 
         void BuildTimelineTexture()
@@ -2082,6 +2098,7 @@ namespace EvolutionReplay
             Banner();
             SpeciesTimelineCard();
             Timeline();
+            TerraGUI();
         }
 
         // the species share right now (no graphics: counted from the newest snapshot four times a second)
