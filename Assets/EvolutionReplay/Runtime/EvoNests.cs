@@ -447,6 +447,18 @@ namespace EvolutionReplay
                     }
                 }
             }
+            if (EvoBRG.Use)
+            {   // with the plants, in EvoBRG (the same material): no draw call of their own
+                var brg = EvoBRG.Current;
+                foreach (var kv in batch)
+                {
+                    if (kv.Value.Count == 0) continue;
+                    int g = brg.Group(kv.Key, rp.material, true, 1f, 1f);
+                    foreach (var m in kv.Value) brg.Add(g, m);
+                    EvoFrameProf.Draw(EvoFrameProf.D_NESTS, kv.Value.Count);
+                }
+                return;
+            }
             foreach (var kv in batch)
             {
                 var l = kv.Value;

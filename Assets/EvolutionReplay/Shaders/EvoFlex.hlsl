@@ -13,16 +13,13 @@
 //     ridge stretches open like a mouth, shaded as the inside of one (dark red) the wider it gapes. Pale bits (teeth)
 //     stay with the upper jaw.
 #if defined(_EVO_FLEX)
-UNITY_INSTANCING_BUFFER_START(EvoFlexProps)
-    UNITY_DEFINE_INSTANCED_PROP(float4, _EvoFlexA)
-    UNITY_DEFINE_INSTANCED_PROP(float4, _EvoFlexB)
-UNITY_INSTANCING_BUFFER_END(EvoFlexProps)
+// (_EvoFlexA/B: EvoInstProps.hlsl)
 
 // returns how much of the inside of the mouth shows at this vertex (0..1; the caller shades it, after any recolour)
 half EvoFlex(inout float3 p, inout float3 n, half3 col)
 {
-    float4 A = UNITY_ACCESS_INSTANCED_PROP(EvoFlexProps, _EvoFlexA);
-    float4 B = UNITY_ACCESS_INSTANCED_PROP(EvoFlexProps, _EvoFlexB);
+    float4 A = EVO_FLEXA;
+    float4 B = EVO_FLEXB;
     if (B.w > 0.5 && B.w < 1.5)
     {
         float u = clamp((p.x - B.x) * B.y, -1.3, 1.3);
@@ -90,7 +87,7 @@ half EvoFlex(inout float3 p, inout float3 n, half3 col)
 // x the warm glow (the fraction), y the strain (the whole part, in hundredths)
 float2 EvoStudioHi()
 {
-    float z = UNITY_ACCESS_INSTANCED_PROP(EvoFlexProps, _EvoFlexB).z;
+    float z = EVO_FLEXB.z;
     float s = floor(z);
     return float2(saturate((z - s) / 0.99), s / 100.0);
 }

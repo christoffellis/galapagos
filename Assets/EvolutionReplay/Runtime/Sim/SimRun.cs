@@ -130,6 +130,14 @@ namespace EvolutionReplay.Sim
         public double n2 = 0.78, o2 = 0.21, co2 = 4.2e-4, ch4 = 1.9e-6;      // partial pressures, bar
         public double leafLight = 0.3;
         public bool leafFounders = true;
+        // plant cover (the main menu's slider): the plant slots for the whole planet, as a share of SimKernel.NB_BASE
+        // (4,800). The plants were sparse everywhere at 1: the slots ran out long before the land was full.
+        public double plantCover = 1.0;
+        // the climate's lasting rainfall (SimRun.Rain): wet tropics, dry belts at about 25 degrees, rain shadows behind
+        // the ranges, drier far inland. Plants grow by it, and where it is dry they take root less often and stand further
+        // apart (savannah, then desert); grass, fuel and fire follow. Off: the weather averages the same rain everywhere,
+        // and only being far from fresh water makes a place dry (as before).
+        public bool rainMap;
         public Atmosphere Air => new Atmosphere { n2 = n2, o2 = o2, co2 = co2, ch4 = ch4 };
     }
 
@@ -160,7 +168,7 @@ namespace EvolutionReplay.Sim
     public sealed partial class SimRun : IDisposable
     {
         // ---------------------------------------------------------------- constants (sim.py)
-        const int MAXN = SimKernel.MAXN, NB = SimKernel.NB, NCAR = SimKernel.NCAR, NFC = SimKernel.NFC, KMAX = SimKernel.KMAX;
+        const int MAXN = SimKernel.MAXN, NCAR = SimKernel.NCAR, NFC = SimKernel.NFC, KMAX = SimKernel.KMAX;
         const int NS = SimKernel.NS, NI = SimKernel.NI, NH = SimKernel.NH, NO = SimKernel.NO, NWB = SimKernel.NW, NSOC = 7;
         public const double BERRY_MAX = 8.0;
         const double PLANT_SPACE = 1.8, WIND_P = 0.22, WIND_FAIL = 0.25, RUN_P = 0.16;
@@ -172,6 +180,8 @@ namespace EvolutionReplay.Sim
         const int STORY_KILL = 4, SOC_CALL = 0, SOC_PSLOT = 2, SOC_UNBUR = 3, SOC_KIN = 6;
 
         public readonly SimConfig cfg;
+        /// <summary>Plant slots this run (SimKernel.Plants of the config's plant cover).</summary>
+        public readonly int NB;
         /// <summary>The leaf hue this run's star and air favour most at the equator (LeafLight).</summary>
         public double BestLeafHue => LeafLight.BestHue(leafTable, 0.0);
         double[] leafTable;                        // LeafLight.Table for this run's star and air (k.leafFit holds a copy)
@@ -259,6 +269,7 @@ namespace EvolutionReplay.Sim
         SimRun(SimConfig c, SimRng rngIn, PlanetWater waterIn)
         {
             cfg = c;
+            NB = SimKernel.Plants(c.plantCover);
             Directory.CreateDirectory(c.outDir);
             rng = rngIn ?? new SimRng(c.seed);
             wrng = new SimRng(c.seed + 7777);                 // the streams' own dice (don't disturb the animals')
@@ -271,6 +282,7 @@ namespace EvolutionReplay.Sim
             island = water.island;
             var P = Allocator.Persistent;
             k = new SimKernel();
+            k.nb = NB; k.rainOn = c.rainMap;
             k.wsd = new NativeArray<float>(wsd, P); k.wnear = new NativeArray<float>(wnear, P); k.fresh = new NativeArray<float>(fresh, P);
             ShapeVolcanoes();                                   // (fire: the volcanoes are part of the land, before it is recorded)
             k.elev = new NativeArray<double>(water.E, P); k.grad = new NativeArray<double>(water.G, P);
@@ -290,6 +302,7 @@ namespace EvolutionReplay.Sim
             cellTemp = new double[nwc];
             var CW = water.C;
             for (int i = 0; i < nwc; i++) cellTemp[i] = SimPlanet.Temperature(k.clim, CW[i * 3], CW[i * 3 + 1], CW[i * 3 + 2], 0, 0.5, water.E[i]);
+            BuildRain();                                        // the climate's lasting rainfall (SimRun.Rain; with rainMap)
             RefreshCellSets();
             var isl = new List<int>(); for (int i = 0; i < nwc; i++) if (island[i] && wsd[i] < -3.0) isl.Add(i);
             islandCells = isl.ToArray();
@@ -298,7 +311,8 @@ namespace EvolutionReplay.Sim
             AllocPlants(P);
             AllocBrowse(P);                                  // leaves and grass (SimRun.Browse)
             bool onlyTrees = c.onlyTrees && c.lTrees;
-            var centres = new List<double[]>(); for (int i = 0; i < (onlyTrees ? FOUNDER_GROVES : 34); i++) centres.Add(CellPoint(anyLand));
+            var centres = new List<double[]>(); for (int i = 0; i < (onlyTrees ? FOUNDER_GROVES : 34); i++) centres.Add(RainOn ? CellPointWet(anyLand) : CellPoint(anyLand));
+            // the founding plants scale with the plant cover (the slots), and with the rain map settle by the climate's room
             int b = 0, tries = 0;
             founderType = new int[NB];
             var placedF = new List<(double x, double y, double z, double r, bool bush)>();
@@ -308,7 +322,7 @@ namespace EvolutionReplay.Sim
                 if (onlyTrees)
                 {
                     // founders spread over all the habitable land: some anywhere, the rest in many loose groves
-                    if (rng.Random() < FOUNDER_SCATTER) p = CellPoint(anyLand);
+                    if (rng.Random() < FOUNDER_SCATTER) p = RainOn ? CellPointWet(anyLand) : CellPoint(anyLand);
                     else
                     {
                         var c0 = centres[rng.Integers(centres.Count)];
@@ -316,6 +330,7 @@ namespace EvolutionReplay.Sim
                         p = new[] { x, y, z };
                     }
                     if (!PlantOk(K_TREE, p)) continue;
+                    if (RainOn && rng.Random() > Math.Max(0.05, Room(WCell(p)))) continue;   // a grove thins out into dry country
                     // bushes and trees (small or jungle, more often jungle where it's warm), all grown from L-system genomes
                     int type = rng.Random() < 0.45 ? 0 : rng.Random() < (cellTemp[WCell(p)] > 0.6 ? 0.5 : 0.15) ? 2 : 1;
                     // room for its crown: clear of the others by their crown sizes (a bush may stand under a tree's edge)
@@ -342,6 +357,7 @@ namespace EvolutionReplay.Sim
                     SimPlanet.OffsetPoint(c0[0], c0[1], c0[2], rng.Normal(0, 18), rng.Normal(0, 18), out double x, out double y, out double z);
                     p = new[] { x, y, z }; f = rng.Uniform(0.5, 1.5);
                     if (!PlantOk(K_BUSH, p)) continue;
+                    if (RainOn && rng.Random() > Math.Max(0.05, Room(WCell(p)))) continue;
                     double r = rng.Random();
                     if (fresh[WCell(p)] < -32.0 && rng.Random() < 0.5) { kind = K_THORN; f *= 1.3; }
                     else if (r < 0.28) { kind = K_TREE; f *= 2.0; }
@@ -488,7 +504,7 @@ namespace EvolutionReplay.Sim
             k.bkind = new NativeArray<long>(NB, P); k.bvig = new NativeArray<double>(NB, P); k.bfallow = new NativeArray<long>(NB, P);
             k.belev = new NativeArray<double>(NB, P); k.bgrow = new NativeArray<double>(NB, P); k.bfh = new NativeArray<double>(NB, P); k.bhard = new NativeArray<double>(NB, P); k.bpg = new NativeArray<double>(NB * NPG, P);
             k.bmul = new NativeArray<double>(NB, P); k.bval = new NativeArray<double>(NB, P); k.bclim = new NativeArray<double>(NB, P);
-            k.buid = new NativeArray<long>(NB, P); k.bdry = new NativeArray<double>(NB, P); k.bnearw = new NativeArray<double>(NB, P);
+            k.buid = new NativeArray<long>(NB, P); k.bdry = new NativeArray<double>(NB, P); k.bnearw = new NativeArray<double>(NB, P); k.bwet = new NativeArray<double>(NB, P);
             k.food_kind = new NativeArray<double>(PLANT_KINDS.Length, P);
             leafTable = LeafLight.Table(cfg.star, cfg.Air);
             k.leafFit = new NativeArray<double>(leafTable, P);
@@ -641,8 +657,9 @@ namespace EvolutionReplay.Sim
         void Habitat(int b)
         {
             int c = WCell(b);
-            k.bdry[b] = Math.Min(1.0, Math.Max(0.0, (-fresh[c] - 20.0) / 40.0));
+            k.bdry[b] = Dry(c);
             k.bnearw[b] = Math.Min(1.0, Math.Max(0.0, 1.0 + wsd[c] / 12.0));
+            k.bwet[b] = RainOn ? rainMean[c] : 0.5;
         }
 
         void BuildBgrid()
@@ -877,7 +894,13 @@ namespace EvolutionReplay.Sim
                 if (!free.TryGetValue(kd, out var fl) || fl.Count == 0) continue;
                 if (!PlantOk(kd, sd.p, k.bpg[sd.par * NPG + PG_CO], k.bpg[sd.par * NPG + PG_WR])) continue;
                 double space = PLANT_SPACE * (1.0 - 0.4 * k.bpg[sd.par * NPG + PG_BL]);  // big-leaved plants crowd together
-                if (NearPlants(sd.p, space) > 0) continue;
+                if (RainOn && kd != K_KELP)
+                {   // the climate's room: in dry country few seeds take root, and they stand further apart
+                    double room = Room(WCell(sd.p));
+                    if (rng.Random() > RootChance(room)) continue;
+                    space *= SpaceMul(room);
+                }
+                if (AnyPlantNear(sd.p, space)) continue;
                 if (k.homeOn && SimPlanet.Dist3(sd.p[0], sd.p[1], sd.p[2], k.homeX, k.homeY, k.homeZ) < HOME_CLEAR) continue;   // the home's cleared ground
                 if (clearings.Count > 0 && InClearing(sd.p)) continue;                                                       // a colony's
                 bool crowd = false;
@@ -950,11 +973,37 @@ namespace EvolutionReplay.Sim
             return new[] { c[0], c[1], c[2] };
         }
 
+        /// <summary>NearPlants(p, r) &gt; 0, the same answer sooner: the rings from the centre out, stopping at the first plant
+        /// (the rain map's wide spacing in dry country searches up to 15 x 15 cells).</summary>
+        bool AnyPlantNear(double[] p, double r)
+        {
+            int cn = SimPlanet.CellOf(p[0], p[1], p[2], NFC);
+            int ring = RainOn ? Math.Min(KMAX, Math.Max(1, (int)Math.Ceiling(r / 9.0))) : 1;
+            for (int d = 0; d <= ring; d++)
+                for (int ox = -d; ox <= d; ox++)
+                    for (int oy = -d; oy <= d; oy++)
+                    {
+                        if (Math.Max(Math.Abs(ox), Math.Abs(oy)) != d) continue;      // this ring's cells only
+                        int c = k.nbr[cn * SimKernel.NBR_W + (ox + KMAX) * SimKernel.KS + oy + KMAX];
+                        long b = c >= 0 ? k.bgrid_head[c] : -1;
+                        while (b >= 0)
+                        {
+                            int bi = (int)b;
+                            if (k.bfallow[bi] == 0 && SimPlanet.Dist3(k.bpos[bi * 3], k.bpos[bi * 3 + 1], k.bpos[bi * 3 + 2], p[0], p[1], p[2]) < r) return true;
+                            b = k.bgrid_next[bi];
+                        }
+                    }
+            return false;
+        }
+
         int NearPlants(double[] p, double r)
         {
             int cn = SimPlanet.CellOf(p[0], p[1], p[2], NFC), n = 0;
-            for (int ox = -1; ox < 2; ox++)
-                for (int oy = -1; oy < 2; oy++)
+            // the rings of plant-grid cells (about 9 m across) the radius needs: one for the usual spacing, more for the
+            // wide spacing of dry country (rain map)
+            int ring = RainOn ? Math.Min(KMAX, Math.Max(1, (int)Math.Ceiling(r / 9.0))) : 1;   // without it: exactly as before
+            for (int ox = -ring; ox <= ring; ox++)
+                for (int oy = -ring; oy <= ring; oy++)
                 {
                     int c = k.nbr[cn * SimKernel.NBR_W + (ox + KMAX) * SimKernel.KS + oy + KMAX];
                     long b = c >= 0 ? k.bgrid_head[c] : -1;
@@ -1464,12 +1513,14 @@ namespace EvolutionReplay.Sim
         readonly List<(JobHandle h, Action finish, System.Threading.ManualResetEventSlim done, Exception[] err)> wjobRun =
             new List<(JobHandle, Action, System.Threading.ManualResetEventSlim, Exception[])>();
 
-        WaterNext ComputeWater()
+        /// <summary>The water's fields for a snapshot of the standing water (st: taken on the sim's thread before the
+        /// worker starts, so the worker never reads the lakes, ponds and holes filling as they change).</summary>
+        WaterNext ComputeWater(PlanetWater.Standing st)
         {
             var r = new WaterNext();
-            water.Field(out r.nw, out r.nn, out r.ns, out r.nf, out _);
+            water.Field(out r.nw, out r.nn, out r.ns, out r.nf, out _, st);
             r.qf = PlanetWater.Quantize(r.nw); r.qs = PlanetWater.QuantizeSurf(r.ns);
-            r.qst = PlanetWater.Quantize(water.StillSd());
+            r.qst = PlanetWater.Quantize(water.StillSd(st));
             r.rl = water.RiverLines();
             return r;
         }
@@ -1480,7 +1531,8 @@ namespace EvolutionReplay.Sim
             SettleTerra();                  // (a refresh after the player reshaped the land reads the rivers Evolve moves)
             water.Evolve(wrng);
             HookWaterJobs();
-            waterTask = System.Threading.Tasks.Task.Run(ComputeWater);
+            var st = water.TakeStanding();
+            waterTask = System.Threading.Tasks.Task.Run(() => ComputeWater(st));
         }
 
         /// <summary>The water's Burst jobs, asked for on the worker, run from the main thread (PumpWater).</summary>
@@ -1520,7 +1572,7 @@ namespace EvolutionReplay.Sim
         WaterNext TakeWater()
         {
             SettleTerra();
-            if (waterTask == null) { water.Evolve(wrng); return ComputeWater(); }   // (not started ahead: a run that began mid-way)
+            if (waterTask == null) { water.Evolve(wrng); return ComputeWater(water.TakeStanding()); }   // (not started ahead: a run that began mid-way)
             while (!waterTask.IsCompleted) { PumpWater(); System.Threading.Thread.Yield(); }
             PumpWater();
             var t = waterTask; waterTask = null; water.jobHook = null;
@@ -1564,6 +1616,7 @@ namespace EvolutionReplay.Sim
                 else feed.waterRedo = (qf, qs, dl, qst, rl);
             }
             RefreshCellSets();
+            RefreshWet();                   // ground wetness: the rivers and lakes moved (with rainMap)
             if (cfg.fire) FuelBase();
             // land plants the water reached are washed away; kelp left high and dry by a shrinking lake dies
             var drowned = new List<int>();
@@ -1576,6 +1629,7 @@ namespace EvolutionReplay.Sim
             for (int b = 0; b < NB; b++) Habitat(b);
             foreach (int b in drowned) { k.bvig[b] = 0.0; k.berries[b] = 0.0; k.bfallow[b] = 1; }    // its slot frees at once
             BuildRiverMap();
+            water.RefreshStand();           // the standing water as it now is (the lakes' new levels, ponds): the viewer follows
         }
 
         // replay "planet1" snapshot (layout: SimKernel.PackSnapshot), packed in Burst and written in one go
@@ -1880,6 +1934,7 @@ namespace EvolutionReplay.Sim
             }
             j.Append($"], \"water_share\": {Json.Num(Math.Round(nwet / (double)nwc, 3))}, \"elevation\": {{\"min\": {Json.Num(Math.Round(water.ElevMin, 2))}, \"max\": {Json.Num(Math.Round(water.ElevMax, 2))}, ");
             j.Append("\"file\": \"elevation.bin\", \"layout\": \"float32 per cell: ground height above the radius\"}, ");
+            if (RainOn) j.Append("\"rain\": {\"file\": \"rain.bin\", \"layout\": \"float32 per cell: the climate's mean rainfall 0..1\"}, ");
             j.Append($"\"frames\": {{\"file\": \"water_frames.bin\", \"count\": {nWframes}, \"every\": {WATER_EVERY}, \"scale\": 0.25}}, ");
             j.Append("\"surface\": {\"file\": \"water_surf.bin\", \"scale\": 0.05, \"layout\": \"per frame: int16 per cell, water surface height x 20\"}, ");
             j.Append("\"still\": {\"file\": \"water_still.bin\", \"scale\": 0.25, \"layout\": \"per frame: int8 per cell, signed distance to standing water x 4\"}, ");

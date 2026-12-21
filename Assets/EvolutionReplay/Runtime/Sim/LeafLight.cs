@@ -126,6 +126,19 @@ namespace EvolutionReplay.Sim
             return S;
         }
 
+        /// <summary>The wavelength bands Spectrum and Spectra use (5 nm steps from 380 nm).</summary>
+        public static int Bands => NL;
+        public static double Wavelength(int i) => Lam(i);
+
+        /// <summary>For the menu's graph: the star's photon flux at the top of the air and at the ground (overhead sun),
+        /// both scaled so the top's peak is 1 (the arrays are Bands long).</summary>
+        public static void Spectra(StarType s, in Atmosphere a, double[] top, double[] ground)
+        {
+            double T = Temperature(s), mx = 0;
+            for (int i = 0; i < NL; i++) { top[i] = Planck(Lam(i), T); mx = Math.Max(mx, top[i]); }
+            for (int i = 0; i < NL; i++) { top[i] /= mx; ground[i] = top[i] * Transmission(Lam(i), a, 1.0); }
+        }
+
         /// <summary>How much of the star's visible light (400-700 nm photons) reaches the ground, overhead sun.</summary>
         public static double VisibleShare(StarType s, in Atmosphere a)
         {

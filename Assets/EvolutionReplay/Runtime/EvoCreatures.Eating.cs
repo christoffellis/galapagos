@@ -333,7 +333,7 @@ namespace EvolutionReplay
             var outv = info.pivot - info.tip; outv -= f * Vector3.Dot(outv, f);
             if (outv.sqrMagnitude < 1e-10f || f.sqrMagnitude < 1e-10f) return Matrix4x4.identity;
             var axis = Vector3.Cross(outv.normalized, f);
-            return Matrix4x4.Translate(info.pivot) * Matrix4x4.Rotate(Quaternion.AngleAxis(curl * 42f, axis)) * Matrix4x4.Translate(-info.pivot);
+            return About(info.pivot, Matrix4x4.Rotate(Quaternion.AngleAxis(curl * 42f, axis)));
         }
 
         readonly Part[] heldPart = new Part[16];

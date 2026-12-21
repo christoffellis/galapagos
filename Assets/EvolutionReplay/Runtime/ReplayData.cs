@@ -38,8 +38,15 @@ namespace EvolutionReplay
         // a leg's thigh: the joints its shin bends at between the knee and the foot (the hock, a fetlock: body space, on the
         // shin), so the den studio's bones follow the leg as drawn
         [NonSerialized] public Vector3[] mids;
-        [NonSerialized] public Matrix4x4 shinLocal;   // scratch: the shin's motion, worked out with its thigh's
-        [NonSerialized] public bool shinSet;
+        // scratch: the shin's motion, worked out with its thigh's (also a head's or a chain segment's turn). One copy per
+        // pose worker (EvoCreatures poses animals' parts on several threads at once; PoseSlot says which copy this thread uses)
+        [NonSerialized] Matrix4x4[] shinL; [NonSerialized] bool[] shinS;
+        public ref Matrix4x4 shinLocal { get { if (shinL == null) EnsureScratch(); return ref shinL[PoseSlot]; } }
+        public ref bool shinSet { get { if (shinS == null) EnsureScratch(); return ref shinS[PoseSlot]; } }
+        /// <summary>Allocate the scratch copies now (on the main thread, before the workers share this part).</summary>
+        public void EnsureScratch() { if (shinL == null) { shinS = new bool[PoseSlots]; shinL = new Matrix4x4[PoseSlots]; } }
+        [ThreadStatic] public static int PoseSlot;
+        public const int PoseSlots = 8;
         public int nv, nt;
         public int oPos, oNrm, oCol, oIdx;
     }
@@ -113,6 +120,7 @@ namespace EvolutionReplay
         public readonly List<List<DamP>> damsP = new List<List<DamP>>();
         public bool[] islandCell;
         public float[] elevation;              // planet: ground height above the radius, per water cell
+        public float[] rain;                   // planet: the climate's mean rainfall 0..1, per water cell (runs with the rain map; else null)
         public short[] waterSurfFrames;        // planet: water surface height x 20, per cell per frame
         public sbyte[] stillFrames;            // planet: signed distance to standing water (sea, lakes, ponds) x 4, per cell per frame
         public readonly List<float[]> riverFrames = new List<float[]>();   // planet: the rivers as lines, per frame (PlanetWater.RiverLines)
@@ -265,6 +273,12 @@ namespace EvolutionReplay
                     {
                         string ef = Path.Combine(runDir, S(Get(O(el), "file")));
                         if (File.Exists(ef)) { byte[] eb = ReadShared(ef); r.elevation = new float[eb.Length / 4]; Buffer.BlockCopy(eb, 0, r.elevation, 0, eb.Length); }
+                    }
+                    var ra = Get(wo, "rain");
+                    if (ra != null)
+                    {
+                        string rf = Path.Combine(runDir, S(Get(O(ra), "file")));
+                        if (File.Exists(rf)) { byte[] rb = ReadShared(rf); r.rain = new float[rb.Length / 4]; Buffer.BlockCopy(rb, 0, r.rain, 0, rb.Length); }
                     }
                     var su = Get(wo, "surface");
                     if (su != null)

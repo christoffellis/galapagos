@@ -23,6 +23,10 @@ namespace EvolutionReplay
         static float curve;
         static bool shadows, planet;
 
+        /// <summary>The globe bend this frame (flat runs; 0 = none) and the point it's centred on (EvoBRG culls with it).</summary>
+        public static float Curve => frame == Time.frameCount ? curve : 0f;
+        public static Vector3 CurveCentre => curveCentre;
+
         /// <summary>The camera position this frame's culling uses.</summary>
         public static Vector3 CamPos => cam;
         /// <summary>Begin has run this frame (Visible culls; otherwise it lets everything through).</summary>

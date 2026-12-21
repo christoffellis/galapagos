@@ -5,7 +5,7 @@
 // pulled toward the woods round about (EvoCanopy rgb), whatever their colour.
 // Vertex streams (EvoGrassMesh): colour rgb = the blade's colour (sRGB); uv0 = (side -1..1, height along the blade
 // 0..1, the blade's random, its length in metres).
-// Drawn instanced (Graphics.RenderMeshInstanced, EvoGroundCover); casts no shadow, receives them.
+// Drawn instanced (EvoBRG, or Graphics.RenderMeshInstanced without it; EvoGroundCover); casts no shadow, receives them.
 Shader "Evolution/Grass"
 {
     Properties
@@ -26,6 +26,8 @@ Shader "Evolution/Grass"
 
     HLSLINCLUDE
     #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+    #include "EvoInstProps.hlsl"
+    #include "EvoCoverFade.hlsl"
     #include "EvoCurve.hlsl"
     #include "EvoClimate.hlsl"
     #include "EvoGrass.hlsl"
@@ -105,8 +107,11 @@ Shader "Evolution/Grass"
     // side: the blade's half width across it (object space, mesh tangent; 0 at the tip). Far off, a blade thinner than
     // about two pixels is widened to that (fewer, broader blades on screen instead of sub-pixel slivers that
     // break up into speckle); the tip stays a point.
+    static bool evoCoverKeep;      // (GrassWorld: false = this instance is faded out; the passes then draw nothing)
     float3 GrassWorld(float3 posOS, float4 g, float4 tuft, float3 side, out float3 root, out float patch)
     {
+        float evoK; evoCoverKeep = EvoCoverFade(evoK);   // ground cover's distance fade (EvoCoverFade.hlsl): the same as scaling its matrix
+        posOS *= evoK; tuft.xyz *= evoK; side *= evoK;
         float sx = length(float3(UNITY_MATRIX_M._m00, UNITY_MATRIX_M._m10, UNITY_MATRIX_M._m20));
         float sy = length(float3(UNITY_MATRIX_M._m01, UNITY_MATRIX_M._m11, UNITY_MATRIX_M._m21));
         float cut = sy / max(sx, 1e-5) - 1;
@@ -143,6 +148,8 @@ Shader "Evolution/Grass"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile _ DOTS_INSTANCING_ON     // EvoBRG draws (BatchRendererGroup)
+            #pragma target 4.5 DOTS_INSTANCING_ON
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
             #pragma multi_compile_fragment _ _SCREEN_SPACE_OCCLUSION
@@ -207,6 +214,7 @@ Shader "Evolution/Grass"
                 o.positionWS = EvoCurve(wp);
                 o.normalWS = TransformObjectToWorldNormal(v.normalOS);
                 o.positionCS = TransformWorldToHClip(o.positionWS);
+                if (!evoCoverKeep) o.positionCS = 0;
                 float rnd = GrassHash(root * 3.1 + 7);
                 half3 c = ClumpColour(v.color.rgb, root, rnd, patch);
                 if (_EvoGrassDebug > 0.5) c = SAMPLE_TEXTURE2D_LOD(_EvoCanopy, sampler_EvoCanopy, EvoGrassCanopyUV(root), 0).rgb;
@@ -299,6 +307,8 @@ Shader "Evolution/Grass"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile _ DOTS_INSTANCING_ON     // EvoBRG draws (BatchRendererGroup)
+            #pragma target 4.5 DOTS_INSTANCING_ON
 
             struct Attributes { float4 positionOS : POSITION; float4 grass : TEXCOORD0; float4 tuft : TEXCOORD1; float4 side : TANGENT; UNITY_VERTEX_INPUT_INSTANCE_ID };
             struct DepthV { float4 positionCS : SV_POSITION; };
@@ -308,6 +318,7 @@ Shader "Evolution/Grass"
                 UNITY_SETUP_INSTANCE_ID(v);
                 DepthV o; float3 root; float patch;
                 o.positionCS = TransformWorldToHClip(EvoCurve(GrassWorld(v.positionOS.xyz, v.grass, v.tuft, v.side.xyz, root, patch)));
+                if (!evoCoverKeep) o.positionCS = 0;
                 return o;
             }
             half frag(DepthV i) : SV_Target { return 0; }
@@ -326,6 +337,8 @@ Shader "Evolution/Grass"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile _ DOTS_INSTANCING_ON     // EvoBRG draws (BatchRendererGroup)
+            #pragma target 4.5 DOTS_INSTANCING_ON
 
             struct Attributes { float4 positionOS : POSITION; float3 normalOS : NORMAL; float4 grass : TEXCOORD0; float4 tuft : TEXCOORD1; float4 side : TANGENT; UNITY_VERTEX_INPUT_INSTANCE_ID };
             struct Varyings { float4 positionCS : SV_POSITION; float3 normalWS : TEXCOORD0; };
@@ -335,6 +348,7 @@ Shader "Evolution/Grass"
                 UNITY_SETUP_INSTANCE_ID(v);
                 Varyings o; float3 root; float patch;
                 o.positionCS = TransformWorldToHClip(EvoCurve(GrassWorld(v.positionOS.xyz, v.grass, v.tuft, v.side.xyz, root, patch)));
+                if (!evoCoverKeep) o.positionCS = 0;
                 o.normalWS = TransformObjectToWorldNormal(v.normalOS);
                 return o;
             }

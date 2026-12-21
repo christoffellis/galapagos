@@ -64,11 +64,18 @@ namespace EvolutionReplay
             rpFx = new RenderParams(mat) { shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false, worldBounds = bounds };
             rpSolid = new RenderParams(mat) { shadowCastingMode = ShadowCastingMode.On, receiveShadows = true, worldBounds = bounds };
             smoke = Pair("Fire_Smoke"); ember = Pair("Fire_Ember"); flame = Pair("Fire_Flame");
-            burnTex = new Texture2D(3 * NW, 2 * NW, TextureFormat.RGBA32, false, true)
-                { name = "Evo Burn Map", filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
-            burnPx = new byte[3 * NW * 2 * NW * 4];
-            burnTex.SetPixelData(burnPx, 0); burnTex.Apply(false);
-            Shader.SetGlobalTexture(BurnMapId, burnTex);
+            for (int b = 0; b < 2; b++)
+            {
+                var bb = burn[b] = new BurnBuf
+                {
+                    tex = new Texture2D(3 * NW, 2 * NW, TextureFormat.RGBA32, false, true)
+                        { name = "Evo Burn Map " + b, filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp },
+                    px = new byte[3 * NW * 2 * NW * 4]
+                };
+                bb.tex.SetPixelData(bb.px, 0); bb.tex.Apply(false);
+            }
+            BindBurn();
+            Shader.SetGlobalFloat(BurnTId, 1f);
             Shader.SetGlobalFloat(BurnNId, NW);
             Shader.SetGlobalFloat(BurnOnId, 0f);
             int[] cols = { 0, 2, 1, 12, 16, 18 };          // char, ash, lava rock, flame red, orange, yellow
@@ -82,11 +89,34 @@ namespace EvolutionReplay
 
         // ------------------------------------------------------------ the burn map (EvoBurn.hlsl)
         static readonly int BurnMapId = Shader.PropertyToID("_EvoBurnMap"), BurnNId = Shader.PropertyToID("_EvoBurnN"),
-                            BurnOnId = Shader.PropertyToID("_EvoBurnOn"), BurnColsId = Shader.PropertyToID("_EvoBurnCols");
-        readonly Texture2D burnTex;
-        readonly byte[] burnPx;
-        readonly List<int> burnSet = new List<int>(4096);   // texels written last time (cleared before the next)
+                            BurnOnId = Shader.PropertyToID("_EvoBurnOn"), BurnColsId = Shader.PropertyToID("_EvoBurnCols"),
+                            BurnMap0Id = Shader.PropertyToID("_EvoBurnMap0"), BurnTId = Shader.PropertyToID("_EvoBurnT");
+        // Two burn maps: the fire as of its latest step and as of the step before. The shaders blend from the one to the
+        // other over a step (_EvoBurnT), so a front creeps into the cells it is about to catch (and dies down behind)
+        // instead of jumping a whole cell each step. What's drawn runs a step behind the sim: that's what lets it know
+        // where the fire goes next.
+        sealed class BurnBuf
+        {
+            public Texture2D tex; public byte[] px;
+            public readonly List<int> set = new List<int>(4096);   // texels written last time (cleared before the next)
+        }
+        readonly BurnBuf[] burn = new BurnBuf[2];
+        int bCur;                                           // burn[bCur]: the latest step; burn[bCur ^ 1]: the one before
         float burnTick = float.NegativeInfinity; int burnNowHash;
+        float nowAt, stepTicks = SimRun.FireStep;           // the tick `now` was the fire's state at, and how long a step lasts
+        float burnAt = float.NegativeInfinity;              // when the latest step came (the blend to it starts)
+        float burnU = 1f;                                   // how far the blend has gone (0 the step before .. 1 the latest)
+        bool burnJump = true;                               // a jump in the replay (or the first frame): no blend from what was before
+        // the cells burning in the step before; those of them out in the latest (their light fades as their flames do)
+        HashSet<int> litBefore = new HashSet<int>(), litNow = new HashSet<int>();
+        List<int> codesBefore = new List<int>(1024);
+        readonly List<int> wentOut = new List<int>(256);
+
+        void BindBurn()
+        {
+            Shader.SetGlobalTexture(BurnMapId, burn[bCur].tex);
+            Shader.SetGlobalTexture(BurnMap0Id, burn[bCur ^ 1].tex);
+        }
 
         int Texel(int c)
         {
@@ -94,43 +124,72 @@ namespace EvolutionReplay
             return ((f / 3) * NW + i) * 3 * NW + (f % 3) * NW + j;
         }
 
-        void Put(int c, byte r, byte g, byte b, byte a)
+        static void Put(BurnBuf b, int o, byte r, byte g, byte bl, byte a)
         {
-            int o = Texel(c) * 4;
-            if (burnPx[o] == 0 && burnPx[o + 1] == 0 && burnPx[o + 2] == 0 && burnPx[o + 3] == 0) burnSet.Add(o);
-            burnPx[o] = (byte)Mathf.Max(burnPx[o], r); burnPx[o + 1] = (byte)Mathf.Max(burnPx[o + 1], g);
-            burnPx[o + 2] = (byte)Mathf.Max(burnPx[o + 2], b); burnPx[o + 3] = (byte)Mathf.Max(burnPx[o + 3], a);
+            var px = b.px;
+            if (px[o] == 0 && px[o + 1] == 0 && px[o + 2] == 0 && px[o + 3] == 0) b.set.Add(o);
+            px[o] = (byte)Mathf.Max(px[o], r); px[o + 1] = (byte)Mathf.Max(px[o + 1], g);
+            px[o + 2] = (byte)Mathf.Max(px[o + 2], bl); px[o + 3] = (byte)Mathf.Max(px[o + 3], a);
         }
 
-        /// <summary>Rewrites the burn map when the fire has moved on (or the char has faded a step): burning cells
-        /// flame (and are half charred), burnt ones charred, fading over ashLife (cooled lava: grey rock, crustLife),
-        /// lava molten; volcano craters always hold lava.</summary>
+        /// <summary>Keeps the burn maps: when the fire has moved on, the latest map becomes the one before and the new
+        /// state is written over the other (on a jump, both); when only the char has faded a step, the latest is
+        /// rewritten in place. Then how far the blend between them has gone.</summary>
         void UploadBurn(float tick)
         {
             int h = now.Count;
             foreach (int code in now) h = h * 31 + code;
-            if (h == burnNowHash && Mathf.Abs(tick - burnTick) < 15f) return;
-            burnNowHash = h; burnTick = tick;
-            foreach (int o in burnSet) { burnPx[o] = 0; burnPx[o + 1] = 0; burnPx[o + 2] = 0; burnPx[o + 3] = 0; }
-            burnSet.Clear();
+            bool moved = h != burnNowHash;
+            if (moved || burnJump || Mathf.Abs(tick - burnTick) >= 15f)
+            {
+                burnNowHash = h; burnTick = tick;
+                if (moved || burnJump)
+                {
+                    // who burnt in the step before, and which of them are out now
+                    (litBefore, litNow) = (litNow, litBefore);
+                    litNow.Clear();
+                    foreach (int code in now) litNow.Add(code >> 2);
+                    wentOut.Clear();
+                    if (!burnJump) foreach (int code in codesBefore) if (!litNow.Contains(code >> 2)) wentOut.Add(code);
+                    codesBefore.Clear(); codesBefore.AddRange(now);
+                    bCur ^= 1;
+                    Bake(burn[bCur], tick);
+                    if (burnJump) { Bake(burn[bCur ^ 1], tick); litBefore.Clear(); litBefore.UnionWith(litNow); }
+                    BindBurn();
+                    burnAt = burnJump ? float.NegativeInfinity : nowAt;
+                }
+                else Bake(burn[bCur], tick);
+                Shader.SetGlobalFloat(BurnOnId, burn[0].set.Count + burn[1].set.Count > 0 ? 1f : 0f);
+                burnJump = false;
+            }
+            burnU = Mathf.Clamp01((tick - burnAt) / Mathf.Max(1f, stepTicks));
+            Shader.SetGlobalFloat(BurnTId, burnU);
+        }
+
+        /// <summary>Writes the fire as it stands into a burn map: burning cells flame (and are charred), burnt ones
+        /// charred, fading over ashLife (cooled lava: grey rock, crustLife), lava molten; volcano craters always hold lava.</summary>
+        void Bake(BurnBuf b, float tick)
+        {
+            var px = b.px;
+            foreach (int o in b.set) { px[o] = 0; px[o + 1] = 0; px[o + 2] = 0; px[o + 3] = 0; }
+            b.set.Clear();
             foreach (var kv in scars)
             {
                 var s = kv.Value;
                 float u = Mathf.Clamp01((tick - s.t) / (s.lava ? crustLife : ashLife));
                 float k = 1f - u * u;                                   // stays black a while, then grows back
-                Put(kv.Key, 0, (byte)(255 * k), 0, s.lava ? (byte)(255 * k) : (byte)0);
+                Put(b, Texel(kv.Key) * 4, 0, (byte)(255 * k), 0, s.lava ? (byte)(255 * k) : (byte)0);
             }
             foreach (int code in now)
             {
                 int c = code >> 2, lv = code & 3;
-                if (lv == SimKernel.FIRE_LAVA) Put(c, 0, 255, 255, 255);
-                else Put(c, lv == SimKernel.FIRE_WOOD ? (byte)255 : (byte)215, 100, 0, 0);   // (grass still stands while it burns)
+                if (lv == SimKernel.FIRE_LAVA) Put(b, Texel(c) * 4, 0, 255, 255, 255);
+                else Put(b, Texel(c) * 4, lv == SimKernel.FIRE_WOOD ? (byte)255 : (byte)215, 100, 0, 0);   // (grass still stands while it burns)
             }
-            foreach (int c in vents) Put(c, 0, 255, 255, 255);
-            foreach (int c in crater) Put(c, 0, 255, 255, 255);    // the crater floors (the bowl itself is in the ground)
-            burnTex.SetPixelData(burnPx, 0);
-            burnTex.Apply(false);
-            Shader.SetGlobalFloat(BurnOnId, burnSet.Count > 0 ? 1f : 0f);
+            foreach (int c in vents) Put(b, Texel(c) * 4, 0, 255, 255, 255);
+            foreach (int c in crater) Put(b, Texel(c) * 4, 0, 255, 255, 255);    // the crater floors (the bowl itself is in the ground)
+            b.tex.SetPixelData(px, 0);
+            b.tex.Apply(false);
         }
 
         Lod Pair(string name)
@@ -260,7 +319,8 @@ namespace EvolutionReplay
             eruptMask = run.FireErupting;
             vents = run.VolcanoVents ?? vents;
             crater = run.CraterCells ?? crater;
-            if (tick < lastTick - 1f) scars.Clear();
+            nowAt = run.FireAt; stepTicks = SimRun.FireStep;
+            if (tick < lastTick - 1f) { scars.Clear(); burnJump = true; }
             Remember(tick);
             lastTick = tick;
         }
@@ -276,9 +336,11 @@ namespace EvolutionReplay
             while (lo < hi) { int m = (lo + hi) >> 1; if (tr.ticks[m] <= tick) lo = m + 1; else hi = m; }
             int upTo = lo - 1;
             bool jump = tick < lastTick - 1f || tick - lastTick > 600f || upTo < lastFrame;
+            stepTicks = Mathf.Max(1, tr.step);
+            nowAt = upTo >= 0 ? tr.ticks[upTo] : tick;
             if (jump)
             {
-                scars.Clear();
+                scars.Clear(); burnJump = true;
                 float from = tick - Mathf.Max(ashLife, crustLife);
                 int s = upTo;
                 while (s > 0 && tr.ticks[s - 1] >= from) s--;
@@ -327,8 +389,14 @@ namespace EvolutionReplay
             foreach (var l in solid.Values) l.Clear();
             stamp++;
             float time = Time.time, md2 = maxDist * maxDist, cd2 = closeDist * closeDist;
+            // the burn map the shaders read (flames now, char and cooled lava fading), easing from the fire's last step to this one
+            scarDrop.Clear();
+            foreach (var kv in scars) if (tick - kv.Value.t > (kv.Value.lava ? crustLife : ashLife)) scarDrop.Add(kv.Key);
+            foreach (int c in scarDrop) scars.Remove(c);
+            UploadBurn(tick);
 
-            // burning cells: smoke over them, and their light (the flames themselves are in the shaders: EvoBurn.hlsl)
+            // burning cells: smoke over them, and their light (the flames themselves are in the shaders: EvoBurn.hlsl), coming
+            // up as the flames reach a cell that has just caught
             foreach (int code in now)
             {
                 int c = code >> 2, lv = code & 3;
@@ -338,28 +406,26 @@ namespace EvolutionReplay
                 if (d2 > md2 || !EvoCull.Visible(p, 8f, false)) continue;
                 bool close = d2 < cd2;
                 var up = p.normalized;
-                float h1 = H(c, 1), h3 = H(c, 3);
+                float h3 = H(c, 3);
+                if (creatures != null && d2 < 90f * 90f) Glow(creatures, code, p, time, litBefore.Contains(c) ? 1f : burnU);
                 if (lv == SimKernel.FIRE_LAVA)
                 {
                     if (h3 < 0.2f) Smoke(p, up, c, time, 3, 6f, 1.2f, close);
-                    if (creatures != null && d2 < 90f * 90f)
-                        creatures.AddGlow(p + up * 0.6f, 5f, LavaLight * (1.1f + 0.15f * Mathf.Sin(time * 1.3f + h1 * 6f)), 0.8f);
                     drawn++;
                     continue;
                 }
                 bool wood = lv == SimKernel.FIRE_WOOD;
                 if (wood || h3 < 0.35f) Smoke(p + up * 0.5f, up, c, time, wood ? 4 : 3, wood ? 16f : 8f, wood ? 2f : 1.3f, close);
-                if (creatures != null && d2 < 90f * 90f)
-                {
-                    float f = (wood ? 1.8f : 1.2f) * (0.85f + 0.15f * Mathf.Sin(time * 11f + c));
-                    creatures.AddGlow(p + up * 1.2f, wood ? 8f : 5.5f, FlameLight * f, 0.7f);
-                }
                 drawn++;
             }
-            // the burn map the shaders read: flames now, char and cooled lava fading
-            scarDrop.Clear();
-            foreach (var kv in scars) if (tick - kv.Value.t > (kv.Value.lava ? crustLife : ashLife)) scarDrop.Add(kv.Key);
-            foreach (int c in scarDrop) scars.Remove(c);
+            // cells that went out this step: their light dies down with their flames
+            if (creatures != null && burnU < 1f)
+                foreach (int code in wentOut)
+                {
+                    var p = CellPos(code >> 2);
+                    float d2 = (p - camPos).sqrMagnitude;
+                    if (d2 < 90f * 90f && EvoCull.Visible(p, 8f, false)) Glow(creatures, code, p, time, 1f - burnU);
+                }
 
             // volcanoes (the cone and its crater are part of the ground, SimRun.ShapeVolcanoes): the plume and the bombs;
             // the ground shader darkens their cones and lights their craters' lips (_EvoVents: where, how hard erupting)
@@ -406,9 +472,24 @@ namespace EvolutionReplay
 
             if (hearthLit > 0f && (hearthP - camPos).sqrMagnitude < maxDist * maxDist)
                 Torch(hearthP + hearthP.normalized * 0.05f, hearthP.normalized, 1.0f, hearthLit, creatures, 17.3f);
-            UploadBurn(tick);
             Flush(fx, rpFx);
             Flush(solid, rpSolid);
+        }
+
+        /// <summary>The light of a burning cell (code: cell &lt;&lt; 2 | level) at p, k of it (0..1).</summary>
+        static void Glow(EvoCreatures creatures, int code, Vector3 p, float time, float k)
+        {
+            if (k <= 0.01f) return;
+            int c = code >> 2, lv = code & 3;
+            var up = p.normalized;
+            if (lv == SimKernel.FIRE_LAVA)
+            {
+                creatures.AddGlow(p + up * 0.6f, 5f, LavaLight * (k * (1.1f + 0.15f * Mathf.Sin(time * 1.3f + H(c, 1) * 6f))), 0.8f);
+                return;
+            }
+            bool wood = lv == SimKernel.FIRE_WOOD;
+            float f = k * (wood ? 1.8f : 1.2f) * (0.85f + 0.15f * Mathf.Sin(time * 11f + c));
+            creatures.AddGlow(p + up * 1.2f, wood ? 8f : 5.5f, FlameLight * f, 0.7f);
         }
 
         /// <summary>A volcano's plume over its vent p: a wisp of steam when quiet, growing to a tall ash column with a

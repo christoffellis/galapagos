@@ -217,12 +217,13 @@ namespace EvolutionReplay
         readonly RenderParams[] rps = new RenderParams[(int)P.Count];
         static readonly Matrix4x4[] buf = new Matrix4x4[1023], bufFar = new Matrix4x4[1023];
 
-        public float minReach = 45f;                      // drawn out to this far from the camera at least,
-        public float reachPast = 28f;                     // and this far past the point the camera looks at
-        public float maxReach = 130f;
+        public float minReach = 32f;                      // drawn out to this far from the camera at least,
+        public float reachPast = 20f;                     // and this far past the point the camera looks at
+        public float maxReach = 91f;     // (all three cut 30% for frame rate, 2026-12-21: was 45/28/130)
         public float showBelow = 110f;                    // camera distance (to its target) under which it is drawn; fades out above 3/4 of it
         public float density = 1f;                        // 0..1: share of the lattice cells used (read when a tile is built)
-        public float buildBudgetMs = 1.5f;                // tile building per frame (more when the view is bare)
+        public float buildBudgetMs = 1.5f;
+        readonly bool[] wasBuilt = new bool[64];                // tile building per frame (more when the view is bare)
         /// <summary>Build every tile in view at once (stills: nothing half-built in the picture).</summary>
         public bool synchronous;
         const int N = 560;                                // lattice cells per cube-face edge (about 0.9 units)
@@ -236,6 +237,9 @@ namespace EvolutionReplay
             public readonly List<float>[] ranks = new List<float>[(int)P.Count * 2];          // 0..1: thinned away above the keep share
             public Vector3 centre; public float radius;
             public bool built; public float builtTick = float.NegativeInfinity;
+            public int ver;                                                                        // bumped by each Build
+            // kept for EvoBRG (gpuFade): kinds with no far mesh, the near meshes, the far meshes; built when ver or the kinds change
+            public EvoBRG.Block bAlways, bNear, bFar; public int blkVer = -1, blkSig;
             // this frame
             public float dNear, dFar; public bool vis;
         }
@@ -244,11 +248,17 @@ namespace EvolutionReplay
         readonly HashSet<int> wantedSet = new HashSet<int>();
         readonly List<Tile> drawList = new List<Tile>(), buildList = new List<Tile>();
         Vector3 wantedFoot; float wantedReach = -1f;
-        Tile building; float buildRank;
+        // the tile being built and its scratch, one per thread: tiles are built side by side (parallelBuild)
+        [System.ThreadStatic] static Tile building; [System.ThreadStatic] static float buildRank;
+        [System.ThreadStatic] static List<Vector3> tileTreesT, tileGrazedT;
+        /// <summary>Stale and missing tiles are built several at once on the worker threads while the frame waits (Build only
+        /// reads the world, the ground memory and the gathered lists, which nothing changes meanwhile): the same tiles,
+        /// a fraction of the main thread's time.</summary>
+        public static bool parallelBuild = true;
         int frameNo;
         readonly System.Diagnostics.Stopwatch watch = new System.Diagnostics.Stopwatch();
         // what the sim is doing round the camera (Gather), and the part of it near the tile being built
-        readonly List<Vector3> trees = new List<Vector3>(), grazed = new List<Vector3>(), tileTrees = new List<Vector3>(), tileGrazed = new List<Vector3>();
+        readonly List<Vector3> trees = new List<Vector3>(), grazed = new List<Vector3>();
         readonly List<(Vector3 p, float age)> kills = new List<(Vector3, float)>();
         Vector3 gatheredAt; float gatheredR = -1f, gatheredTick = float.NegativeInfinity;
 
@@ -624,6 +634,7 @@ namespace EvolutionReplay
                 protos[(int)P.Sprout] = mb.ToMesh("Evo Cover Sprout");
             }
             var bounds = new Bounds(Vector3.zero, Vector3.one * 100000f);
+            plainShader = mat.shader;
             var swayMat = new Material(mat) { name = "Evo Cover (sway)" };
             swayMat.EnableKeyword("_EVO_SWAY");
             for (int p = 0; p < (int)P.Count; p++)
@@ -713,12 +724,15 @@ namespace EvolutionReplay
                     Gather(foot, reach + tileSize * 1.5f, tick);
                 double budget = synchronous ? double.MaxValue : bareView ? buildBudgetMs * 4f : buildBudgetMs;
                 watch.Restart();
-                foreach (var t in buildList)
+                int par = parallelBuild ? Mathf.Clamp(System.Environment.ProcessorCount - 2, 1, wasBuilt.Length) : 1;
+                for (int i0 = 0; i0 < buildList.Count && watch.Elapsed.TotalMilliseconds <= budget;)
                 {
-                    bool wasBuilt = t.built;
-                    Build(t, tick);
-                    if (!wasBuilt && t.vis && t.count > 0) drawList.Add(t);
-                    if (watch.Elapsed.TotalMilliseconds > budget) break;
+                    int k = Mathf.Min(par, buildList.Count - i0);
+                    for (int q = 0; q < k; q++) wasBuilt[q] = buildList[i0 + q].built;
+                    if (k == 1) Build(buildList[i0], tick);
+                    else { int b0 = i0; float tk = tick; System.Threading.Tasks.Parallel.For(0, k, q => Build(buildList[b0 + q], tk)); }
+                    for (int q = 0; q < k; q++) { var t = buildList[i0 + q]; if (!wasBuilt[q] && t.vis && t.count > 0) drawList.Add(t); }
+                    i0 += k;
                 }
             }
             EvoFrameProf.Lap(EvoFrameProf.G_BUILD, ref gp);
@@ -731,11 +745,36 @@ namespace EvolutionReplay
             // thinner and smaller toward the reach, so it fades out instead of ending; CG grass past LodDist in its far mesh
             drawnInstances = drawnGrassNear = drawnGrassFar = 0;
             float lod2 = LodDist * LodDist;
+            // on the GPU (gpuFade): each tile's kept blocks, the same every frame; the shaders thin, shrink and pick the detail
+            bool gpuCover = gpuFade && EvoBRG.Use && !skipDraw;
+            if (gpuCover)
+            {
+                int sig = 17;
+                for (int slot = 0; slot < (int)P.Count * 2; slot++)
+                {
+                    int p = slot >> 1;
+                    gpuSlot[slot] = ((slot & 1) == 0 ? protos[p] : protos2[p]) != null && Brg(p);
+                    sig = sig * 31 + (gpuSlot[slot] ? 1 : 0);
+                }
+                Shader.SetGlobalVector(CoverFadeId, new Vector4(fadeFrom, reach, fadeAll >= 0.999f ? 1f : fadeAll, lod2));
+                Shader.SetGlobalVector(CoverCamId, camPos);
+                var brg = EvoBRG.Current;
+                foreach (var t in drawList)
+                {
+                    if (t.blkVer != t.ver || t.blkSig != sig) BuildBlocks(t, sig);
+                    bool ok = brg.AddBlock(t.bAlways);
+                    if (t.dNear <= LodDist) ok &= brg.AddBlock(t.bNear);
+                    if (t.dFar > LodDist) ok &= brg.AddBlock(t.bFar);
+                    if (!ok) t.blkVer = -1;                                    // (a mesh gone: built again next frame)
+                    drawnInstances += t.bAlways.Count + (t.dNear <= LodDist ? t.bNear.Count : 0) + (t.dFar > LodDist ? t.bFar.Count : 0);
+                }
+            }
             for (int slot = 0; slot < (int)P.Count * 2; slot++)
             {
                 int p = slot >> 1;
                 var mesh = (slot & 1) == 0 ? protos[p] : protos2[p];
                 if (mesh == null) continue;
+                if (gpuCover && gpuSlot[slot]) continue;
                 var farMesh = (slot & 1) == 1 && protosFar2[p] != null ? protosFar2[p] : protosFar[p];
                 bool grass = CgGrass((P)p);
                 int n = 0, nf = 0;
@@ -791,8 +830,52 @@ namespace EvolutionReplay
         }
 
         public static bool skipDraw;                       // profiling only (EvoFrameProfile -profAlt)
-        void Flush(int p, Mesh mesh, int n) { if (skipDraw) return; drawnInstances += n; EvoFrameProf.Draw(EvoFrameProf.D_COVER, n); var r = rps[p]; r.worldBounds = EvoCull.InstanceBounds(buf, 0, n, mesh.bounds, 0.5f, 1.3f); Graphics.RenderMeshInstanced(r, mesh, 0, buf, n); }
-        void FlushFar(int p, Mesh mesh, int n) { if (skipDraw) return; drawnInstances += n; EvoFrameProf.Draw(EvoFrameProf.D_COVER, n); var r = rps[p]; r.worldBounds = EvoCull.InstanceBounds(bufFar, 0, n, mesh.bounds, 0.5f, 1.3f); Graphics.RenderMeshInstanced(r, mesh, 0, bufFar, n); }
+        /// <summary>The distance fade and detail switch done by the shaders (EvoCoverFade.hlsl) on kept per-tile blocks, so the
+        /// CPU hands EvoBRG each tile in one copy instead of judging every clump each frame. Off: the CPU does it (as before).</summary>
+        public static bool gpuFade = true;
+        readonly bool[] gpuSlot = new bool[(int)P.Count * 2];
+        static readonly int CoverFadeId = Shader.PropertyToID("_EvoCoverFade"), CoverCamId = Shader.PropertyToID("_EvoCoverCam");
+        void BuildBlocks(Tile t, int sig)
+        {
+            (t.bAlways ??= new EvoBRG.Block()).Clear(); (t.bNear ??= new EvoBRG.Block()).Clear(); (t.bFar ??= new EvoBRG.Block()).Clear();
+            for (int slot = 0; slot < (int)P.Count * 2; slot++)
+            {
+                if (!gpuSlot[slot]) continue;
+                var ml = t.mats[slot];
+                if (ml == null || ml.Count == 0) continue;
+                var rl = t.ranks[slot];
+                int p = slot >> 1;
+                var mesh = (slot & 1) == 0 ? protos[p] : protos2[p];
+                var farMesh = (slot & 1) == 1 && protosFar2[p] != null ? protosFar2[p] : protosFar[p];
+                var mat = rps[p].material; bool sh = rps[p].shadowCastingMode != ShadowCastingMode.Off;
+                if (farMesh == null)
+                {   // 2 + rank: thinned and shrunk only
+                    t.bAlways.Begin(mesh, mat, sh, 1.3f, 0.5f);
+                    for (int q = 0; q < ml.Count; q++) t.bAlways.Add(ml[q], 2f + Mathf.Clamp01(rl[q]));
+                }
+                else
+                {   // 4 + rank: the near mesh within LodDist; 6 + rank: the far one beyond
+                    t.bNear.Begin(mesh, mat, sh, 1.3f, 0.5f);
+                    for (int q = 0; q < ml.Count; q++) t.bNear.Add(ml[q], 4f + Mathf.Clamp01(rl[q]));
+                    t.bFar.Begin(farMesh, mat, sh, 1.3f, 0.5f);
+                    for (int q = 0; q < ml.Count; q++) t.bFar.Add(ml[q], 6f + Mathf.Clamp01(rl[q]));
+                }
+            }
+            t.blkVer = t.ver; t.blkSig = sig;
+        }
+        /// <summary>A kind drawn with Evolution/VertexLit (EvoBRG can draw it; the grass shader has no DOTS variants).</summary>
+        bool Brg(int p) => EvoBRG.Use && (rps[p].material.shader == plainShader || (grassBrg && grassMat != null && rps[p].material.shader == grassMat.shader));
+        /// <summary>The CG grass through EvoBRG too (Evolution/Grass has DOTS instancing variants): one draw for all of it.</summary>
+        public static bool grassBrg = true;
+        Shader plainShader;
+        void FlushBrg(int p, Mesh mesh, Matrix4x4[] b, int n)
+        {
+            var brg = EvoBRG.Current;
+            int g = brg.Group(mesh, rps[p].material, rps[p].shadowCastingMode != ShadowCastingMode.Off, 1.3f, 0.5f);
+            brg.AddRange(g, b, 0, n);
+        }
+        void Flush(int p, Mesh mesh, int n) { if (skipDraw) return; if (Brg(p)) { drawnInstances += n; EvoFrameProf.Draw(EvoFrameProf.D_COVER, n); FlushBrg(p, mesh, buf, n); return; } drawnInstances += n; EvoFrameProf.Draw(EvoFrameProf.D_COVER, n); var r = rps[p]; r.worldBounds = EvoCull.InstanceBounds(buf, 0, n, mesh.bounds, 0.5f, 1.3f); Graphics.RenderMeshInstanced(r, mesh, 0, buf, n); }
+        void FlushFar(int p, Mesh mesh, int n) { if (skipDraw) return; if (Brg(p)) { drawnInstances += n; EvoFrameProf.Draw(EvoFrameProf.D_COVER, n); FlushBrg(p, mesh, bufFar, n); return; } drawnInstances += n; EvoFrameProf.Draw(EvoFrameProf.D_COVER, n); var r = rps[p]; r.worldBounds = EvoCull.InstanceBounds(bufFar, 0, n, mesh.bounds, 0.5f, 1.3f); Graphics.RenderMeshInstanced(r, mesh, 0, bufFar, n); }
 
         static int TileKey(int f, int ti, int tj) => (f * Tiles + ti) * Tiles + tj;
 
@@ -915,12 +998,12 @@ namespace EvolutionReplay
         /// closer where it is wet, small and scattered in the dry belt and under trees. pb: a point on the base sphere; wd:
         /// signed distance to water (< 0 on land); T: mean temperature; under: tree cover 0..1. The ground shader works
         /// out the same mask (EvoGrass.hlsl EvoGrassPatch) to lay dark grassy soil under the patches: keep them alike.</summary>
-        static float GrassPatch(Vector3 pb, float wd, float T, float under) => Edge(GrassCut(wd, T, under) - 0.08f, GrassCut(wd, T, under) + 0.14f, GrassPatchRaw(pb));
+        static float GrassPatch(Vector3 pb, float wd, float T, float under) => Edge(GrassCut(pb, wd, T, under) - 0.08f, GrassCut(pb, wd, T, under) + 0.14f, GrassPatchRaw(pb));
         static float GrassPatchRaw(Vector3 pb) => Noise3(pb * 0.17f + new Vector3(31.7f, 31.7f, 31.7f)) * 0.72f + Noise3(pb * 0.45f + new Vector3(3.1f, 3.1f, 3.1f)) * 0.28f;
         /// <summary>The patch noise level the grass starts above: lower (more grass) where it is wet, higher in the dry belt
         /// and under trees. A sheet carries this without the trees' part (its Y scale) and the shader adds that from the
         /// canopy map, as the ground does.</summary>
-        static float GrassCut(float wd, float T, float under) => Mathf.Lerp(0.42f, 0.2f, Edge(-30f, -6f, wd)) + 0.1f * Mathf.Clamp01((T - 0.86f) * 6f) + 0.12f * under;
+        static float GrassCut(Vector3 p, float wd, float T, float under) => Mathf.Lerp(0.42f, 0.2f, Edge(-30f, -6f, wd)) + 0.1f * EvoArid.Dry(p, T) + 0.12f * under;
 
         /// <summary>Where wildflowers gather (0..1): drifts a few metres across with plain lawn between (Inspo/STYLE.md 7).</summary>
         static float FlowerDrift(Vector3 pb) => Edge(0.58f, 0.8f, Noise3(pb * 0.23f + new Vector3(7.3f, 1.9f, 4.4f)));
@@ -949,7 +1032,8 @@ namespace EvolutionReplay
         void Build(Tile tile, float tick)
         {
             building = tile;
-            tile.built = true; tile.builtTick = tick; tile.count = 0;
+            var tileTrees = tileTreesT ??= new List<Vector3>(); var tileGrazed = tileGrazedT ??= new List<Vector3>();
+            tile.built = true; tile.builtTick = tick; tile.count = 0; tile.ver++;
             for (int s = 0; s < tile.mats.Length; s++) { tile.mats[s]?.Clear(); tile.ranks[s]?.Clear(); }
             float Rr = world.BaseR, cell = Rr * Mathf.PI / 2f / N, half = cell * TileCells * 0.75f;
             // the trees and grazed plants close enough to reach into this tile
@@ -1018,8 +1102,8 @@ namespace EvolutionReplay
                     if (grassMat != null && graze < 0.25f && !(bare.Count > 0 && Bare(p)))
                     {
                         float lawn = (1f - dirt) * (1f - sand) * (1f - 0.75f * trail) * (1f - 0.85f * high) * (1f - 0.55f * nesty) * (1f - 0.4f * under);
-                        float cold = Edge(0.34f, 0.2f, T), dryness = Mathf.Clamp01((T - 0.86f) * 6f);
-                        float cut0 = GrassCut(wd, T, 0f);
+                        float cold = Edge(0.34f, 0.2f, T), dryness = EvoArid.Dry(p, T);
+                        float cut0 = GrassCut(p, wd, T, 0f);
                         if (lawn > 0.2f && U(h, 33) < lawn * 1.4f && U(h, 34) >= cold * 0.8f && GrassPatchRaw(p) > cut0 - 0.08f - 0.2f)
                         {
                             P sk = U(h, 35) < dryness * 0.8f ? P.GrassDry : wd > -10f + (U(h, 36) - 0.5f) * 10f ? P.GrassLush : P.GrassMeadow;
@@ -1048,7 +1132,7 @@ namespace EvolutionReplay
                         kind = w < 0.45f ? P.Leaves : w < 0.68f ? P.Twigs : w < 0.74f && Has(P.Branch) ? P.Branch : w < 0.9f ? (wd > -25f || under > 0.5f ? P.Mushrooms : P.Twigs) : w < 0.96f ? P.Log : P.Stone;   // the floor of a wood
                     else if (roll < grassy * 0.8f)
                     {
-                        float dry = Mathf.Clamp01((T - 0.86f) * 6f) * 0.8f, cold = Edge(0.34f, 0.2f, T);
+                        float dry = EvoArid.Dry(p, T) * 0.8f, cold = Edge(0.34f, 0.2f, T);
                         float u = U(h, 9), v = U(h, 5);
                         if (graze > 0.2f && u < graze) kind = P.Stubble;                       // grazed short
                         else if (v < 0.015f + 0.14f * FlowerDrift(p)) kind = U(h, 6) < 0.62f ? P.FlowersLight : P.FlowersWarm;   // in drifts

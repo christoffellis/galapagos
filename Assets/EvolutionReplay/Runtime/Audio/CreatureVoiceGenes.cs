@@ -96,7 +96,62 @@ namespace EvolutionReplay
         {
             var v = VoiceParams.Default; v.model = m; v.seed = seed;
             if (m == VoiceModel.Chirp) { v.drive = 0f; v.roughness = 0f; v.breath = 0.05f; }
-            e(ref v); return v;
+            e(ref v);
+            if (take.on) Vary(ref v);
+            return v;
+        }
+
+        /// <summary>How one take of a call differs from the species' plain version (take 0), the way one bird never
+        /// sings its song quite the same twice: a little faster or slower, a touch higher or lower, a note more or less,
+        /// the melody bending a bit differently. Tempo, pitch and length are shared by every layer of the call, so
+        /// layered parts stay together; the melody shape varies per layer. Set for the duration of one
+        /// <see cref="Build"/> (thread-static, so the worker threads and the Lab don't trip over each other).</summary>
+        struct Take
+        {
+            public bool on, steady;
+            public float pitch, tempo, length;
+            public int calls, repeats;
+            public uint rng;
+            public float R() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (rng >> 8) * (2f / 16777216f) - 1f; }
+        }
+        [ThreadStatic] static Take take;
+
+        static void BeginTake(int variant, int kind, float hue, VoiceKind k)
+        {
+            take = default;
+            if (variant <= 0) return;
+            take.on = true;
+            take.steady = k == VoiceKind.Insect;                // crickets keep their beat and pitch
+            take.rng = (uint)(variant * 2654435761u ^ (uint)(kind * 40503) ^ (uint)(hue * 977f)) | 1u;
+            for (int i = 0; i < 3; i++) take.R();
+            take.pitch = 1f + (take.steady ? 0.025f : 0.07f) * take.R();
+            take.tempo = 1f + (take.steady ? 0.08f : 0.2f) * take.R();
+            take.length = 1f + 0.22f * take.R();
+            float c = take.R();
+            take.calls = c < -0.45f ? -1 : c > 0.45f ? 1 : 0;
+            float r = take.R();
+            take.repeats = r < -0.5f ? -1 : r > 0.5f ? 1 : 0;
+        }
+
+        static void Vary(ref VoiceParams v)
+        {
+            v.pitch *= take.pitch;
+            v.duration *= take.length / take.tempo;
+            v.gap *= (1f + 0.15f * take.R()) / take.tempo;
+            v.repeatGap *= (1f + 0.15f * take.R()) / take.tempo;
+            if (v.calls > 1) v.calls = Math.Max(1, v.calls + take.calls * (v.calls >= 5 ? 2 : 1));
+            if (v.repeats > 1) v.repeats = Math.Max(1, v.repeats + take.repeats);
+            if (!take.steady)
+            {
+                v.glideUp *= 1f + 0.35f * take.R();
+                v.glideDown *= 1f + 0.35f * take.R();
+                v.peakAt = Clamp(v.peakAt + 0.12f * take.R(), 0.05f, 0.95f);
+                v.callDrift += 0.8f * take.R();
+                v.vibratoRate *= 1f + 0.15f * take.R();
+                v.vibratoDepth *= 1f + 0.25f * take.R();
+                v.syllables *= 1f + 0.2f * take.R();
+            }
+            v.space = C01(v.space * (1f + 0.15f * take.R()));
         }
 
         static float Clamp(float x, float a, float b) => x < a ? a : x > b ? b : x;
@@ -140,9 +195,18 @@ namespace EvolutionReplay
             float tract = 0.7f * (float)Math.Pow(sz, 1.3) * (1f + 0.35f * Clamp(neck, 0f, 1f));
             float hue = C01(g.sigHue), show = C01(g.sigAmp);
             int seed = 1 + (int)(hue * 20f) * 31 + variant * 7 + (int)kind * 1009;
-            float var01 = (variant * 0.37f) % 1f;                     // takes differ in small ways
+            float var01 = (variant * 0.618034f) % 1f;                 // takes differ in small ways (and see Take)
             var k = KindOf(g);
             string name = $"{k} {kind}";
+            BeginTake(variant, (int)kind, hue, k);
+            try { return BuildCall(g, kind, k, name, sz, neck, meat, soc, tube, trunky, open, boom, pitch, tract, hue, show, seed, var01); }
+            finally { take = default; }
+        }
+
+        static CreatureCall BuildCall(VoiceGenes g, CallKind kind, VoiceKind k, string name, float sz, float neck, float meat,
+                                      float soc, float tube, float trunky, float open, float boom, float pitch, float tract,
+                                      float hue, float show, int seed, float var01)
+        {
 
             switch (k)
             {

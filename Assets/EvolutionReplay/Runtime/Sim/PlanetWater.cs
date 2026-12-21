@@ -16,7 +16,7 @@ using Unity.Mathematics;
 
 namespace EvolutionReplay.Sim
 {
-    public sealed class PlanetWater : IDisposable
+    public sealed partial class PlanetWater : IDisposable
     {
         public const double WRES = 2.0;
         public static readonly int NW = (int)Math.Round(SimPlanet.R * Math.PI / 2 / WRES);   // cells along a face edge (248)
@@ -30,7 +30,10 @@ namespace EvolutionReplay.Sim
             return l.ToArray();
         }
 
-        public sealed class Lake { public int[] cells; public double spill, bottom; public double[] centre; public int area; }
+        /// <summary>A lake: the basin it was made in (cells, spill: its top, bottom), and where its water is now: flooded
+        /// out from its lowest cell (seed) over the ground below its level, so it follows the land as the player reshapes
+        /// it. cap: the level it spills at now (a channel dug through its rim lowers it; MaxValue = the basin's own).</summary>
+        public sealed class Lake { public int[] cells; public double spill, bottom; public double[] centre; public int area; public int seed; public double cap = double.MaxValue; }
         public sealed class River { public double[] pts; public double phase; public bool toSea; public double cAmp, cPeriod, cPhase; public int Count => pts.Length / 3;
             /// <summary>Water gathered on top of the land's own (acc), growing to this at the mouth: a river the player made
             /// (SimRun.AddRiver) carries it, so it isn't a trickle where the land itself gathers little. 0 for the land's own rivers.</summary>
@@ -67,29 +70,6 @@ namespace EvolutionReplay.Sim
                         gx += w * dx; gy += w * dy; gz += w * dz; m++;
                     }
                 G[i * 3] = m > 0 ? gx * 2 / m : 0; G[i * 3 + 1] = m > 0 ? gy * 2 / m : 0; G[i * 3 + 2] = m > 0 ? gz * 2 / m : 0;
-            }
-        }
-
-        /// <summary>The sea after the land at these cells was reshaped: sea floor raised above the water becomes land, and
-        /// land dug below sea level next to the sea floods (on through any low ground it opens up to).</summary>
-        public void ReflowSea(List<int> cells)
-        {
-            var q = new List<int>();
-            foreach (int c in cells)
-            {
-                if (ocean[c] && E[c] > 0.05) ocean[c] = false;
-                else if (!ocean[c] && E[c] < 0.0)
-                    for (int n = 0; n < TW; n++) { int j = T[c * TW + n]; if (j >= 0 && ocean[j]) { ocean[c] = true; q.Add(c); break; } }
-            }
-            for (int h = 0; h < q.Count && q.Count < nc; h++)
-            {
-                int c = q[h];
-                for (int n = 0; n < TW; n++)
-                {
-                    int j = T[c * TW + n];
-                    if (j < 0 || ocean[j] || E[j] >= 0.0 || island[j]) continue;
-                    ocean[j] = true; q.Add(j);
-                }
             }
         }
 
@@ -346,6 +326,7 @@ namespace EvolutionReplay.Sim
         {
             double[] k = new double[1024]; int[] v = new int[1024]; int n;
             public int Count => n;
+            public double TopKey => k[0];
             static bool Less(double ka, int va, double kb, int vb) => ka < kb || (ka == kb && va < vb);
             public void Push(double key, int val)
             {
@@ -681,7 +662,7 @@ namespace EvolutionReplay.Sim
                 if (top - bottom < 1.0) continue;
                 var cells = new List<int>(); int lowest = g[0];
                 foreach (int c in g) { if (E_[c] <= top) cells.Add(c); if (E_[c] < E_[lowest]) lowest = c; }
-                lakes.Add(new Lake { cells = cells.ToArray(), spill = top, bottom = bottom, centre = new[] { C[lowest * 3], C[lowest * 3 + 1], C[lowest * 3 + 2] }, area = cells.Count });
+                lakes.Add(new Lake { cells = cells.ToArray(), spill = top, bottom = bottom, centre = new[] { C[lowest * 3], C[lowest * 3 + 1], C[lowest * 3 + 2] }, area = cells.Count, seed = lowest });
             }
             lakes.Sort((a, b) => b.area.CompareTo(a.area));
             var lakeCell = new bool[nc]; foreach (var l in lakes) foreach (int c in l.cells) lakeCell[c] = true;
@@ -780,6 +761,7 @@ namespace EvolutionReplay.Sim
             }
             levels = new double[lakes.Count];
             for (int k = 0; k < lakes.Count; k++) levels[k] = Level(k, 0);
+            RefreshStand();
         }
 
         public void Dispose()
@@ -847,7 +829,7 @@ namespace EvolutionReplay.Sim
             return n;
         }
 
-        void Stamp(bool[] wet, double[] surf, double[] pts, double[] widths, double[] lev, bool[] keep)
+        void Stamp(bool[] wet, double[] surf, double[] pts, double[] widths, double[] lev, bool[] keep, bool[] still)
         {
             var buf = new int[512];
             int m = pts.Length / 3;
@@ -860,7 +842,7 @@ namespace EvolutionReplay.Sim
                 for (int q = 0; q < n; q++)
                 {
                     int c = buf[q];
-                    if ((c == c0 || Dist(c, x, y, z) <= w) && !island[c])
+                    if ((c == c0 || Dist(c, x, y, z) <= w) && !island[c] && !still[c])     // (standing water keeps its own level)
                     {
                         if (!wet[c] || lev[p] < surf[c]) surf[c] = lev[p];
                         wet[c] = true;
@@ -869,22 +851,31 @@ namespace EvolutionReplay.Sim
             }
         }
 
-        void Pond(bool[] wet, double[] surf, int start, double level, double rmax)
+        /// <summary>A dam's pond: the ground below its level flooded from the dam, up the valley only (tx, ty, tz: the river's
+        /// way downstream at the dam; nothing past the dam's line), within rmax.</summary>
+        void Pond(Standing st, int start, double level, double rmax, double tx, double ty, double tz, int id)
         {
-            markGen++;
-            var q = new List<int> { start }; mark[start] = markGen;
+            var q = new List<int> { start };
+            if (++smarkGen == int.MaxValue) { Array.Clear(smark, 0, smark.Length); smarkGen = 1; }
+            smark[start] = smarkGen;
             double sx = C[start * 3], sy = C[start * 3 + 1], sz = C[start * 3 + 2];
             for (int h = 0; h < q.Count; h++)
             {
                 int c = q[h];
-                if (E[c] < level) { wet[c] = true; surf[c] = surf[c] > -1e8 ? Math.Min(surf[c], level) : level; }
+                if (E[c] < level && !island[c])
+                {
+                    if (!st.wet[c] || level < st.surf[c]) { st.surf[c] = level; st.body[c] = id; }
+                    st.wet[c] = true;
+                }
                 else continue;
                 for (int ox = -1; ox <= 1; ox++)
                     for (int oy = -1; oy <= 1; oy++)
                     {
                         int j = T[c * TW + (ox + K) * S + (oy + K)];
-                        if (j < 0 || mark[j] == markGen) continue;
-                        mark[j] = markGen;
+                        if (j < 0 || smark[j] == smarkGen) continue;
+                        smark[j] = smarkGen;
+                        double dx = C[j * 3] - sx, dy = C[j * 3 + 1] - sy, dz = C[j * 3 + 2] - sz;
+                        if (dx * tx + dy * ty + dz * tz > 0.5 * WRES) continue;       // below the dam
                         if (Dist(j, sx, sy, sz) < rmax) q.Add(j);
                     }
             }
@@ -970,10 +961,10 @@ namespace EvolutionReplay.Sim
 
         /// <summary>Signed distance to standing water only (sea, lakes, dam ponds; > 0 in it): the viewer covers these
         /// with its water surface and draws the rivers as their own ribbons.</summary>
-        public float[] StillSd()
+        public float[] StillSd(Standing st = null)
         {
             if (primedStill != null) { var p = primedStill; primedStill = null; return p; }
-            Wet(out var wet, out _, false);
+            Wet(out var wet, out _, false, st);
             var dry = new bool[nc];
             for (int i = 0; i < nc; i++) dry[i] = !wet[i];
             var r = RelaxAll(wet, dry);
@@ -983,41 +974,32 @@ namespace EvolutionReplay.Sim
             return sd;
         }
 
-        public void Wet(out bool[] wet, out double[] surf) => Wet(out wet, out surf, true);
+        public void Wet(out bool[] wet, out double[] surf) => Wet(out wet, out surf, true, null);
 
-        void Wet(out bool[] wet, out double[] surf, bool running)
+        /// <summary>All the water (running: with the rivers and oxbows), from a snapshot of the standing water (st: taken
+        /// on the sim's thread, TakeStanding; null: take it now). Rivers stamp only where there is no standing water,
+        /// so the sea, lakes and ponds keep their own level where a river runs in.</summary>
+        void Wet(out bool[] wet, out double[] surf, bool running, Standing st)
         {
-            wet = (bool[])ocean.Clone(); surf = new double[nc];
-            for (int i = 0; i < nc; i++) surf[i] = ocean[i] ? 0.0 : -1e9;
-            for (int k = 0; k < lakes.Count; k++)
-            {
-                double lev = levels[k];
-                if (lev <= 0.03) continue;
-                var l = lakes[k]; double level = l.bottom + lev * (l.spill - l.bottom);
-                foreach (int c in l.cells) if (E[c] < level) { wet[c] = true; surf[c] = level; }
-            }
-            for (int i = 0; i < nc; i++) if (island[i]) wet[i] = false;
-            for (int si = 0; si < rivers.Count && running; si++)
+            st ??= TakeStanding();
+            wet = (bool[])st.wet.Clone(); surf = (double[])st.surf.Clone();
+            if (!running) return;
+            var still = st.wet;
+            for (int si = 0; si < rivers.Count; si++)
             {
                 RiverNow(si, out var w, out var level, out var keep);
-                Stamp(wet, surf, rivers[si].pts, w, level, keep);
+                Stamp(wet, surf, rivers[si].pts, w, level, keep, still);
             }
-            if (running)
             foreach (var o in oxbows)
             {
                 var w = new double[o.w.Length]; for (int i = 0; i < w.Length; i++) w[i] = o.w[i] * o.dry;
-                Stamp(wet, surf, o.pts, w, o.lev, null);
-            }
-            foreach (var d in dams)
-            {
-                if (d.fill <= 0.05) continue;
-                Pond(wet, surf, SimPlanet.CellOf(d.p[0], d.p[1], d.p[2], NW), d.baseH + d.H * d.fill, d.reach);
+                Stamp(wet, surf, o.pts, w, o.lev, null, still);
             }
         }
 
         /// <summary>wsd: signed distance to any water's shore (> 0 in water); nearFresh: nearest FRESH water point (the sea
         /// is salt); freshSd: signed distance to fresh water; surf: the surface level of the nearest water.</summary>
-        public void Field(out float[] wsd, out float[] nearFresh, out float[] surfOut, out float[] freshSd, out double waterShare)
+        public void Field(out float[] wsd, out float[] nearFresh, out float[] surfOut, out float[] freshSd, out double waterShare, Standing st = null)
         {
             if (primedField.HasValue)
             {
@@ -1025,7 +1007,7 @@ namespace EvolutionReplay.Sim
                 wsd = f.wsd; nearFresh = f.near; surfOut = f.surf; freshSd = f.fresh; waterShare = f.share;
                 return;
             }
-            Wet(out var wet, out var surf);
+            Wet(out var wet, out var surf, true, st);
             var dry = new bool[nc]; var fresh = new bool[nc];
             for (int i = 0; i < nc; i++) { dry[i] = !wet[i]; fresh[i] = wet[i] && !ocean[i]; }
             var r = RelaxAll(wet, dry, fresh);

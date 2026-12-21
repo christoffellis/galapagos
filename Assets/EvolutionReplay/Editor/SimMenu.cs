@@ -53,7 +53,7 @@ namespace EvolutionReplay.Editor
         ///   [-simSync 0|1] [-simSyncRate 0.25] [-simSyncDist 0.6]
         ///   [-simPreyNonKin 0|1] [-simMeatSmell 0] [-simMeatBreed 0] [-simMeatStore 0.25] [-simMeatValue 0.25]
         ///   [-simMating 1|0] [-simScavenge 1|0] [-simSite 1|0] (all on by default)
-        ///   [-simEtho 0] (ethogram every N ticks) [-simToxin 1|0] [-simToxinShare 0.3] [-simToxinOff 0] [-simToxinHarm 1] [-simLearn 1|0] [-simImitate 1|0] [-simLearnBase 1|0] [-simSeeDiet 0|1] [-simImitateOff 0] [-simLife 0] [-simLTrees 1|0] [-simOnlyTrees 1|0] [-simFire 1|0] [-simFireEvery 1500] [-simVolcanoes 3] [-simEruptEvery 9000] [-simStar F|G|K|EarlyM|LateM] [-simN2 0.78] [-simO2 0.21] [-simCO2 0.00042] [-simCH4 0.0000019] [-simLeafLight 0.3] [-simLeafFounders 1|0] -quit
+        ///   [-simEtho 0] (ethogram every N ticks) [-simToxin 1|0] [-simToxinShare 0.3] [-simToxinOff 0] [-simToxinHarm 1] [-simLearn 1|0] [-simImitate 1|0] [-simLearnBase 1|0] [-simSeeDiet 0|1] [-simImitateOff 0] [-simLife 0] [-simLTrees 1|0] [-simOnlyTrees 1|0] [-simFire 1|0] [-simFireEvery 1500] [-simVolcanoes 3] [-simEruptEvery 9000] [-simStar F|G|K|EarlyM|LateM] [-simN2 0.78] [-simO2 0.21] [-simCO2 0.00042] [-simCH4 0.0000019] [-simLeafLight 0.3] [-simLeafFounders 1|0] [-simPlantCover 1] [-simRainMap 0|1] -quit
         ///   or: -simBatchFile queue.txt -simOutRoot dir (one run per line: name args..., all in this one process)</summary>
         public static void RunBatch()
         {
@@ -105,6 +105,7 @@ namespace EvolutionReplay.Editor
                                       scavengers = double.Parse(Arg("-simScav", "0"), System.Globalization.CultureInfo.InvariantCulture),
                                       parallelInteract = Arg("-simParB", "1") == "1", mateEvery = int.Parse(Arg("-simMateEvery", "0")), eyes = Arg("-simEyes", "0") != "0", nbrSense = Arg("-simNbr", "1") == "1", founderBase = Arg("-simFounderBase", "1") == "1", founderSpecies = Arg("-simFounderSpecies", "1") == "1", halfSense = Arg("-simHalfSense", "1") == "1", waterAhead = Arg("-simWaterAhead", "1") == "1", alignConfuse = Arg("-simAlignConfuse", "1") == "1", fovea = Arg("-simEyes", "0") == "2",
                                       fire = Arg("-simFire", "1") == "1", fireEvery = double.Parse(Arg("-simFireEvery", "1500"), System.Globalization.CultureInfo.InvariantCulture), volcanoes = int.Parse(Arg("-simVolcanoes", "3")),
+                                      plantCover = double.Parse(Arg("-simPlantCover", "1"), System.Globalization.CultureInfo.InvariantCulture), rainMap = Arg("-simRainMap", "0") == "1",
                                       outDir = Arg("-simOut", Path.Combine(DefaultRunsDir, "prof_live")) };
             if (Directory.Exists(cfg.outDir)) Directory.Delete(cfg.outDir, true);
             double frameMs = double.Parse(Arg("-profFrameMs", "250"), System.Globalization.CultureInfo.InvariantCulture);
@@ -250,6 +251,8 @@ namespace EvolutionReplay.Editor
                 ch4 = double.Parse(Arg("-simCH4", "0.0000019"), System.Globalization.CultureInfo.InvariantCulture),
                 leafLight = double.Parse(Arg("-simLeafLight", "0.3"), System.Globalization.CultureInfo.InvariantCulture),
                 leafFounders = Arg("-simLeafFounders", "1") == "1",
+                plantCover = double.Parse(Arg("-simPlantCover", "1"), System.Globalization.CultureInfo.InvariantCulture),
+                rainMap = Arg("-simRainMap", "0") == "1",
             };
         }
     }

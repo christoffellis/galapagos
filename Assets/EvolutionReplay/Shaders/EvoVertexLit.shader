@@ -41,6 +41,8 @@ Shader "Evolution/VertexLit"
 
     HLSLINCLUDE
     #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+    #include "EvoInstProps.hlsl"
+    #include "EvoCoverFade.hlsl"
     #include "EvoCurve.hlsl"
     #include "EvoFlex.hlsl"
 
@@ -181,13 +183,10 @@ Shader "Evolution/VertexLit"
     // growth at which it starts to, plus 16 (EvoWorld.MeshBuilder.EmergeTag: other meshes drawn with this material carry
     // their own TEXCOORD2, which must never be read as this); _EvoGrow (per instance, EvoPlants) is how grown the plant is.
     #if defined(_EVO_FOLIAGE)
-    UNITY_INSTANCING_BUFFER_START(EvoGrowProps)
-        UNITY_DEFINE_INSTANCED_PROP(float, _EvoGrow)
-    UNITY_INSTANCING_BUFFER_END(EvoGrowProps)
     float3 EvoEmerge(float3 posOS, float4 em)
     {
         if (em.w < 15.5 || em.w > 17.5) return posOS;
-        float t = saturate((UNITY_ACCESS_INSTANCED_PROP(EvoGrowProps, _EvoGrow) - (em.w - 16.0)) / 0.22);
+        float t = saturate((EVO_GROW - (em.w - 16.0)) / 0.22);
         return lerp(em.xyz, posOS, t * t * (3 - 2 * t));
     }
     #endif
@@ -210,6 +209,8 @@ Shader "Evolution/VertexLit"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile _ DOTS_INSTANCING_ON     // EvoBRG draws (BatchRendererGroup)
+            #pragma target 4.5 DOTS_INSTANCING_ON
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
             #pragma multi_compile_fragment _ _SCREEN_SPACE_OCCLUSION
@@ -335,9 +336,7 @@ Shader "Evolution/VertexLit"
             #if defined(_EVO_RECOLOR)
             // each animal in its own colour (EvoCreatures.Recolour): x hue turn, y saturation scale, z brightness scale,
             // w amount. Coloured skin turns with it; greys and whites (teeth, horn, eye whites) barely change
-            UNITY_INSTANCING_BUFFER_START(EvoRecolProps)
-                UNITY_DEFINE_INSTANCED_PROP(float4, _EvoRecol)
-            UNITY_INSTANCING_BUFFER_END(EvoRecolProps)
+            // (_EvoRecol: EvoInstProps.hlsl)
 
             half3 EvoRgbToHsv(half3 c)
             {
@@ -500,6 +499,7 @@ Shader "Evolution/VertexLit"
                 UNITY_SETUP_INSTANCE_ID(v);
                 Varyings o;
                 float3 posOS = v.positionOS.xyz, nrmOS = v.normalOS;
+                float evoK; bool evoKeep = EvoCoverFade(evoK); posOS *= evoK;     // ground cover's distance fade (EvoCoverFade.hlsl)
                 half mouthIn = EvoFlex(posOS, nrmOS, v.color.rgb);   // creatures: the trunk bends, the jaw drops
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_SKIN) && !defined(_EVO_TEXTURED) && !defined(_EVO_GROUND)
                 posOS = EvoEmerge(posOS, v.emerge);
@@ -560,9 +560,10 @@ Shader "Evolution/VertexLit"
                 o.positionWS = EvoCurve(wp);     // the globe bend
                 o.normalWS = TransformObjectToWorldNormal(nrmOS);
                 o.positionCS = TransformWorldToHClip(o.positionWS);
+                if (!evoKeep) o.positionCS = 0;
                 half3 c = v.color.rgb;
                 #if defined(_EVO_RECOLOR)
-                c = EvoRecolour(c, UNITY_ACCESS_INSTANCED_PROP(EvoRecolProps, _EvoRecol));
+                c = EvoRecolour(c, EVO_RECOL);
                 #endif
                 c = lerp(c, half3(0.30, 0.07, 0.09), mouthIn);   // an open mouth: its dark red inside (whatever its colour)
                 c = EvoTameColour(c, _ChromaCap);    // (after the recolour: its saturation scale could push past the palette)
@@ -579,7 +580,7 @@ Shader "Evolution/VertexLit"
                 {
                     half3 sp = v.spot.rgb;
                     #if defined(_EVO_RECOLOR)
-                    sp = EvoRecolour(sp, UNITY_ACCESS_INSTANCED_PROP(EvoRecolProps, _EvoRecol));
+                    sp = EvoRecolour(sp, EVO_RECOL);
                     #endif
                     sp = EvoTameColour(sp, _ChromaCap);
                     #if !defined(UNITY_COLORSPACE_GAMMA)
@@ -834,10 +835,10 @@ Shader "Evolution/VertexLit"
                         float Tg = EvoGroundTemperature(wp), wdG = gWd;
                         float m = EvoGrassPatch(pb, wdG, Tg, canopy);
                         float wetness = smoothstep(-30, -6, wdG);
-                        float cut = lerp(0.42, 0.2, wetness) + 0.1 * saturate((Tg - 0.86) * 6) + 0.12 * canopy;
+                        float cut = lerp(0.42, 0.2, wetness) + 0.1 * EvoAridDry(pb, Tg) + 0.12 * canopy;
                         float patchFine = smoothstep(2.5, 0.8, length(fwidth(pb)));
                         m = lerp(saturate(0.5 + (0.5 - cut) * 2.5), m, patchFine);
-                        half3 gBase = EvoGrassBase(wdG, Tg);
+                        half3 gBase = EvoGrassBase(wdG, Tg, pb);
                         if (_EvoCanopyOn > 0) gBase = EvoGrassWoodHue(gBase, SAMPLE_TEXTURE2D_LOD(_EvoCanopy, sampler_EvoCanopy, EvoGrassCanopyUV(wp), 0).rgb, 0.9);
                         float camD = distance(_WorldSpaceCameraPos, wp);
                         float farK = smoothstep(35, 110, camD);
@@ -861,7 +862,7 @@ Shader "Evolution/VertexLit"
                         // palette 4 (dry khaki), 38 (tundra sage), 8 (ice), forest floor between 24 and 25
                         half3 dryC = SRGBToLinear(half3(0.671, 0.580, 0.478)), tundraC = SRGBToLinear(half3(0.698, 0.729, 0.565));
                         half3 iceC = SRGBToLinear(half3(0.780, 0.863, 0.816)), forestC = SRGBToLinear(half3(0.35, 0.31, 0.17));
-                        albedo = lerp(albedo, dryC, saturate((T - 0.86) * 6) * 0.8 * grassK);
+                        albedo = lerp(albedo, dryC, EvoAridDry(wp, T) * 0.8 * grassK);
                         albedo = lerp(albedo, tundraC, saturate((0.34 - T) * 6) * soilK);
                         albedo = lerp(albedo, iceC, saturate((0.17 - T) * 10) * soilK);
                         float under = canopy * (1 - sandK) * soilK;
@@ -1160,6 +1161,8 @@ Shader "Evolution/VertexLit"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile _ DOTS_INSTANCING_ON     // EvoBRG draws (BatchRendererGroup)
+            #pragma target 4.5 DOTS_INSTANCING_ON
             #pragma multi_compile_local _ _EVO_TEXTURED
             #pragma multi_compile_local _ _EVO_FLEX
             #pragma multi_compile_local _ _EVO_FOLIAGE
@@ -1182,6 +1185,7 @@ Shader "Evolution/VertexLit"
             {
                 UNITY_SETUP_INSTANCE_ID(v);
                 float3 posOS = v.positionOS.xyz, nrmOS = v.normalOS;
+                float evoK; bool evoKeep = EvoCoverFade(evoK); posOS *= evoK;     // ground cover's distance fade (EvoCoverFade.hlsl)
                 EvoFlex(posOS, nrmOS, half3(0, 0, 0));
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_TEXTURED)
                 posOS = EvoEmerge(posOS, v.emerge);
@@ -1201,6 +1205,7 @@ Shader "Evolution/VertexLit"
                 float3 positionWS = EvoCurve(wp);
                 float3 normalWS = TransformObjectToWorldNormal(nrmOS);
                 o.positionCS = ApplyShadowClamping(TransformWorldToHClip(ApplyShadowBias(positionWS, normalWS, _LightDirection)));
+                if (!evoKeep) o.positionCS = 0;
                 o.uv = TRANSFORM_TEX(v.uv.xy, _BaseMap);
                 return o;
             }
@@ -1230,6 +1235,8 @@ Shader "Evolution/VertexLit"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile _ DOTS_INSTANCING_ON     // EvoBRG draws (BatchRendererGroup)
+            #pragma target 4.5 DOTS_INSTANCING_ON
             #pragma multi_compile_local _ _EVO_TEXTURED
             #pragma multi_compile_local _ _EVO_FLEX
 
@@ -1243,6 +1250,7 @@ Shader "Evolution/VertexLit"
                 UNITY_SETUP_INSTANCE_ID(v);
                 DepthV o;
                 float3 posOS = v.positionOS.xyz, nrmOS = float3(0, 1, 0);
+                float evoK; bool evoKeep = EvoCoverFade(evoK); posOS *= evoK;     // ground cover's distance fade (EvoCoverFade.hlsl)
                 EvoFlex(posOS, nrmOS, half3(0, 0, 0));
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_TEXTURED)
                 posOS = EvoEmerge(posOS, v.emerge);
@@ -1254,6 +1262,7 @@ Shader "Evolution/VertexLit"
                 else if (_EvoPondSway > 0) wp += EvoPondSway(v.uv.x, v.uv.y, v.uv.w);
                 #endif
                 o.positionCS = TransformWorldToHClip(EvoCurve(wp));
+                if (!evoKeep) o.positionCS = 0;
                 o.wp = wp;
                 o.uv = TRANSFORM_TEX(v.uv.xy, _BaseMap);
                 o.pat = v.emerge.z;            // (on a creature mesh TEXCOORD2 is the CG skin data: z its pattern)
@@ -1287,6 +1296,8 @@ Shader "Evolution/VertexLit"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma multi_compile _ DOTS_INSTANCING_ON     // EvoBRG draws (BatchRendererGroup)
+            #pragma target 4.5 DOTS_INSTANCING_ON
             #pragma multi_compile_local _ _EVO_TEXTURED
             #pragma multi_compile_local _ _EVO_FLEX
 
@@ -1300,6 +1311,7 @@ Shader "Evolution/VertexLit"
                 UNITY_SETUP_INSTANCE_ID(v);
                 Varyings o;
                 float3 posOS = v.positionOS.xyz, nrmOS = v.normalOS;
+                float evoK; bool evoKeep = EvoCoverFade(evoK); posOS *= evoK;     // ground cover's distance fade (EvoCoverFade.hlsl)
                 EvoFlex(posOS, nrmOS, half3(0, 0, 0));
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_TEXTURED)
                 posOS = EvoEmerge(posOS, v.emerge);
@@ -1311,6 +1323,7 @@ Shader "Evolution/VertexLit"
                 else if (_EvoPondSway > 0) wp += EvoPondSway(v.uv.x, v.uv.y, v.uv.w);
                 #endif
                 o.positionCS = TransformWorldToHClip(EvoCurve(wp));
+                if (!evoKeep) o.positionCS = 0;
                 o.wp = wp;
                 o.normalWS = TransformObjectToWorldNormal(nrmOS);
                 o.uv = TRANSFORM_TEX(v.uv.xy, _BaseMap);

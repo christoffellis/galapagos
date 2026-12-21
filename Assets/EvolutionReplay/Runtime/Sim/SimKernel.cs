@@ -25,7 +25,7 @@ namespace EvolutionReplay.Sim
     {
         // ---------------------------------------------------------------- constants (sim.py)
         // MAXN: the most animals alive at once (the slots); a birth into a full world does not happen (NewAnimal)
-        public const int MAXN = 5000, NB = 4800, NCAR = 10000, NFC = 55, NCELL = 6 * NFC * NFC, KMAX = 7, KS = 2 * KMAX + 1;
+        public const int MAXN = 5000, NB_BASE = 4800, NCAR = 10000, NFC = 55, NCELL = 6 * NFC * NFC, KMAX = 7, KS = 2 * KMAX + 1;
         public const int NBR_W = KS * KS, NWW = 248;
         public const int NG = SimTables.NG, NS = 35, NPG = 12, NSOC = 7, NI = 55, NH = 16, NO = 5, NW = NI * NH + NH * NO;
         const double CELL = 10.0, BERRY_MAX = 8.0;
@@ -386,6 +386,15 @@ namespace EvolutionReplay.Sim
         [NativeDisableParallelForRestriction] public NativeArray<double> pos, hdir, energy, genes, stats, bpos, berries, bfert,
             cpos, cmeat, meat_eaten, poison, last_spd, hyd, bvig, food_kind, tstat, elev, grad, belev, bgrow, bpg, bmul, bval,
             bclim, seedbuf, bdry, bnearw;
+        /// <summary>Plant slots this run (SimConfig.plantCover x NB_BASE: Plants). Every per-plant array is this long.</summary>
+        public int nb;
+        /// <summary>The climate's lasting rainfall (SimConfig.rainMap, SimRun.Rain): each plant's place's mean rain, 0..1
+        /// (bwet); the weather's swing goes on round it. Off: the weather alone (it averages 0.5 everywhere).</summary>
+        public bool rainOn;
+        [NativeDisableParallelForRestriction] public NativeArray<double> bwet;
+        /// <summary>Plant slots for a plant cover (the main menu's slider, SimConfig.plantCover): 1 = NB_BASE. At most
+        /// 28,800 (plant_births.bin keeps the slot in an int16).</summary>
+        public static int Plants(double cover) => math.clamp((int)math.round(NB_BASE * cover), NB_BASE / 4, NB_BASE * 6);
         /// <summary>Per plant: how high its fruit hangs (planet units), which an animal must reach (FoodEff). Its height
         /// for the old plants; for an L-system tree, the lower quartile of its fruit (TreeForest.Grown.FruitReach).</summary>
         [NativeDisableParallelForRestriction] public NativeArray<double> bfh;
@@ -1006,7 +1015,8 @@ namespace EvolutionReplay.Sim
                 return;
             }
             if (bfallow[b] < 0) return;
-            if (tick % 10 == 0 || bgrow[b] < 0.0)
+            if ((tick % 10 == 0 || bgrow[b] < 0.0) && rainOn) GrowRain(b);
+            else if (tick % 10 == 0 || bgrow[b] < 0.0)
             {
                 bool new_ = bgrow[b] < 0.0;
                 double x = bpos[b * 3], y = bpos[b * 3 + 1], z = bpos[b * 3 + 2];
@@ -1043,6 +1053,35 @@ namespace EvolutionReplay.Sim
                 if (bvig[b] <= 0.0) { bvig[b] = 0.0; berries[b] = 0.0; bfallow[b] = BUSH_FALLOW; }
             }
             else bvig[b] = math.min(1.0, bvig[b] + BUSH_HEAL);
+        }
+
+        /// <summary>Plant's growth with the rain map (rainOn): the same as Plant's own, but round this place's own rainfall
+        /// (bwet). A copy on purpose, kept out of line: the jobs are built with fast float maths, and touching Plant's own
+        /// sum (even behind the flag) changed runs without the rain map in their last bits. Keep the two alike.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        void GrowRain(int b)
+        {
+            bool new_ = bgrow[b] < 0.0;
+            double x = bpos[b * 3], y = bpos[b * 3 + 1], z = bpos[b * 3 + 2];
+            double bl_ = Daylight(x, y, z, sx, sy, sz);
+            double bt_ = Temperature(clim, x, y, z, tick, bl_, belev[b]);
+            Weather(clim, x, y, z, tick, out _, out double br_);
+            br_ = math.min(1.0, math.max(0.0, br_ + bwet[b] - 0.5));   // the weather's swing round this place's own rainfall
+            int pg = b * NPG;
+            double cold_ = bpg[pg + PG_CO];
+            double hot_ = math.min(1.0, math.max(0.0, (bt_ - 0.5) / 0.4));
+            double succ_ = bpg[pg + PG_SC], broad_ = bpg[pg + PG_BL], wr_ = bpg[pg + PG_WR];
+            double g_ = Growth(bt_ + 0.25 * cold_, math.max(br_, 0.7 * succ_)) * (1.0 - 0.35 * cold_ * hot_);
+            g_ *= 1.0 - 0.6 * bdry[b] * (1.0 - succ_);
+            double warm_ = math.min(1.0, math.max(0.0, (bt_ - 0.4) / 0.4));
+            double lush_ = math.min(1.0, math.max(0.0, (bt_ - 0.55) / 0.3)) * br_ * (1.0 - bdry[b]);
+            g_ *= (1.0 + 0.8 * broad_ * lush_) * (1.0 - 0.5 * broad_ * bdry[b]) * (1.0 - 0.4 * broad_ * (1.0 - warm_));
+            g_ *= (1.0 + 0.3 * wr_ * bnearw[b]) * (1.0 - 0.55 * wr_ * (1.0 - bnearw[b]));
+            if (leafSel > 0.0)                     // its leaves' colour against this world's light (kelp too: the sea's light is the sky's for now)
+                g_ *= 1.0 - leafSel * (1.0 - LeafLight.Lookup(leafFit, bpg[pg + SimTables.PG_LH], z / SimPlanet.R));
+            g_ *= co2Grow;                         // CO2 to fix (1 for Earth's air)
+            bgrow[b] = g_;
+            bclim[b] = new_ ? math.max(0.15, bgrow[b]) : 0.9975 * bclim[b] + 0.0025 * bgrow[b];
         }
 
         // ---------------------------------------------------------------- grids (and, in parallel mode, the snapshot)
@@ -2587,7 +2626,7 @@ namespace EvolutionReplay.Sim
         {
             nEv = 0; nEvMax = ev_buf.Length / 3 - 8; freeFrom = 0;
             SunDir(tick, out sx, out sy, out sz);
-            for (int b = 0; b < NB; b++) Plant(b);
+            for (int b = 0; b < nb; b++) Plant(b);
             Grids();
             double* inp = stackalloc double[NI]; double* hid = stackalloc double[NH]; double* outv = stackalloc double[NO];
             for (int i = 0; i < MAXN; i++)

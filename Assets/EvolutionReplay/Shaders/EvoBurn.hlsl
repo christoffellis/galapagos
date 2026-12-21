@@ -8,6 +8,8 @@
 #define EVO_BURN_INCLUDED
 
 TEXTURE2D(_EvoBurnMap); SAMPLER(sampler_EvoBurnMap);
+TEXTURE2D(_EvoBurnMap0);   // the fire as of its step before; drawn blended from it to _EvoBurnMap over a step, so fronts
+float _EvoBurnT;           // creep into the cells they catch rather than jumping (0 the step before .. 1 the latest)
 float _EvoBurnOn;          // 0: nothing burns or is burnt anywhere (nothing is sampled)
 float _EvoBurnN;           // cells along a face edge
 float4 _EvoBurnCols[6];    // linear, from EvoPalette: 0 char, 1 ash, 2 lava rock, 3 flame red, 4 flame orange, 5 flame yellow
@@ -38,7 +40,9 @@ float4 EvoBurnSample(float3 pU)
     fi = clamp(fi, 0.5, N - 0.5); fj = clamp(fj, 0.5, N - 0.5);   // don't blend into the next face's texels
     float fx = f - 3 * floor(f / 3), fy = floor(f / 3);
     float2 uv = float2((fx * N + fj) / (3 * N), (fy * N + fi) / (2 * N));
-    return SAMPLE_TEXTURE2D_LOD(_EvoBurnMap, sampler_EvoBurnMap, uv, 0);
+    float4 b1 = SAMPLE_TEXTURE2D_LOD(_EvoBurnMap, sampler_EvoBurnMap, uv, 0);
+    if (_EvoBurnT >= 0.999) return b1;
+    return lerp(SAMPLE_TEXTURE2D_LOD(_EvoBurnMap0, sampler_EvoBurnMap, uv, 0), b1, _EvoBurnT);
 }
 
 float EvoBurnHash(float3 p)

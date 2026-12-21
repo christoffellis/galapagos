@@ -27,9 +27,10 @@ namespace EvolutionReplay
         static readonly int FlexAId = Shader.PropertyToID("_EvoFlexA"), FlexBId = Shader.PropertyToID("_EvoFlexB");
 
         // this animal's curve (body space), for BendAt; and what its trunk and head are drawn with
-        bool flexOn;
-        float fa, fc, fv, fcx, finvL, fcy;
-        Vector4 bodyFlexA, bodyFlexB, jawFlexA, jawFlexB;
+        // (per thread: the parts of several animals are posed at once, each worker with the curve of the animal it's on)
+        [System.ThreadStatic] static bool flexOn;
+        [System.ThreadStatic] static float fa, fc, fv, fcx, finvL, fcy;
+        [System.ThreadStatic] static Vector4 bodyFlexA, bodyFlexB, jawFlexA, jawFlexB;
 
         /// <summary>Where a part fixed at body-space point P goes when the spine bends, and how it turns with it:
         /// the same curve the shader bends the trunk with.</summary>
@@ -49,7 +50,10 @@ namespace EvolutionReplay
             float zo = fa * u * u + fc * u * u * u, yo = fv * u * u;
             float th = Mathf.Atan((2f * fa * u + 3f * fc * u * u) * finvL), ph = Mathf.Atan(2f * fv * u * finvL);
             var R = Quaternion.AngleAxis(-th * Mathf.Rad2Deg, Vector3.up) * Quaternion.AngleAxis(ph * Mathf.Rad2Deg, Vector3.forward);
-            return Matrix4x4.Translate(new Vector3(P.x, fcy + yo, zo)) * Matrix4x4.Rotate(R) * Matrix4x4.Translate(new Vector3(-P.x, -fcy, 0f));
+            // Translate(P.x, fcy + yo, zo) * Rotate(R) * Translate(-P.x, -fcy, 0)
+            var m = Matrix4x4.Rotate(R);
+            m.m03 = P.x - (m.m00 * P.x + m.m01 * fcy); m.m13 = fcy + yo - (m.m10 * P.x + m.m11 * fcy); m.m23 = zo - (m.m20 * P.x + m.m21 * fcy);
+            return m;
         }
 
         /// <summary>Work out this frame's spine curve and jaw for an animal (before its parts are placed).</summary>

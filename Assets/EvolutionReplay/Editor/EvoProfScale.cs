@@ -115,7 +115,7 @@ namespace EvolutionReplay.Editor
             var k = run.k;
             k.tick = run.tick + 1; k.par = true;
             SimPlanet.SunDir(k.tick, out k.sx, out k.sy, out k.sz);
-            new PlantsJob { s = k }.Schedule(SimKernel.NB, 64).Complete();
+            new PlantsJob { s = k }.Schedule(k.nb, 64).Complete();
             new GridsPrepJob { s = k }.Schedule(SimKernel.MAXN, 64).Complete();
             new GridsLinkJob { s = k }.Schedule().Complete();
             new SenseJob { s = k }.Schedule(SimKernel.MAXN, 16).Complete();

@@ -1,5 +1,4 @@
 using System;
-using System.Threading.Tasks;
 using UnityEngine;
 
 namespace EvolutionReplay
@@ -11,7 +10,9 @@ namespace EvolutionReplay
     /// <item>Wind everywhere: a breeze down among the animals, stronger and whistling higher up, over open water and
     /// where it's cold, with the weather slowly coming and going.</item>
     /// </list>
-    /// Wind is made live (EvoWindFilter); the insect choruses are loops rendered once on a worker thread.</summary>
+    /// All three are made live on the audio thread (EvoWindFilter feeding WindSynth, NightChorus, DayChorus), in stereo,
+    /// so nothing ever loops: insects sing in bouts and are replaced by others elsewhere, and the wind's gusts and the
+    /// weather wander.</summary>
     public sealed class EvoSoundscape : IDisposable
     {
         public float volume = 0.7f;
@@ -20,7 +21,8 @@ namespace EvolutionReplay
         GameObject root;
         AudioSource windSrc, nightSrc, daySrc;
         WindSynth wind;
-        Task<float[]> nightJob, dayJob;
+        NightChorus nightSynth;
+        DayChorus daySynth;
         float vNight, vDay, vWind, strength = 0.3f;
         float wxA, wxB, wxT;                       // the weather: a slow wander in how windy it is
         readonly System.Random rng = new System.Random(5);
@@ -28,35 +30,25 @@ namespace EvolutionReplay
         void Build()
         {
             root = new GameObject("Evo Soundscape") { hideFlags = HideFlags.DontSave };
-            AudioSource Src(string name)
+            int sr = AudioSettings.outputSampleRate > 0 ? AudioSettings.outputSampleRate : SR;
+            AudioSource Live(string name, IAudioSynth synth)
             {
                 var go = new GameObject(name) { hideFlags = HideFlags.DontSave };
                 go.transform.SetParent(root.transform, false);
                 var s = go.AddComponent<AudioSource>();
-                s.playOnAwake = false; s.loop = true; s.spatialBlend = 0f; s.volume = 0f; s.priority = 200;
+                s.playOnAwake = false; s.loop = true; s.spatialBlend = 0f; s.volume = 1f; s.priority = 200;
+                s.clip = AudioClip.Create(name + " carrier", SR, 1, SR, false);   // silent: the filter writes the sound
+                go.AddComponent<EvoWindFilter>().synth = synth;
+                s.Play();
                 return s;
             }
-            windSrc = Src("Wind");
-            wind = new WindSynth(AudioSettings.outputSampleRate > 0 ? AudioSettings.outputSampleRate : SR);
-            windSrc.clip = AudioClip.Create("Wind carrier", SR, 1, SR, false);   // silent: the filter writes the wind
-            windSrc.gameObject.AddComponent<EvoWindFilter>().synth = wind;
-            windSrc.Play();
-            nightSrc = Src("Night insects");
-            daySrc = Src("Day insects");
-            nightJob = Task.Run(() => AmbientBeds.NightCrickets(SR));
-            dayJob = Task.Run(() => AmbientBeds.DayInsects(SR));
+            wind = new WindSynth(sr) { gain = 0f };
+            nightSynth = new NightChorus(sr) { gain = 0f };
+            daySynth = new DayChorus(sr) { gain = 0f };
+            windSrc = Live("Wind", wind);
+            nightSrc = Live("Night insects", nightSynth);
+            daySrc = Live("Day insects", daySynth);
             wxA = (float)rng.NextDouble(); wxB = (float)rng.NextDouble();
-        }
-
-        static void Start(AudioSource s, Task<float[]> job, string name)
-        {
-            if (s.clip != null || job == null || !job.IsCompleted) return;
-            if (job.IsFaulted) { Debug.LogWarning($"EvoSoundscape: {name} failed: {job.Exception?.GetBaseException().Message}"); return; }
-            var x = job.Result;
-            s.clip = AudioClip.Create(name, x.Length, 1, SR, false);
-            s.clip.SetData(x, 0);
-            s.timeSamples = UnityEngine.Random.Range(0, x.Length);
-            s.Play();
         }
 
         static float Smooth(float a, float b, float x) { float t = Mathf.Clamp01((x - a) / (b - a)); return t * t * (3f - 2f * t); }
@@ -65,8 +57,6 @@ namespace EvolutionReplay
         public void Update(ReplayData data, EvoWorld world, Vector3 target, Vector3 camPos, float tick, float dt)
         {
             if (!root) Build();
-            Start(nightSrc, nightJob, "Night insects");
-            Start(daySrc, dayJob, "Day insects");
 
             float camDist = Vector3.Distance(camPos, target);
             float daylight, T; bool wet;
@@ -100,9 +90,9 @@ namespace EvolutionReplay
             vNight = Mathf.MoveTowards(vNight, 0.55f * ground * warm * night * land, k);
             vDay = Mathf.MoveTowards(vDay, 0.3f * ground * warm * day * land, k);
             vWind = Mathf.MoveTowards(vWind, 1f, k);
-            nightSrc.volume = vNight * volume;
-            daySrc.volume = vDay * volume;
-            windSrc.volume = vWind * volume;
+            nightSynth.gain = vNight * volume;
+            daySynth.gain = vDay * volume;
+            wind.gain = vWind * volume;
         }
 
         public void Dispose()

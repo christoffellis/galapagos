@@ -163,9 +163,11 @@ namespace EvolutionReplay
             if (menuClosingAt >= 0f && fade <= 0f && ev.type == EventType.Layout) { CloseMenu(); return; }
 
             if (!OnlineOpen && ev.type == EventType.KeyDown && (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter)) { BeginFromMenu(); ev.Use(); }
+            if (!OnlineOpen && menuCustom && ev.type == EventType.KeyDown && ev.keyCode == KeyCode.Escape) { SetCustom(false); ev.Use(); }
+            float cust = CustomT;                                              // 0 the menu, 1 the planet dashboard
 
             // the planet follows the seed, a moment after typing stops (baked off the main thread)
-            float pr = Mathf.Min(H * 0.205f, W * 0.13f);                  // a little smaller than it was: the world panel sits under it
+            float pr = Mathf.Min(H * 0.25f, W * 0.15f);
             if (menuBake != null && menuBake.IsCompleted && ev.type == EventType.Layout) FinishPlanetBake();
             int seedNow = MenuPreviewSeed();
             if (menuBake == null && seedNow != menuPlanetSeed && (menuPlanet == null || now - menuSeedEditedAt > 0.25f))
@@ -187,12 +189,13 @@ namespace EvolutionReplay
             var field = new Rect(x, fieldY, w - fh - 12f * u, fh);
             var dieR = new Rect(x + w - fh, fieldY, fh, fh);
 
-            // the ringed planet, right of centre, bobbing gently
-            float panelH = WorldPanelHeight(u);
-            float pcx = W * 0.67f, pcy = Mathf.Min(H * 0.5f, H - panelH - 40f * u - pr * 1.34f - 80f * u) + Mathf.Sin(now * 0.35f) * 5f * u + (1f - intro) * 40f * u;
+            // the ringed planet, right of centre, bobbing gently; customising, it slides to the left of the screen
+            float pcx = Mathf.Lerp(W * 0.67f, W * 0.25f, cust), pcy = H * 0.5f - 30f * u * cust + Mathf.Sin(now * 0.35f) * 5f * u + (1f - intro) * 40f * u;
+            float shown = pr * Mathf.Lerp(1f, 0.9f, cust);                     // drawn a little smaller beside the dashboard
+            GlobeHud(pcx, pcy, shown, Color.Lerp(tint, HoloCyan, 0.6f), u, cust);
             if (ev.type == EventType.Repaint)
             {
-                float re = RingExtent * pr, pe = PlanetExtent * pr;
+                float re = RingExtent * shown, pe = PlanetExtent * shown;
                 GUI.color = new Color(1, 1, 1, menuAlpha);
                 if (menuRingBack != null) GUI.DrawTexture(new Rect(pcx - re, pcy - re, 2 * re, 2 * re), menuRingBack);
                 if (menuPlanet != null)
@@ -209,17 +212,40 @@ namespace EvolutionReplay
             // the world's name under it, arriving with the new planet
             float nameA = !Storming ? 1f : !menuSwapped ? 1f - Mathf.SmoothStep(0f, 1f, StormT / 0.3f) : Mathf.SmoothStep(0f, 1f, (StormT - 0.55f) / 0.35f);
             GUI.color = new Color(1, 1, 1, menuAlpha * nameA);
-            float ny = pcy + pr * 1.34f;
+            float ny = pcy + shown * 1.34f;
             GUI.Label(new Rect(pcx - 300f * u, ny, 600f * u, 40f * u), menuPlanetName, mWorld);
             GUI.Label(new Rect(pcx - 300f * u, ny + 40f * u, 600f * u, 22f * u), $"seed {menuPlanetSeed}", mHintC);
 
-            // under it, the world: the star and the air (and the leaf colour that light favours)
+            // under it, the one way into the planet's settings (and what they are now)
+            float baseAlpha = menuAlpha, still = Mathf.Sin(now * 0.35f) * 5f * u;
+            menuAlpha = baseAlpha * Mathf.Clamp01(1f - cust * 2.5f);
             GUI.color = new Color(1, 1, 1, menuAlpha);
-            float pw = Mathf.Min(560f * u, W * 0.4f);
-            WorldPanel(new Rect(pcx - pw * 0.5f, ny + 80f * u - Mathf.Sin(now * 0.35f) * 5f * u, pw, panelH), tint, u);
+            if (menuAlpha > 0.004f)
+            {
+                var cb = new Rect(pcx - 140f * u, ny + 82f * u - still, 280f * u, 54f * u);
+                GUI.enabled = !menuCustom;
+                if (GlassIconButton(cb, MenuIcons.Planet, "Customise planet", tint, u, false, 20)) SetCustom(true);
+                GUI.enabled = true;
+                GUI.Label(new Rect(pcx - 300f * u, cb.yMax + 12f * u, 600f * u, 22f * u), WorldSummary(), mHintC);
+            }
 
-            // the panel: title, seed, kind, hatch
+            // the planet dashboard, sliding in from the right
+            if (cust > 0.001f)
+            {
+                menuAlpha = baseAlpha * Mathf.Clamp01(cust * 1.4f - 0.2f);
+                GUI.color = new Color(1, 1, 1, menuAlpha);
+                float dw = Mathf.Min(640f * u, W * 0.48f), dh = Mathf.Min(DashHeight(u), H - 40f * u);
+                var dr = new Rect(W - dw - Mathf.Max(48f * u, W * 0.05f) + (1f - cust) * 120f * u, (H - dh) * 0.5f, dw, dh);
+                PlanetDash(dr, tint, u, menuCustom && cust > 0.6f && !OnlineOpen);
+            }
+
+            // the panel: title, seed, kind, hatch (sliding out to the left while customising)
+            menuAlpha = baseAlpha * (1f - cust);
             GUI.color = new Color(1, 1, 1, menuAlpha);
+            bool leftOn = cust < 0.999f;
+            if (!leftOn) goto TopRight;
+            GUI.enabled = !menuCustom;
+            x -= cust * 160f * u; field.x -= cust * 160f * u; dieR.x -= cust * 160f * u;
             var tr = new Rect(x - 4 * u, y, W, 100 * u);
             GUI.Label(new Rect(tr.x, tr.y + 6f * u, tr.width, tr.height), menuTitle.ToUpperInvariant(), mTitleShadow);
             GUI.Label(tr, menuTitle.ToUpperInvariant(), mTitle);
@@ -251,7 +277,11 @@ namespace EvolutionReplay
             y += 46 * u;
 
             if (GlassIconButton(new Rect(x, y, 240 * u, 62 * u), MenuIcons.Egg, startAsCreature ? "Hatch" : "Watch", EvoUI.Teal, u, true, 26)) BeginFromMenu();
+            GUI.enabled = true;
 
+        TopRight:
+            menuAlpha = baseAlpha;
+            GUI.color = new Color(1, 1, 1, menuAlpha);
 #if !UNITY_EDITOR
             if (GlassIconButton(new Rect(W - 76 * u, 28 * u, 48 * u, 48 * u), MenuIcons.Power, "", tint, u)) Application.Quit();
             if (GlassIconButton(new Rect(W - 140 * u, 28 * u, 48 * u, 48 * u), EvoDisplay.Fullscreen ? MenuIcons.Shrink : MenuIcons.Expand, "", tint, u)) EvoDisplay.Toggle();

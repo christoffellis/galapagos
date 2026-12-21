@@ -329,7 +329,7 @@ namespace EvolutionReplay
             double reach = k.stats[si + 4] + 1.0, look = reach + 6.0;
             bool fly = k.flying[slot];
             int best = -1, bestState = 9; double bestScore = double.MinValue;
-            for (int b = 0; b < SimKernel.NB; b++)
+            for (int b = 0; b < k.nb; b++)
             {
                 if (k.bfallow[b] != 0 || k.bkind[b] == 3) continue;                       // dead, or kelp
                 double dx = k.bpos[b * 3] - px, dy = k.bpos[b * 3 + 1] - py, dz = k.bpos[b * 3 + 2] - pz;
@@ -1019,14 +1019,33 @@ namespace EvolutionReplay
         }
 
         /// <summary>The animals at the playhead, from the sim: between the last two ticks (tick is in (run.tick - 1, run.tick]).</summary>
+        /// <summary>Sample's slots split into chunks on worker threads (the sim is paused while the frame is drawn, and each
+        /// chunk only reads it), then joined in slot order: the same list, off the main thread. Off: one loop, as before.</summary>
+        public static bool parallelSample = true;
+        const int SampleChunks = 8;
+        readonly List<AnimalState>[] sampleParts = new List<AnimalState>[SampleChunks];
+
         public void Sample(float tick, List<AnimalState> output, SimRun run, ReplayData data)
         {
             output.Clear();
-            ref var k = ref run.k;
             if (prevPos == null) BeforeTick(run);
             float f = Mathf.Clamp01(tick - (run.tick - 1));
             float R = data.planet.R;
-            for (int i = 0; i < SimKernel.MAXN; i++)
+            if (!parallelSample) { SampleRange(0, SimKernel.MAXN, output, f, R, run, data); return; }
+            int span = (SimKernel.MAXN + SampleChunks - 1) / SampleChunks;
+            System.Threading.Tasks.Parallel.For(0, SampleChunks, c =>
+            {
+                var l = sampleParts[c] ??= new List<AnimalState>(span);
+                l.Clear();
+                SampleRange(c * span, Mathf.Min(SimKernel.MAXN, (c + 1) * span), l, f, R, run, data);
+            });
+            for (int c = 0; c < SampleChunks; c++) output.AddRange(sampleParts[c]);
+        }
+
+        void SampleRange(int from, int to, List<AnimalState> output, float f, float R, SimRun run, ReplayData data)
+        {
+            ref var k = ref run.k;
+            for (int i = from; i < to; i++)
             {
                 if (!k.alive[i]) continue;
                 long aid = k.ids[i];

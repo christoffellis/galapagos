@@ -30,7 +30,7 @@ namespace EvolutionReplay
         RenderParams rpFar;
         // performance (planet): plants past the horizon or far away aren't drawn; beyond NearDist they use a simpler
         // shared look (no thorns, puffs, roots, big leaves or fruit) and cast no shadow; new looks are built a few per frame
-        public float NearDist = 70f, MaxDist = 240f;
+        public float NearDist = 70f, MaxDist = 180f;     // (MaxDist was 240: cut for frame rate)
         /// <summary>Within this, fruit, nuts and seed pods use their detailed models (beyond, the cheap "_Far" ones).</summary>
         public float FruitCloseDist = 18f;
         const int BuildsPerFrame = 6;
@@ -154,6 +154,7 @@ namespace EvolutionReplay
             if (bodyCache.TryGetValue(key, out var m)) return m;
             if (builds >= BuildsPerFrame || !inView)         // out of build budget this frame (or out of view): the kind's plain look for now
             {
+                Prov(0);
                 var dl = DefaultLook(st); int dk = dl.BodyKey((int)st, v, state) * 2 + (far ? 1 : 0);
                 if (!bodyCache.TryGetValue(dk, out m)) bodyCache[dk] = m = Body(st, v, state, dl, far);
                 return m;
@@ -166,7 +167,7 @@ namespace EvolutionReplay
         {
             int key = lk.FruitKey((int)st, v, level) * 2 + (close ? 1 : 0);
             if (fruitCache.TryGetValue(key, out var m)) return m;
-            if (builds >= BuildsPerFrame || !inView) return close ? FruitMesh(st, v, level, lk, false) : null;   // the cheap one meanwhile
+            if (builds >= BuildsPerFrame || !inView) { Prov(1); return close ? FruitMesh(st, v, level, lk, false) : null; }   // the cheap one meanwhile
             builds++;
             return fruitCache[key] = Fruit(st, v, level, lk, close);
         }
@@ -608,15 +609,17 @@ namespace EvolutionReplay
                     // a leafy crown: the piece itself, darker and smaller, fills the inside; painterly leaf cards over and
                     // through it make the soft ball and its feathery outline (fewer, bigger cards on the far copy)
                     var core = col * 0.7f; core.a = col.a;
-                    int v0 = mb.v.Count;
+                    int v0 = mb.v.Count, tq = mb.t.Count;
                     mb.Add(prim, p.m * Matrix4x4.Scale(Vector3.one * 0.78f), core, rng, p.jitter, p.wobble);
                     mb.MarkUV(v0, new Vector4(0.3f, 0f, 0f, 0f));
+                    TriStat(form, far, 1, mb.t.Count - tq); tq = mb.t.Count;
                     // an L-tree's leaf genes set the card size: big broad leaves make fewer, bigger cards
                     float lc = form.leafCard;
                     int cards = Mathf.Max(12, Mathf.RoundToInt((far ? shell / 2 : shell) / (lc * lc)));
                     float gl0 = mb.glow;
                     mb.glow = form.luminous * LTreeGlow;                                     // luminous leaves glow at night
                     mb.AddLeafCards(p.m, col, rng, cards, (far ? 0.5f : 0.36f) * lc, LeafBright, p.part == "Crown_Conifer");
+                    TriStat(form, far, 0, mb.t.Count - tq);
                     mb.glow = gl0;
                     continue;
                 }
@@ -632,7 +635,9 @@ namespace EvolutionReplay
                     mb.AddLeafCards(Matrix4x4.TRS(cm.c, Quaternion.identity, cm.r * 1.02f), col, rng, far ? 40 : 90, far ? 0.5f : 0.36f, LeafBright);
                     continue;
                 }
+                int tw = mb.t.Count;
                 mb.Add(prim, p.m, col, rng, p.jitter, p.wobble);
+                TriStat(form, far, p.tone == Tone.Bark || p.tone == Tone.Dead ? 2 : 3, mb.t.Count - tw);
             }
             mb.surface = 0;
             // the old gene mods (thorns, seed puffs, big leaves, vines, stilt roots, runners) only on plants without an
@@ -871,6 +876,7 @@ namespace EvolutionReplay
         /// passed are no longer needed (every mesh of a plant shares its slots).</summary>
         public void Hide(int plant, Mesh a, int ma, Mesh b, int mb)
         {
+            Invalidate(hidePlant); Invalidate(plant);
             hidePlant = plant; maskA = ma; maskB = mb;
             if (plant < 0 || (ma | mb) == 0) return;
             eatenSlots.TryGetValue(plant, out var e);
@@ -927,7 +933,7 @@ namespace EvolutionReplay
             var o = new Mesh { name = m.name + " eaten", indexFormat = IndexFormat.UInt32 };
             o.vertices = m.vertices; o.normals = m.normals; o.colors32 = m.colors32; var euv = new List<Vector4>(); m.GetUVs(0, euv); if (euv.Count > 0) o.SetUVs(0, euv); m.GetUVs(1, euv); if (euv.Count > 0) o.SetUVs(1, euv);
             o.SetTriangles(keep, 0); o.RecalculateBounds();
-            if (set.without.Count > 80) { foreach (var x in set.without.Values) Object.Destroy(x); set.without.Clear(); }
+            if (set.without.Count > 80) { foreach (var x in set.without.Values) { EvoBRG.Current?.Forget(x); Object.Destroy(x); } set.without.Clear(); plantEpoch++; }
             return set.without[off] = o;
         }
 
@@ -1032,10 +1038,100 @@ namespace EvolutionReplay
         void AddGrow(Mesh m, in Matrix4x4 mat, bool far, float grow)
         {
             if (m == null) return;
+            if (cur != null && !Record(m, mat, far ? 3 : 2, grow, !far)) return;
             if (!EvoCull.Visible(m, mat, !far)) return;
+            AddGrowNow(m, mat, far, grow);
+        }
+        void AddGrowNow(Mesh m, in Matrix4x4 mat, bool far, float grow)
+        {
             var bt = far ? growBatchFar : growBatch;
             if (!bt.TryGetValue(m, out var l)) bt[m] = l = (new List<Matrix4x4>(4), new List<float>(4));
             l.m.Add(mat); l.g.Add(Mathf.Clamp01(grow));
+        }
+
+        // ---- the plants' draws, kept a few frames (cachePlants): a plant's look changes with the sim's ticks, not each frame
+        /// <summary>Each plant's draws (meshes, matrices), crown and fruit spot are worked out every CacheFrames frames (or
+        /// CacheTicks sim ticks) and replayed, still culled each frame, in between. Anything that changes how it's drawn now
+        /// (its detail level, eaten fruit, a mesh not built yet, its ground moving) works it out again at once.</summary>
+        public static bool cachePlants = true;
+        public static int CacheFrames = 8; public static float CacheTicks = 6f;
+        public static long statReplayedPlants;
+        public static readonly long[] statMiss = new long[8];   // why a plant was worked out: none, provisional, epoch, frames, ticks, life, view band, ground
+        struct DrawRec { public Mesh mesh; public Matrix4x4 m; public Vector3 c; public float r, grow; public byte kind; public bool shadow; }
+        sealed class PlantRec
+        {
+            public DrawRec[] draws = new DrawRec[4]; public int n;
+            public int frame = int.MinValue, epoch, life; public float tick, g;
+            public bool far, n90, n200, fclose, prov, isTree, hasSpot, hasCrown, setLife;
+            public FruitSpot spot, crown;
+            public LTree tree; public LSlot slot;
+        }
+        PlantRec[] recs = new PlantRec[0];
+        PlantRec cur;                                   // the plant being worked out (its draws recorded)
+        int plantEpoch, curFs0, curCr0, curLt0;
+        float lastShare = -1f;
+        void Prov(int site) { if (cur != null) { cur.prov = true; if (EvoFrameProf.on) statProv[site]++; } }
+        public static readonly long[] statProv = new long[12];   // bodyFallback, fruitFallback, lfruit, noTree, notReady, noBody, eaten
+        void Invalidate(int b) { if (b >= 0 && b < recs.Length && recs[b] != null) recs[b].frame = int.MinValue; }
+
+        bool Record(Mesh m, in Matrix4x4 mat, int kind, float grow, bool shadow)
+        {
+            if (cur.n == cur.draws.Length) System.Array.Resize(ref cur.draws, cur.n * 2);
+            var bd = m.bounds;
+            float sx = new Vector3(mat.m00, mat.m10, mat.m20).sqrMagnitude, sy = new Vector3(mat.m01, mat.m11, mat.m21).sqrMagnitude,
+                  sz = new Vector3(mat.m02, mat.m12, mat.m22).sqrMagnitude;
+            cur.draws[cur.n++] = new DrawRec { mesh = m, m = mat, c = mat.MultiplyPoint3x4(bd.center), r = bd.extents.magnitude * Mathf.Sqrt(Mathf.Max(sx, Mathf.Max(sy, sz))),
+                                               grow = grow, kind = (byte)kind, shadow = shadow };
+            return true;
+        }
+
+        void BeginRecord(int b, int life, float tick, float g, bool far, bool n90, bool n200, bool fclose)
+        {
+            if (recs.Length <= b) System.Array.Resize(ref recs, Mathf.Max(b + 1, data.bushes.Count));
+            var r = recs[b] ??= new PlantRec();
+            r.n = 0; r.frame = frameNo; r.epoch = plantEpoch; r.life = life; r.tick = tick; r.g = g;
+            r.far = far; r.n90 = n90; r.n200 = n200; r.fclose = fclose;
+            r.prov = r.isTree = r.hasSpot = r.hasCrown = r.setLife = false; r.tree = null; r.slot = null;
+            cur = r; curFs0 = fruitSpots.Count; curCr0 = crowns.Count; curLt0 = LTreesDrawn;
+        }
+
+        void EndRecord(int b)
+        {
+            if (cur == null) return;
+            if (fruitSpots.Count > curFs0) { cur.hasSpot = true; cur.spot = fruitSpots[curFs0]; }
+            if (crowns.Count > curCr0) { cur.hasCrown = true; cur.crown = crowns[curCr0]; }
+            cur.isTree = LTreesDrawn > curLt0;
+            cur.setLife = lifeTickOf.TryGetValue(b, out int lt) && lt == cur.life;
+            if (b == hidePlant) Prov(6);           // (being eaten: its fruit changes as it goes)
+            cur = null;
+        }
+
+        bool Replay(int b, int life, float tick, float g, bool far, bool n90, bool n200, bool fclose)
+        {
+            if (b >= recs.Length) return false;
+            var r = recs[b];
+            if (r == null || r.prov || r.epoch != plantEpoch || frameNo - r.frame >= CacheFrames || Mathf.Abs(tick - r.tick) >= CacheTicks
+                || r.life != life || r.far != far || r.n90 != n90 || r.n200 != n200 || r.fclose != fclose || b == hidePlant || Mathf.Abs(r.g - g) > 0.005f)
+            {
+                if (EvoFrameProf.on)
+                    statMiss[r == null ? 0 : r.prov ? 1 : r.epoch != plantEpoch ? 2 : frameNo - r.frame >= CacheFrames ? 3 : Mathf.Abs(tick - r.tick) >= CacheTicks ? 4
+                             : r.life != life ? 5 : Mathf.Abs(r.g - g) > 0.005f ? 7 : 6]++;
+                return false;
+            }
+            for (int i = 0; i < r.n; i++)
+            {
+                ref var d = ref r.draws[i];
+                if (!EvoCull.Visible(d.c, d.r, d.shadow)) continue;
+                if (d.kind < 2) AddNow(d.mesh, d.m, d.kind == 1); else AddGrowNow(d.mesh, d.m, d.kind == 3, d.grow);
+            }
+            if (r.hasSpot) fruitSpots.Add(r.spot);
+            if (r.hasCrown) crowns.Add(r.crown);
+            if (r.tree != null) r.tree.used = frameNo;
+            if (r.slot != null) r.slot.used = frameNo;
+            if (r.isTree) LTreesDrawn++;
+            if (r.setLife) lifeTickOf[b] = life;
+            drawn++; statReplayedPlants++;
+            return true;
         }
 
         public static bool skipLTrees, skipPlants;            // profiling only: leave these draws out (EvoFrameProfile -profAlt)
@@ -1047,7 +1143,7 @@ namespace EvolutionReplay
         bool Pooling => EvoMeshPool.enabled && data.IsPlanet && world.root != null;
         void PoolBegin()
         {
-            if (!Pooling) { pool?.HideAll(); return; }
+            if (!Pooling || EvoBRG.Use) { pool?.HideAll(); return; }      // (EvoBRG draws single meshes as cheaply)
             pool ??= new EvoMeshPool(rp.material, world.root.transform, "Evo plant");
             Shader.SetGlobalFloat(GrowId, 1f);
             pool.Begin();
@@ -1058,6 +1154,19 @@ namespace EvolutionReplay
         void SubmitGrow(Dictionary<Mesh, (List<Matrix4x4> m, List<float> g)> bt, RenderParams p)
         {
             if (skipLTrees) return;
+            if (EvoBRG.Use)
+            {   // one BatchRendererGroup for every mesh (EvoBRG): each instance with its own growth
+                var brg = EvoBRG.Current; bool sh = p.shadowCastingMode != ShadowCastingMode.Off;
+                foreach (var kv in bt)
+                {
+                    var (l, gl) = kv.Value;
+                    if (l.Count == 0) continue;
+                    int g = brg.Group(kv.Key, p.material, sh, 1f, 1f);
+                    brg.AddRange(g, l, gl);
+                    EvoFrameProf.Draw(EvoFrameProf.D_LTREES, l.Count);
+                }
+                return;
+            }
             bool pooling = Pooling && pool != null;
             growProps ??= new MaterialPropertyBlock();
             foreach (var kv in bt)
@@ -1083,7 +1192,12 @@ namespace EvolutionReplay
         void Add(Mesh m, in Matrix4x4 mat, bool far = false)
         {
             if (m == null) return;
+            if (cur != null && !Record(m, mat, far ? 1 : 0, 1f, !far)) return;
             if (!EvoCull.Visible(m, mat, !far)) return;          // off screen (far ones cast no shadow)
+            AddNow(m, mat, far);
+        }
+        void AddNow(Mesh m, in Matrix4x4 mat, bool far)
+        {
             var bt = far ? batchFar : batch;
             if (!bt.TryGetValue(m, out var l)) bt[m] = l = new List<Matrix4x4>(256);
             l.Add(mat);
@@ -1132,15 +1246,185 @@ namespace EvolutionReplay
         // a frame), cached per plant life and state, and dropped when unseen.
         sealed class LTree
         {
-            public Trees.TreeBody body; public Form live, dead; public Look lk; public Style st; public Vector2 crown;
+            public Trees.TreeBody body; public Form live, dead, liveFar, deadFar; public Look lk; public Style st; public Vector2 crown;
+            public float[] genes; public string group; public Trees.TreeGenome g;   // g: the genome it was grown from          // sharing: its shape genes (in mutation steps) and group
+            public bool gone;                                   // evicted: whoever still points at it looks again
             public float heightU;                               // grown height (planet units): how long it takes to grow
             public float unit = 1f;                            // Form units per planet unit (see LTreeUnit)
             public readonly Mesh[] bodies = new Mesh[6];      // state * 2 + far
             public readonly Mesh[] fruit = new Mesh[10];      // level * 2 + close
             public int used;
+            // built on worker threads (asyncBuilds): growing (body, unit, height), then each body's form and mesh data
+            public System.Threading.Tasks.Task<LPrep> prep;
+            public readonly System.Threading.Tasks.Task<(Form form, EvoWorld.BuiltArrays mesh)>[] bodyJobs = new System.Threading.Tasks.Task<(Form, EvoWorld.BuiltArrays)>[6];
+            public bool Ready => body != null;
         }
-        readonly Dictionary<long, LTree> ltrees = new Dictionary<long, LTree>();
+        sealed class LPrep { public Trees.TreeBody body; public float unit, heightU; }
+
+        /// <summary>L-trees are grown, and their bodies' forms and mesh data built, on worker threads; only the Mesh is made
+        /// here. A tree shows when it is ready, a frame or few after it is wanted (the budget made it wait before too).
+        /// Batch tools (stills) build at once unless forceAsync (the frame profiler).</summary>
+        public static bool asyncBuilds = true, forceAsync;
+        static bool AsyncBuilds => asyncBuilds && (forceAsync || !Application.isBatchMode);
+        static int buildsInFlight;
+        static readonly int MaxInFlight = Mathf.Max(2, System.Environment.ProcessorCount / 2);
+
+        LPrep Prep(Trees.TreeGenome g)
+        {
+            var body = Trees.TreeGrowth.Grow(g, Trees.TreeForest.Model());
+            double topM = 0; for (int i = 0; i < body.count; i++) topM = System.Math.Max(topM, body.end[i].y);
+            return new LPrep { body = body, unit = LTreeUnit(body), heightU = Mathf.Max(0.3f, (float)(topM * Trees.TreeForest.Scale)) };
+        }
+
+        void Adopt(LTree t, LPrep p)
+        {
+            t.body = p.body; t.unit = p.unit; t.heightU = p.heightU; t.prep = null;
+            if (t.group != null && !t.gone)
+            {   // others alike may be drawn from it afar
+                if (!ltreeGroups.TryGetValue(t.group, out var grp)) ltreeGroups[t.group] = grp = new List<LTree>();
+                grp.Add(t);
+            }
+        }
+
+        /// <summary>A worker's result, or (failed) the same built here.</summary>
+        static T Result<T>(System.Threading.Tasks.Task<T> job, System.Func<T> again)
+        {
+            if (job.Status == System.Threading.Tasks.TaskStatus.RanToCompletion) return job.Result;
+            Debug.LogException(job.Exception);
+            return again();
+        }
+
+        (Form, EvoWorld.BuiltArrays) BodyData(LTree t, int v, int state, bool far, Form given)
+        {
+            var form = given ?? LTreeForm(t.g, t.body, state == 2, t.unit, t.crown.x, t.crown.y, LTreeLod && far);
+            return (form, BuildBody(t.st, v, state, t.lk, far, form).Snapshot());
+        }
+
+        /// <summary>Far L-tree bodies (past NearDist) get lighter wood: 5-sided tubes with every other ring (the wood was ~60%
+        /// of a far tree's tris); the crown pieces and leaf cards are as before, so the silhouette and crown stay.</summary>
+        public static bool LTreeLod = true;
+        /// <summary>(profiling) Forget every far L-tree body, so the next frames build them again (after LTreeLod flips).</summary>
+        public void DropFarLTrees()
+        {
+            foreach (var t in lbuilt)
+            {
+                for (int i = 1; i < t.bodies.Length; i += 2)
+                {
+                    var mm = t.bodies[i];
+                    if (mm != null) { batchFar.Remove(mm); growBatchFar.Remove(mm); batch.Remove(mm); growBatch.Remove(mm); EvoBRG.Current?.Forget(mm); UnityEngine.Object.Destroy(mm); }
+                    t.bodies[i] = null; t.bodyJobs[i] = null;
+                }
+                t.liveFar = t.deadFar = null;
+            }
+            plantEpoch++;
+        }
+        static ref Form FormSlot(LTree t, int state, bool far)
+        {
+            if (state == 2) { if (far && LTreeLod) return ref t.deadFar; return ref t.dead; }
+            if (far && LTreeLod) return ref t.liveFar; return ref t.live;
+        }
+        // a plant life: its own tree (exact, built from its genome) and the one it is drawn as from afar (another's, alike)
+        sealed class LSlot { public LTree own, far; public int used; }
+        // [0] every tree its own (LTreeShare 0), [1] sharing: both kept, so a profiling A/B can flip between them each frame
+        readonly Dictionary<long, LSlot>[] lslots = { new Dictionary<long, LSlot>(), new Dictionary<long, LSlot>() };
+        Dictionary<long, LSlot> ltrees => lslots[LTreeShare > 0f ? 1 : 0];
+        readonly List<LTree> lbuilt = new List<LTree>();            // every tree built (with meshes)
+        /// <summary>Plant lives drawn as L-trees (in the current mode); LTreeMeshes is how many distinct trees they use.</summary>
         public int LTreeCount => ltrees.Count;
+
+        // ---- sharing, far off: trees that look alike there are drawn from the same meshes. Almost every tree's genome is
+        // its own (the genes drift with each seed), and an L-tree's growth is touchy: genomes a couple of mutation steps
+        // apart can grow visibly different trees, which shows up close. So within NearDist every tree is its own, exactly
+        // as its genes grow it. Beyond it (the far meshes: fewer leaves and sides), a tree with no meshes of its own takes
+        // an already built tree's (the nearest in its group) when they have the same rules and growth passes, the same
+        // look (leaf colour, thorns, cold, wet, broad, succulent, runners: Look), the same crown mix (to a fifth), the
+        // same mesher switches (bark tone, thorns: GroupKey) and every shape gene within LTreeShare mutation steps of it
+        // (not RMS: that lets one gene stray several steps). It skips growing, forming and meshing and is drawn at its
+        // own place, turn, growth and state from those meshes (built at a reference height, so it stands at that tree's
+        // height), so far draws batch into instanced calls. Coming near, it gets its own tree (built then), at the
+        // near/far switch where the meshes change anyway.
+        /// <summary>How alike (largest difference of any shape gene, in mutation steps) a far tree must be to an already
+        /// built one to be drawn with its meshes. 0: every tree its own, near and far (as before).</summary>
+        public static float LTreeShare = 3.0f;
+        readonly Dictionary<string, List<LTree>> ltreeGroups = new Dictionary<string, List<LTree>>();
+        /// <summary>Distinct trees built (prototypes); LTreeCount is how many plant lives are drawn from them.</summary>
+        public int LTreeMeshes => lbuilt.Count;
+        /// <summary>Per mode (own meshes | shared): plant lives drawn, distinct trees they use, and those trees' vertices.</summary>
+        public string LTreeArms()
+        {
+            string Arm(int a)
+            {
+                var ts = new HashSet<LTree>();
+                foreach (var kv in lslots[a]) foreach (var t in new[] { kv.Value.own, kv.Value.far }) if (t != null && !t.gone) ts.Add(t);
+                long n = 0; foreach (var t in ts) { foreach (var m in t.bodies) if (m != null) n += m.vertexCount; foreach (var m in t.fruit) if (m != null) n += m.vertexCount; }
+                return $"{lslots[a].Count} lives from {ts.Count} trees ({n / 1000}k verts)";
+            }
+            return $"own: {Arm(0)} | shared: {Arm(1)}";
+        }
+        /// <summary>Vertices in every built tree's meshes (bodies and fruit): what the sharing saves in memory.</summary>
+        public long LTreeVerts()
+        {
+            long n = 0;
+            foreach (var t in lbuilt) { foreach (var m in t.bodies) if (m != null) n += m.vertexCount; foreach (var m in t.fruit) if (m != null) n += m.vertexCount; }
+            return n;
+        }
+        public static int statShared;
+        // each shape gene's mutation step (TreeGenome.Mutate): the traits of T, B, L, F (6 x 0.1, 3 x 0.2), spread,
+        // decay, azimuth, then the leaf and root blocks
+        static readonly float[] GeneStep = BuildGeneStep();
+        static float[] BuildGeneStep()
+        {
+            var st = new List<float>();
+            for (int c = 0; c < 4; c++) { for (int q = 0; q < 6; q++) st.Add(0.1f); for (int q = 0; q < 3; q++) st.Add(0.2f); }
+            st.Add(0.12f); st.Add(0.03f); st.Add(0.15f);
+            for (int q = 0; q < 9; q++) st.Add(0.12f);
+            return st.ToArray();
+        }
+
+        static float[] ShapeGenes(Trees.TreeGenome g)
+        {
+            var v = new float[GeneStep.Length]; int k = 0;
+            foreach (var t in g.traits)
+            {
+                v[k++] = (float)t.thickness; v[k++] = (float)t.length; v[k++] = (float)t.woodiness; v[k++] = (float)t.spikiness;
+                v[k++] = (float)t.discolour; v[k++] = (float)t.size; v[k++] = (float)t.turn; v[k++] = (float)t.tropism; v[k++] = (float)t.twist;
+            }
+            v[k++] = (float)g.spread; v[k++] = (float)g.decay; v[k++] = (float)g.azimuth;
+            v[k++] = (float)g.leafLen; v[k++] = (float)g.leafAspect; v[k++] = (float)g.leafLobes; v[k++] = (float)g.leafPoint; v[k++] = (float)g.leafCluster;
+            v[k++] = (float)g.rootRate; v[k++] = (float)g.rootReach; v[k++] = (float)g.rootGrip; v[k++] = (float)g.rootThick;
+            for (int i = 0; i < v.Length; i++) v[i] /= GeneStep[i];
+            return v;
+        }
+
+        static string GroupKey(Trees.TreeGenome g, Style st, in Look lk, Vector2 crown)
+        {
+            var sb = new System.Text.StringBuilder(32);
+            sb.Append((int)st).Append(':');
+            foreach (var c in g.ruleT) sb.Append((char)('0' + (int)c));
+            sb.Append('|');
+            foreach (var c in g.ruleB) sb.Append((char)('0' + (int)c));
+            sb.Append('|').Append(g.passes).Append('|').Append(lk.BodyKey(0, 0, 0)).Append('|')
+              .Append(Mathf.RoundToInt(crown.x * 5f)).Append(Mathf.RoundToInt(crown.y * 5f));
+            // the mesher's switches (a tree near one would flip across it): the bark tone bin (LTreeForm) and thorns on the
+            // trunk and branch wood (spikiness >= 0.12)
+            var tT = g.traits[(int)Trees.Cell.T]; var tB = g.traits[(int)Trees.Cell.B];
+            sb.Append('|').Append(Mathf.Clamp((int)(tT.discolour * 4), 0, 3)).Append(tT.spikiness >= 0.12 ? 't' : '-').Append(tB.spikiness >= 0.12 ? 'b' : '-');
+            return sb.ToString();
+        }
+
+        /// <summary>The prototype in a group nearest these genes (largest gene difference), if every gene is within
+        /// LTreeShare steps (null if none).</summary>
+        static LTree Nearest(List<LTree> grp, float[] v)
+        {
+            LTree best = null; float bd = LTreeShare;
+            foreach (var t in grp)
+            {
+                float d = 0f; var u = t.genes;
+                for (int i = 0; i < v.Length && d <= bd; i++) d = Mathf.Max(d, Mathf.Abs(u[i] - v[i]));
+                if (d <= bd) { bd = d; best = t; }
+            }
+            return best;
+        }
         /// <summary>Live play: each plant's fruit straight from the sim (0..1; below 0: the slot is empty), every frame,
         /// instead of the track's 500-tick samples, so a plant you eat from empties as you eat. Null: from the track.</summary>
         public System.Func<int, float> liveFruit;
@@ -1159,7 +1443,9 @@ namespace EvolutionReplay
         {
             float T = EvoPlanet.MeanTemperature(pp);
             float narrow = Mathf.Clamp01(Ramp(LTreeTaigaTemp + 0.18f, LTreeTaigaTemp - 0.10f, T) + 0.25f * lk.cold);
-            float flat = Ramp(LTreeSavannaTemp - 0.10f, LTreeSavannaTemp + 0.06f, T) * (lk.broad == 1 || lk.wet == 1 ? 0.35f : 1f) * (1f - narrow);
+            // savanna: the dry country (with a rain map, EvoArid), else the hottest ground
+            float sav = EvoArid.On ? EvoArid.Dry(pp, T) : Ramp(LTreeSavannaTemp - 0.10f, LTreeSavannaTemp + 0.06f, T);
+            float flat = sav * (lk.broad == 1 || lk.wet == 1 ? 0.35f : 1f) * (1f - narrow);
             return new Vector2(flat, narrow);
         }
         /// <summary>Extra L-trees to draw (editor previews): a plant life (its genome in tree, its spot in p) and a yaw.</summary>
@@ -1194,9 +1480,25 @@ namespace EvolutionReplay
         /// <summary>The Form unit at which L-tree fruit is LTreeFruitScale of the old plants' (a small tree's): every
         /// L-tree's fruit has that same real size.</summary>
         public float LTreeFruitRefUnit = 1.1f;
-        const int LBuildsPerFrame = 8;
+        /// <summary>L-tree builds a frame (trees, bodies, fruit); stills raise it so the view is built out before the shot.</summary>
+        public static int LBuildsPerFrame = 8;
         /// <summary>Build counts (profiling, EvoFrameProfile): L-trees grown, their bodies and fruit made, eaten-fruit copies, trees evicted.</summary>
         public static int statGrow, statBody, statFruit, statWithout, statEvict;
+        /// <summary>(profiling) plants past the distance and horizon culls, those of them in view, and L-tree builds
+        /// (trees, bodies) for a tree under 4 px tall on screen.</summary>
+        public static long statPassed, statInView, statTinyGrow, statTinyBody, statSkipped;
+        /// <summary>Plants out of view whose shadow can't reach the view either are skipped whole (EvoBRG would cull
+        /// their instances anyway). ShadowReach: past the shadow distance (100 m) nothing casts.</summary>
+        public static bool skipUnseen = true;
+        public static readonly long[] statLtParts = new long[8];
+        public static readonly long[] statFormTris = new long[6];   // profiling: forms' tube tris (full, lod), ground roots, hanging roots, forms (full, lod)   // profiling: L-tree body tris built: [far*4 + cards/cores/wood/other]
+        static void TriStat(Form f, bool far, int kind, int idx) { if (EvoFrameProf.on && f.lsys) System.Threading.Interlocked.Add(ref statLtParts[(far ? 4 : 0) + kind], idx / 3); }
+        public static readonly long[] statLtDist = new long[6], statLtTris = new long[6];   // profiling: L-trees in view by distance (0-30-50-70-100-150-)
+        public static float ShadowReach = 110f;
+        public static long statTCull, statTState, statTRest;
+        public static long statTGrow, statTForm, statTBuild, statTMesh, statTFruit;   // (profiling) L-tree build stages
+        static long BT => EvoFrameProf.on ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;           // (profiling) stopwatch ticks: culls, PlantState, the rest
+        float pxPerUnit;                                  // pixels per metre at 1 m from the camera (this frame)
         int lBuilds, frameNo;
         public int LTreesDrawn { get; private set; }
 
@@ -1215,7 +1517,7 @@ namespace EvolutionReplay
         /// <para>Foliage sits on the wood, never beside it: only branches that carry leaves are drawn; every leaf belongs
         /// to the drawn branch it grows from; each branch's leaves make one to three crown pieces, the outermost holding
         /// the branch's end and the others touching the branch. Drawing only: the genome and the sim are untouched.</para></summary>
-        Form LTreeForm(Trees.TreeGenome g, Trees.TreeBody b, bool dead, float unit, float flat = 0f, float narrow = 0f)
+        Form LTreeForm(Trees.TreeGenome g, Trees.TreeBody b, bool dead, float unit, float flat = 0f, float narrow = 0f, bool lod = false)
         {
             var f = new Form { unit = unit, lsys = true };
             float S = (float)Trees.TreeForest.Scale * unit;
@@ -1293,9 +1595,16 @@ namespace EvolutionReplay
                     if (b.type[i] == Trees.Cell.T) f.trunkTop = Mathf.Max(f.trunkTop, P(b.end[i]).y);
                 }
                 chains.Add(line);
-                f.Add(null, WoodTube(line, rad, pa < 0 ? bark : branchBark, !dead && pa < 0, top), Vector3.zero, Quaternion.identity, Vector3.one, tone, 1f, 0.05f);
+                if (lod)
+                {   // far: 5 sides (twigs 4), every other ring on longer chains (the ends kept)
+                    var ln = new List<Vector3>(); var rd = new List<float>();
+                    for (int q = 0; q < line.Count; q++) if (line.Count <= 3 || q == 0 || q == line.Count - 1 || q % 2 == 0) { ln.Add(line[q]); rd.Add(rad[q]); }
+                    f.Add(null, WoodTube(ln, rd, pa < 0 ? bark : branchBark, !dead && pa < 0, top, rad[0] < 0.15f ? 4 : 5), Vector3.zero, Quaternion.identity, Vector3.one, tone, 1f, 0.05f);
+                }
+                else f.Add(null, WoodTube(line, rad, pa < 0 ? bark : branchBark, !dead && pa < 0, top), Vector3.zero, Quaternion.identity, Vector3.one, tone, 1f, 0.05f);
             }
             if (nc > 0) f.trunkR = R(0);
+            if (EvoFrameProf.on) { int wt = 0; foreach (var pc in f.pieces) if (pc.fallback != null && pc.part == null) wt += pc.fallback.t.Length / 3; System.Threading.Interlocked.Add(ref statFormTris[lod ? 1 : 0], wt); System.Threading.Interlocked.Increment(ref statFormTris[lod ? 5 : 4]); }
 
             // ---- each leaf belongs to the drawn branch it grows from (its nearest kept ancestor's chain)
             var own = new int[nc];
@@ -1303,7 +1612,7 @@ namespace EvolutionReplay
             {
                 own[i] = kept[i] ? chainOf[i] : (b.parent[i] >= 0 ? own[b.parent[i]] : -1);
             }
-            LTreeFeatures(f, g, b, dead, S, thick, top, bark, chains, own, kept, R);
+            LTreeFeatures(f, g, b, dead, S, thick, top, bark, chains, own, kept, R, lod);
 
             var byChain = new List<Vector3>[chains.Count];
             for (int c = 0; c < chains.Count; c++) byChain[c] = new List<Vector3>();
@@ -1515,7 +1824,7 @@ namespace EvolutionReplay
         /// <para>leaves: the leaf block's blade size sets the crown's leaf-card size (Form.leafCard); seed fluff: the fruit
         /// cells' spikiness (what the sim's wind gene reads) puts a seed puff on each fruit (BuildFruit).</para></summary>
         void LTreeFeatures(Form f, Trees.TreeGenome g, Trees.TreeBody b, bool dead, float S, float thick, float top, Color bark,
-                           List<List<Vector3>> chains, int[] own, bool[] kept, System.Func<int, float> R)
+                           List<List<Vector3>> chains, int[] own, bool[] kept, System.Func<int, float> R, bool lod = false)
         {
             float uk = Mathf.Clamp(f.unit / LTreeFruitRefUnit, 0.35f, 3f);
             // leaves: blade length x breadth, from a small narrow leaf (0.85x cards) to a big broad one (1.45x)
@@ -1600,7 +1909,7 @@ namespace EvolutionReplay
                     var outv = new Vector3(a.x - trunkAt.x, 0f, a.z - trunkAt.z);
                     outv = outv.sqrMagnitude > 1e-4f ? outv.normalized : new Vector3(Mathf.Cos(k), 0f, Mathf.Sin(k));
                     float ph = k * 2.39996f;
-                    const int segs = 7;
+                    int segs = lod ? 3 : 7;                                                   // (far: roots in 3 segments, 4 sides)
                     var line = new List<Vector3>(segs + 1); var rad = new List<float>(segs + 1); var st = new List<float>(segs + 1);
                     for (int q = 0; q <= segs; q++)
                     {
@@ -1612,10 +1921,11 @@ namespace EvolutionReplay
                         rad.Add(rr * (ground ? Mathf.Lerp(0.8f, 1.25f, s01 * s01) : Mathf.Lerp(1f, 0.45f, s01)));
                         st.Add(0.42f + 0.38f * s01);                                        // reaches down: the tip last
                     }
-                    if (ground) AddTube(v, nr, t, cs, em, axl, line, rad, st, a, rootC, top);
-                    else AddTube(vH, nrH, tH, csH, emH, axH, line, rad, st, a, rootC, top);
+                    if (ground) AddTube(v, nr, t, cs, em, axl, line, rad, st, a, rootC, top, lod ? 4 : 5);
+                    else AddTube(vH, nrH, tH, csH, emH, axH, line, rad, st, a, rootC, top, lod ? 4 : 5);
                 }
                 if (v.Count > 0) f.Own(OwnPrim(v, nr, t, cs, em, top, axl, EvoWorld.MeshBuilder.SurfaceBark), Tone.Bark);
+                if (EvoFrameProf.on) { System.Threading.Interlocked.Add(ref statFormTris[2], t.Count / 3); System.Threading.Interlocked.Add(ref statFormTris[3], tH.Count / 3); }
                 if (vH.Count > 0) f.Own(OwnPrim(vH, nrH, tH, csH, emH, top, axH, EvoWorld.MeshBuilder.SurfaceBark), Tone.Bark, true);
             }
         }
@@ -1637,9 +1947,8 @@ namespace EvolutionReplay
         /// <summary>Append a thin tube along a polyline (5 sides, a pointed tip), every vertex growing out of pivot from its
         /// ring's start share of the plant's growth.</summary>
         static void AddTube(List<Vector3> v, List<Vector3> nr, List<int> t, List<Color> cs, List<Vector4> em, List<Vector3> axl,
-                            List<Vector3> pts, List<float> rad, List<float> start, Vector3 pivot, Color col, float top)
+                            List<Vector3> pts, List<float> rad, List<float> start, Vector3 pivot, Color col, float top, int sides = 5)
         {
-            const int sides = 5;
             int n = pts.Count, b0 = v.Count;
             Vector3 tan0 = (pts[1] - pts[0]).normalized;
             Vector3 u = Vector3.Cross(tan0, Mathf.Abs(tan0.y) < 0.9f ? Vector3.up : Vector3.right).normalized;
@@ -1713,9 +2022,8 @@ namespace EvolutionReplay
         /// it (parallel transport, so it doesn't twist), a rounded cap at the tip. It carries its own colours (as an
         /// authored part does): bark shaded from a dark root collar up to the sunlit top (over the tree's height, top),
         /// fluted ridges round it, and on a trunk (moss) a mossy side low down.</summary>
-        static Prim WoodTube(List<Vector3> pts0, List<float> rad, Color bark, bool moss, float top)
+        static Prim WoodTube(List<Vector3> pts0, List<float> rad, Color bark, bool moss, float top, int sides = 7)
         {
-            const int sides = 7;
             int n = pts0.Count;
             var pts = new Vector3[n];
             for (int i = 0; i < n; i++)
@@ -1808,20 +2116,68 @@ namespace EvolutionReplay
         bool DrawLTree(int b, in ReplayData.PlantLife life, Style st, Vector3 pp, Vector3 camPos, bool isDead, float vig, float full, float grown, float rot, float g, bool far, float tick = 0f)
         {
             long key = ((long)b << 32) | (uint)life.tick;
-            if (!ltrees.TryGetValue(key, out var t))
+            var slots = ltrees;
+            slots.TryGetValue(key, out var slot);
+            if (slot != null)
             {
-                // near trees first: far ones only take half the budget; nothing for trees out of view
-                if (lBuilds >= (far ? LBuildsPerFrame / 2 : LBuildsPerFrame) || !inView) return true;
-                lBuilds++; statGrow++;
-                t = new LTree { body = Trees.TreeGrowth.Grow(life.tree, Trees.TreeForest.Model()), lk = LookOf(life, st), st = st };
-                t.crown = CrownMix(t.lk, pp);
-                t.unit = LTreeUnit(t.body);
-                double topM = 0; for (int i = 0; i < t.body.count; i++) topM = System.Math.Max(topM, t.body.end[i].y);
-                t.heightU = Mathf.Max(0.3f, (float)(topM * Trees.TreeForest.Scale));
-                ltrees[key] = t;
-                lBuilds--;                                    // its first mesh comes with it, in the same build
+                if (slot.own != null && slot.own.gone) slot.own = null;
+                if (slot.far != null && slot.far.gone) slot.far = null;
             }
+            bool share = LTreeShare > 0f && far;
+            var t = slot == null ? null : share ? slot.own ?? slot.far : slot.own;   // its own tree whenever it has one
+            if (t == null)
+            {
+                if (!inView) { Prov(3); return true; }            // (a tree on its way: work it out again next frame)
+                var lk = LookOf(life, st);
+                var crown = CrownMix(lk, pp);
+                string gk = null; float[] gv = null;
+                if (LTreeShare > 0f)
+                {
+                    var cq = new Vector2(Mathf.Round(crown.x * 5f) / 5f, Mathf.Round(crown.y * 5f) / 5f);
+                    gk = GroupKey(life.tree, st, lk, cq); gv = ShapeGenes(life.tree);
+                    if (share && ltreeGroups.TryGetValue(gk, out var grp)) t = Nearest(grp, gv);
+                    if (share) crown = cq;                        // a tree built for afar is one of its group's
+                }
+                if (t != null) { statShared++; (slot ??= slots[key] = new LSlot()).far = t; Prov(11); }
+                else
+                {
+                    // near trees first: far ones only take half the budget
+                    Prov(10);
+                    bool async = AsyncBuilds && b >= 0;
+                    // built here: near trees first, far ones only take half the budget. On the workers only their number is held back
+                    if (!async && lBuilds >= (far ? LBuildsPerFrame / 2 : LBuildsPerFrame)) { Prov(8); return true; }
+                    if (async && System.Threading.Volatile.Read(ref buildsInFlight) >= MaxInFlight) { Prov(9); return true; }   // (the workers are busy: next frame)
+                    if (!async) lBuilds++;
+                    statGrow++;
+                    if (28f * Mathf.Max(0.05f, grown) / Mathf.Max(0.1f, (pp - camPos).magnitude) * pxPerUnit < 4f) statTinyGrow++;
+                    t = new LTree { g = life.tree, lk = lk, st = st, crown = crown, genes = gv, group = gk };
+                    if (async)
+                    {
+                        var g0 = life.tree;
+                        System.Threading.Interlocked.Increment(ref buildsInFlight);
+                        t.prep = System.Threading.Tasks.Task.Run(() => { try { return Prep(g0); } finally { System.Threading.Interlocked.Decrement(ref buildsInFlight); } });
+                    }
+                    else { long bt0 = BT; Adopt(t, Prep(life.tree)); statTGrow += BT - bt0; }
+                    lbuilt.Add(t);
+                    if (!async) lBuilds--;                        // its first mesh comes with it, in the same build
+                    (slot ??= slots[key] = new LSlot()).own = t;
+                }
+            }
+            slot.used = frameNo;
+            if (cur != null) cur.slot = slot;
+            return DrawLTreeAs(t, b, life, st, pp, camPos, isDead, vig, full, grown, rot, g, far, tick);
+        }
+
+        bool DrawLTreeAs(LTree t, int b, in ReplayData.PlantLife life, Style st, Vector3 pp, Vector3 camPos, bool isDead, float vig, float full, float grown, float rot, float g, bool far, float tick)
+        {
             t.used = frameNo;
+            if (cur != null) cur.tree = t;
+            if (!t.Ready)
+            {   // still growing on a worker: nothing yet
+                Prov(4);
+                if (t.prep == null || !t.prep.IsCompleted) return true;
+                var tg = t.g; Adopt(t, Result(t.prep, () => Prep(tg)));
+            }
             // growth, smooth over time: from the last recorded size (or a sprout at its birth) on at the sim's own rate
             // (SimRun.GrowTicks: 600 + 250 x its grown height), unless the record shows it held back under a canopy
             if (!isDead && data.SizeSample(b, tick, out float s0, out float sT, out bool held))
@@ -1832,15 +2188,40 @@ namespace EvolutionReplay
             }
             int state = isDead ? 2 : vig < 0.4f ? 1 : 0, v = Mathf.Abs(b) % Variants;
             int bi = state * 2 + (far ? 1 : 0);
-            if (t.bodies[bi] == null && lBuilds < LBuildsPerFrame && inView)
+            var job = t.bodyJobs[bi];
+            if (t.bodies[bi] == null && job != null && job.IsCompleted && lBuilds < LBuildsPerFrame * 2)
+            {   // a body built on a worker: its mesh is made here (a budget for this part only: ~0.3 ms each)
+                t.bodyJobs[bi] = null; lBuilds++;
+                long bm = BT;
+                var (jf, ja) = Result(job, () => BodyData(t, v, state, far, null));
+                FormSlot(t, state, far) ??= jf;
+                t.bodies[bi] = ja.Empty ? null : ja.ToMesh("L-tree");
+                statTMesh += BT - bm;
+            }
+            else if (t.bodies[bi] == null && job == null && inView && AsyncBuilds && b >= 0)
+            {
+                if (System.Threading.Volatile.Read(ref buildsInFlight) < MaxInFlight)
+                {
+                    statBody++;
+                    var given = FormSlot(t, state, far); int vv = v; bool ff = far; int ss = state;
+                    System.Threading.Interlocked.Increment(ref buildsInFlight);
+                    t.bodyJobs[bi] = System.Threading.Tasks.Task.Run(() => { try { return BodyData(t, vv, ss, ff, given); } finally { System.Threading.Interlocked.Decrement(ref buildsInFlight); } });
+                }
+            }
+            else if (t.bodies[bi] == null && job == null && lBuilds < LBuildsPerFrame && inView)
             {
                 lBuilds++; statBody++;
+                if (t.heightU * Mathf.Max(0.05f, grown) / Mathf.Max(0.1f, (pp - camPos).magnitude) * pxPerUnit < 4f) statTinyBody++;
                 Form form;
-                if (state == 2) form = t.dead ??= LTreeForm(life.tree, t.body, true, t.unit, t.crown.x, t.crown.y);
-                else form = t.live ??= LTreeForm(life.tree, t.body, false, t.unit, t.crown.x, t.crown.y);
+                long bt0 = BT;
+                form = FormSlot(t, state, far) ??= LTreeForm(t.g, t.body, state == 2, t.unit, t.crown.x, t.crown.y, LTreeLod && far);
+                long bt1 = BT; statTForm += bt1 - bt0;
                 var mb = BuildBody(t.st, v, state, t.lk, far, form);
+                long bt2 = BT; statTBuild += bt2 - bt1;
                 t.bodies[bi] = mb.v.Count == 0 ? null : mb.ToMesh("L-tree");
+                statTMesh += BT - bt2;
             }
+            if (t.bodies[bi] == null) Prov(5);
             var mesh = t.bodies[bi] ?? t.bodies[state * 2 + (far ? 0 : 1)];       // the other detail meanwhile
             if (mesh == null) return true;                                          // not built yet: nothing (no stand-in)
             var up = pp.normalized;
@@ -1849,6 +2230,12 @@ namespace EvolutionReplay
             var root = up * (world.BaseR + g);
             var m = Matrix4x4.TRS(root, EvoPlanet.FrameRotation(pp) * Quaternion.Euler(0, rot, 0) * lean, Vector3.one * sc);
             AddGrow(mesh, m, far, b < 0 ? previewGrow : grown);
+            if (EvoFrameProf.on && inView)
+            {   // (profiling) L-trees in view by distance, and their tris
+                float dd = (pp - camPos).magnitude;
+                int bin = dd < 30f ? 0 : dd < 50f ? 1 : dd < 70f ? 2 : dd < 100f ? 3 : dd < 150f ? 4 : 5;
+                statLtDist[bin]++; statLtTris[bin] += mesh.GetIndexCount(0) / 3;
+            }
             var lf = t.live;
             Mesh hang = null, fall = null;
             int offA = 0, offB = 0;
@@ -1866,6 +2253,7 @@ namespace EvolutionReplay
                 }
                 if (full > 0.65f) { fall = LFruit(t, v, 4, fclose); offB = OffSlots(b, life.tick, true, 0, true); Add(Without(fall, offB), m); }
             }
+            lf ??= t.liveFar;                                                       // (the crown is the same on the far form)
             if (!isDead && lf != null && (pp - camPos).sqrMagnitude < 40000f)
             {
                 float h = (lf.centre.y + lf.size) * sc, r = lf.foot * sc;
@@ -1880,23 +2268,88 @@ namespace EvolutionReplay
         {
             int fi = level * 2 + (close ? 1 : 0);
             if (t.fruit[fi] != null) return t.fruit[fi];
-            if (lBuilds >= LBuildsPerFrame || !inView) return close ? t.fruit[level * 2] : null;
+            if (lBuilds >= LBuildsPerFrame || !inView) { Prov(2); return close ? t.fruit[level * 2] : null; }
             lBuilds++; statFruit++;
+            long bt0 = BT;
             var mb = BuildFruit(t.st, v, level, t.lk, close, t.live);
-            return t.fruit[fi] = mb.v.Count == 0 ? Register(null) : Register(mb.ToMesh("L-tree fruit"));
+            var fm = mb.v.Count == 0 ? Register(null) : Register(mb.ToMesh("L-tree fruit"));
+            statTFruit += BT - bt0;
+            return t.fruit[fi] = fm;
         }
 
         void EvictLTrees()
         {
             if (frameNo % 120 != 0) return;
-            var drop = new List<long>();
-            foreach (var kv in ltrees) if (frameNo - kv.Value.used > 300) drop.Add(kv.Key);
-            foreach (var key in drop)
+            // a tree unseen for a while (by any plant drawn from it) goes, with its meshes; plant lives unseen for a while
+            // forget theirs (and those whose tree went)
+            for (int i = lbuilt.Count - 1; i >= 0; i--)
             {
-                var t = ltrees[key];
-                foreach (var ms in new[] { t.bodies, t.fruit }) foreach (var mm in ms) if (mm != null) { batch.Remove(mm); batchFar.Remove(mm); growBatch.Remove(mm); growBatchFar.Remove(mm); UnityEngine.Object.Destroy(mm); }
-                ltrees.Remove(key); statEvict++;
+                var t = lbuilt[i];
+                if (frameNo - t.used <= 300) continue;
+                foreach (var ms in new[] { t.bodies, t.fruit }) foreach (var mm in ms) if (mm != null) { batch.Remove(mm); batchFar.Remove(mm); growBatch.Remove(mm); growBatchFar.Remove(mm); EvoBRG.Current?.Forget(mm); UnityEngine.Object.Destroy(mm); }
+                t.gone = true; statEvict++; plantEpoch++;
+                if (t.group != null && ltreeGroups.TryGetValue(t.group, out var grp)) { grp.Remove(t); if (grp.Count == 0) ltreeGroups.Remove(t.group); }
+                lbuilt[i] = lbuilt[lbuilt.Count - 1]; lbuilt.RemoveAt(lbuilt.Count - 1);
             }
+            var drop = new List<long>();
+            foreach (var slots in lslots)
+            {
+                drop.Clear();
+                foreach (var kv in slots)
+                {
+                    var sl = kv.Value;
+                    if (sl.own != null && sl.own.gone) sl.own = null;
+                    if (sl.far != null && sl.far.gone) sl.far = null;
+                    if (frameNo - sl.used > 300 || sl.own == null && sl.far == null) drop.Add(kv.Key);
+                }
+                foreach (var key in drop) slots.Remove(key);
+            }
+        }
+
+        /// <summary>Plant b's fruit, vigour, growth and whether its slot is bare (the record, the live sim's fruit, and a
+        /// sprout newer than the record's last sample).</summary>
+        void PlantState(int b, float tick, bool genes, in ReplayData.PlantLife life, out Vector2 p, out float full, out float vig, out bool isDead, out float grown)
+        {
+            data.BushAt(b, tick, out p, out full, out vig, out isDead, out grown);
+            if (liveFruit != null)
+            {
+                float lf = liveFruit(b);
+                if (lf < 0f) { isDead = true; full = 0f; }
+                else { if (isDead) { isDead = false; vig = 1f; } full = lf; }
+            }
+            // sprouted since the last track sample: the record still shows its slot empty, but it's here
+            if (genes && isDead && life.tick >= 0 && life.tick <= tick && tick - life.tick < data.bushTrackEvery * 1.5f) { isDead = false; full = 0f; vig = 1f; }
+        }
+
+        void CountBare(float tick, bool genes)
+        {
+            deadCount = 0;
+            for (int b = 0; b < data.bushes.Count; b++)
+            {
+                var life = genes ? data.PlantAt(b, tick) : default;
+                PlantState(b, tick, genes, life, out _, out _, out _, out bool dead, out _);
+                if (dead) deadCount++;
+            }
+        }
+
+        /// <summary>Each plant slot's place for its current life, kept until the tick leaves that life or the slot gains a
+        /// life (live runs append): the draw loop rejects far plants without looking their life up.</summary>
+        public static bool quickReject = true;
+        float[] slotFrom = new float[0], slotTo = new float[0]; int[] slotN = new int[0]; Vector3[] slotP = new Vector3[0];
+        Vector3 SlotPos(int b, float tick)
+        {
+            if (b >= slotP.Length)
+            {
+                int n = Mathf.Max(b + 1, data.plantLives.Length);
+                System.Array.Resize(ref slotFrom, n); System.Array.Resize(ref slotTo, n); System.Array.Resize(ref slotN, n); System.Array.Resize(ref slotP, n);
+            }
+            var l = data.plantLives[b];
+            if (slotN[b] == l.Count && tick >= slotFrom[b] && tick < slotTo[b]) return slotP[b];
+            int i = data.PlantLifeIndex(b, tick);
+            slotN[b] = l.Count; slotP[b] = l[i].p;
+            slotFrom[b] = i == 0 ? float.NegativeInfinity : l[i].tick;
+            slotTo[b] = i + 1 < l.Count ? l[i + 1].tick : float.PositiveInfinity;
+            return slotP[b];
         }
 
         public void Draw(float tick, Vector3 target, float range = 360f, bool draw = true)
@@ -1912,17 +2365,24 @@ namespace EvolutionReplay
             float W = data.worldSize;
             var cam = Camera.main;
             Vector3 camPos = cam != null ? cam.transform.position : target;
+            pxPerUnit = cam != null ? cam.pixelHeight * 0.5f / Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad) : 500f;
             float R = data.IsPlanet ? data.planet.R : 0f, horizon = R * 0.97f;
-            drawn = 0; deadCount = 0;
+            drawn = 0;
             bool genes = data.HasPlantGenes && giH >= 0;
+            if (frameNo % 30 == 1) CountBare(tick, genes);                                     // the info line's count (all plants)
+            long pt = EvoFrameProf.on ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            void PLap(ref long acc) { if (!EvoFrameProf.on) return; long n = System.Diagnostics.Stopwatch.GetTimestamp(); acc += n - pt; pt = n; }
+            if (lastShare != LTreeShare) { lastShare = LTreeShare; plantEpoch++; }
             for (int b = 0; b < data.bushes.Count; b++)
             {
-                data.BushAt(b, tick, out var p, out float full, out float vig, out bool isDead, out float grown);
-                if (liveFruit != null)
-                {
-                    float lf = liveFruit(b);
-                    if (lf < 0f) { isDead = true; full = 0f; }
-                    else { if (isDead) { isDead = false; vig = 1f; } full = lf; }
+                if (cur != null) EndRecord(b - 1);
+                PLap(ref statTRest);
+                // where it stands first, and the culls: most of the planet's plants are out of sight
+                if (quickReject && data.IsPlanet && data.plantLives != null)
+                {   // its cached place (no life lookup): most fail the distance or horizon test right here
+                    var qp = SlotPos(b, tick);
+                    float q2 = (qp - camPos).sqrMagnitude;
+                    if (q2 > MaxDist * MaxDist || (q2 > 1600f && Vector3.Dot(qp.normalized, camPos) < horizon)) continue;
                 }
                 int kind; Look lk; Vector3 pp = Vector3.zero;
                 ReplayData.PlantLife life = default;
@@ -1930,8 +2390,6 @@ namespace EvolutionReplay
                 {
                     life = data.PlantAt(b, tick);
                     kind = Mathf.Clamp(life.kind, 0, styleOf.Length - 1);
-                    // sprouted since the last track sample: the record still shows its slot empty, but it's here
-                    if (isDead && life.tick >= 0 && life.tick <= tick && tick - life.tick < data.bushTrackEvery * 1.5f) { isDead = false; full = 0f; vig = 1f; }
                     pp = life.p;
                 }
                 else
@@ -1939,24 +2397,41 @@ namespace EvolutionReplay
                     kind = Mathf.Clamp(Mathf.RoundToInt(data.bushes[b].z), 0, styleOf.Length - 1);
                     if (data.IsPlanet) pp = data.BushPosP(b, tick);
                 }
-                var st = styleOf[kind]; int v = b % Variants;
-                if (isDead) deadCount++;
                 bool far = false;
                 float gP = 0f;
                 if (data.IsPlanet)
                 {
                     float d2 = (pp - camPos).sqrMagnitude;
                     if (d2 > MaxDist * MaxDist) continue;                                          // too far to see
+                    if (d2 > 1600f && Vector3.Dot(pp.normalized, camPos) < horizon) continue;     // round the back of the globe
                     bool bare = false;
                     foreach (var c in clearings) if ((pp - c.p).sqrMagnitude < c.r2) { bare = true; break; }
                     if (previewClear.r2 > 0f && (pp - previewClear.p).sqrMagnitude < previewClear.r2) bare = true;
                     if (bare) continue;                                                            // a home's cleared ground
-                    if (d2 > 1600f && Vector3.Dot(pp.normalized, camPos) < horizon) continue;     // round the back of the globe
                     far = d2 > NearDist * NearDist;
                     gP = world.HeightP(pp);
-                    inView = EvoCull.Visible(pp.normalized * (world.BaseR + gP + 5f), 12f, !far);   // a generous sphere: the tallest trees
+                    var cc = pp.normalized * (world.BaseR + gP + 5f);
+                    inView = EvoCull.Visible(cc, 12f, !far);                                       // a generous sphere: the tallest trees
+                    statPassed++; if (inView) statInView++;
+                    if (!inView && skipUnseen && (d2 > ShadowReach * ShadowReach || !EvoCull.Visible(cc, 12f, true)))
+                    {   // neither it nor its shadow can show: nothing to draw (its L-tree is kept, as if seen)
+                        if (life.tree != null && ltrees.TryGetValue(((long)b << 32) | (uint)life.tick, out var sl))
+                        { sl.used = frameNo; if (sl.own != null) sl.own.used = frameNo; if (sl.far != null) sl.far.used = frameNo; }
+                        statSkipped++;
+                        continue;
+                    }
+                    if (cachePlants && draw)
+                    {
+                        bool n90 = d2 < 8100f, n200 = d2 < 40000f, fcl = d2 < FruitCloseDist * FruitCloseDist;
+                        if (Replay(b, life.tick, tick, gP, far, n90, n200, fcl)) { PLap(ref statTCull); continue; }
+                        BeginRecord(b, life.tick, tick, gP, far, n90, n200, fcl);
+                    }
                 }
                 else inView = true;                                                              // flat: the copies are culled as they're added
+                PLap(ref statTCull);
+                PlantState(b, tick, genes, life, out var p, out float full, out float vig, out bool isDead, out float grown);
+                PLap(ref statTState);
+                var st = styleOf[kind]; int v = b % Variants;
                 float rot = (b * 137.508f) % 360f;
                 float g = data.IsPlanet ? gP : world.Height(p.x, p.y);
                 if (life.tree != null && (st == Style.Tree || st == Style.Bush) && data.IsPlanet)
@@ -2024,6 +2499,7 @@ namespace EvolutionReplay
                         drawn++;
                     }
             }
+            if (cur != null) EndRecord(data.bushes.Count - 1);
             inView = true;
             // preview trees (editor tools): drawn like any L-tree, in fruit, at their spots
             if (data.IsPlanet)
@@ -2059,15 +2535,30 @@ namespace EvolutionReplay
                     Add(damMesh, m);
                 }
             if (!draw) { pool?.HideAll(); return; }
+            long sp = EvoFrameProf.Now;
             PoolBegin();
             Submit(batch, rp); Submit(batchFar, rpFar);
             SubmitGrow(growBatch, rp); SubmitGrow(growBatchFar, rpFar);
             if (pool != null) { pool.End(); EvoFrameProf.Draw(EvoFrameProf.D_POOLED, pool.Shown); }
+            EvoFrameProf.Lap(EvoFrameProf.P_SUBMIT, ref sp);
         }
 
         void Submit(Dictionary<Mesh, List<Matrix4x4>> bt, RenderParams p)
         {
             if (skipPlants) return;
+            if (EvoBRG.Use)
+            {
+                var brg = EvoBRG.Current; bool sh = p.shadowCastingMode != ShadowCastingMode.Off;
+                foreach (var kv in bt)
+                {
+                    var l = kv.Value;
+                    if (l.Count == 0) continue;
+                    int g = brg.Group(kv.Key, p.material, sh, 1f, 1f);
+                    brg.AddRange(g, l);
+                    EvoFrameProf.Draw(EvoFrameProf.D_PLANTS, l.Count);
+                }
+                return;
+            }
             bool pooling = Pooling && pool != null;
             foreach (var kv in bt)
             {

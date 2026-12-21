@@ -39,6 +39,12 @@ namespace EvolutionReplay
             $"<path {S} d='M12 3 C8 3 5 9 5 14 C5 18 8 21 12 21 C16 21 19 18 19 14 C19 9 16 3 12 3 Z'/>" +
             $"<path {S} d='M5.6 11.5 L8.5 13.5 L10.5 11 L13 14 L15.5 11.5 L18.4 13'/>");
 
+        /// <summary>Customise the planet: a ringed globe with a little spark.</summary>
+        public static readonly string Planet = Svg(
+            $"<circle {S} cx='11' cy='13' r='5.5'/>" +
+            $"<path {S} d='M5.2 10.2 C1.5 12.4 1 14.8 3.3 15.6 C6.5 16.8 13.5 14.6 18.4 11.4 C21.6 9.3 21.6 7.4 18.7 7.6'/>" +
+            $"<path {S} d='M19 2.5 L19 5.5'/><path {S} d='M17.5 4 L20.5 4'/>");
+
         public static readonly string Power = Svg(
             $"<path {S} d='M12 3 L12 11'/>" +
             $"<path {S} d='M6.5 6.5 A7.8 7.8 0 1 0 17.5 6.5'/>");

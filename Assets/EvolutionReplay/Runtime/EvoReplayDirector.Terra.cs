@@ -342,6 +342,7 @@ namespace EvolutionReplay
                     if ((p - (Vector3)terraSpheres[q]).sqrMagnitude < SR * SR) inside = true;
                 if (!inside) terraSpheres.Add(new Vector4(p.x, p.y, p.z, SR + 2.5f));
             }
+            world.LvElevChanged(terraCells);          // the water's level map leans on the ground's height too
             world.Reshape(terraSpheres);
         }
 

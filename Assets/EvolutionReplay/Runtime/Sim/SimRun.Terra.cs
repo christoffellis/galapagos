@@ -26,7 +26,7 @@ namespace EvolutionReplay.Sim
         /// <summary>The viewer holds this while a brush stroke goes on: the water waits for the stroke to end.</summary>
         public bool TerraHold;
         /// <summary>The water is being worked out again for the reshaped land (the viewer may show it).</summary>
-        public bool TerraWaterBusy => terraTask != null || terraWaterWanted;
+        public bool TerraWaterBusy => terraTask != null || terraWaterWanted || water.Filling;
 
         System.Threading.Tasks.Task<WaterNext> terraTask;
         bool terraWaterWanted;
@@ -35,6 +35,9 @@ namespace EvolutionReplay.Sim
         int[] tMark; int tGen;
         bool[] tChangedMark;
         readonly List<int> tChanged = new List<int>();          // changed since the viewer last asked
+        readonly List<int> tWater = new List<int>();            // changed since the standing water was last worked out
+        bool[] tWaterMark;
+        long fillTick = -1;                                     // the tick the holes filling were last moved on to
         readonly List<int> tCells = new List<int>(), tExt = new List<int>();
         double[] tOld;                                          // scratch: heights before a smoothing step
         int[] tOldMark; int tOldGen;                            // which cells tOld holds this step
@@ -113,7 +116,9 @@ namespace EvolutionReplay.Sim
                 cellTemp[c] = SimPlanet.Temperature(k.clim, CW[c * 3], CW[c * 3 + 1], CW[c * 3 + 2], 0, 0.5, E[c]);
                 if (!tChangedMark[c]) { tChangedMark[c] = true; tChanged.Add(c); }
             }
-            water.ReflowSea(cells);
+            // the standing water follows once a frame (TerraFrame -> FlushTerraWater), not every dab of a brush
+            tWaterMark ??= new bool[nwc];
+            foreach (int c in cells) if (!tWaterMark[c]) { tWaterMark[c] = true; tWater.Add(c); }
             // the plants standing on the changed ground: their height (their climate) follows it
             foreach (int c in cells) tMark[c] = -tGen;           // (a second stamp: "changed", without another array)
             for (int b = 0; b < NB; b++)
@@ -140,6 +145,18 @@ namespace EvolutionReplay.Sim
         /// (after a short pause once the editing stops, and not alongside an epoch's), and goes in when it is done.</summary>
         public void TerraFrame()
         {
+            FlushTerraWater();
+            if (water.Filling)
+            {   // holes filling: their levels rise with the sim's time (paused, they wait)
+                if (fillTick < 0) fillTick = tick;
+                if (tick > fillTick)
+                {
+                    if (water.AdvanceFills(tick - fillTick)) { terraWaterWanted = true; terraLastEdit = terraClock.Elapsed.TotalSeconds; }
+                    DrownFilling();
+                }
+                fillTick = tick;
+            }
+            else fillTick = -1;
             if (terraTask != null)
             {
                 PumpWater();
@@ -150,7 +167,42 @@ namespace EvolutionReplay.Sim
             if (terraClock.Elapsed.TotalSeconds - terraLastEdit < 0.35) return;
             terraWaterWanted = false;
             HookWaterJobs();
-            terraTask = System.Threading.Tasks.Task.Run(ComputeWater);
+            var st = water.TakeStanding();
+            terraTask = System.Threading.Tasks.Task.Run(() => ComputeWater(st));
+        }
+
+        readonly List<int> fillPlants = new List<int>();     // the plants standing in holes that are filling
+
+        /// <summary>Land plants the rising water of a filling hole has reached are drowned as it reaches them (as an epoch
+        /// drowns them: deeper than their water tolerance allows), not when the hole has filled.</summary>
+        void DrownFilling()
+        {
+            var st = water.stand; var E = water.E;
+            for (int q = fillPlants.Count - 1; q >= 0; q--)
+            {
+                int b = fillPlants[q];
+                if (k.bfallow[b] != 0 || k.bkind[b] == K_KELP) { fillPlants.RemoveAt(q); continue; }
+                int c = WCell(b);
+                float lv = st[c];
+                if (float.IsNaN(lv) || lv - E[c] < 0.25 + 2.0 * k.bpg[b * NPG + PG_WR]) continue;
+                k.bvig[b] = 0.0; k.berries[b] = 0.0; k.bfallow[b] = 1;
+                fillPlants.RemoveAt(q);
+            }
+        }
+
+        /// <summary>The standing water for the land reshaped since the last call (sea, lakes, holes starting to fill):
+        /// stand follows at once, and the viewer's water with it. Main thread, between ticks.</summary>
+        void FlushTerraWater()
+        {
+            if (tWater.Count == 0) return;
+            water.TerraWater(tWater);
+            foreach (int c in tWater) tWaterMark[c] = false;
+            tWater.Clear();
+            if (water.Filling && fillTick < 0) fillTick = tick;
+            fillPlants.Clear();
+            if (water.Filling)
+                for (int b = 0; b < NB; b++)
+                    if (k.bfallow[b] == 0 && k.bkind[b] != K_KELP && water.InFill(WCell(b))) fillPlants.Add(b);
         }
 
         void FinishTerra()
@@ -485,6 +537,7 @@ namespace EvolutionReplay.Sim
             Settle();
             SettleTerra();
             if (waterTask != null) { while (!waterTask.IsCompleted) { PumpWater(); System.Threading.Thread.Yield(); } PumpWater(); }   // (it reads the rivers)
+            FlushTerraWater();               // (the sea as the land is now: does it run to the sea?)
             var E = water.E;
             // the water level along it: never rising, just under the ground, at least sea level where it reaches the sea
             var lev = new double[m];

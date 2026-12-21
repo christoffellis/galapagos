@@ -54,8 +54,8 @@ namespace EvolutionReplay.Sim
                 if (wsd[c] < -1.0)
                 {
                     double warm = Math.Min(1.0, Math.Max(0.0, (cellTemp[c] - 0.2) / 0.3));
-                    double dry = Math.Min(1.0, Math.Max(0.0, (-fresh[c] - 20.0) / 40.0));
-                    cap = SimKernel.GRASS_FULL * warm * (1.0 - 0.85 * dry);
+                    double dry = Dry(c);
+                    cap = RainOn ? SimKernel.GRASS_FULL * warm * GrassWet(c) : SimKernel.GRASS_FULL * warm * (1.0 - 0.85 * dry);
                 }
                 k.grass[c * 3] = cap; k.grass[c * 3 + 1] = -1.0; k.grass[c * 3 + 2] = cap;
             }

@@ -40,6 +40,8 @@ namespace EvolutionReplay
         {
             OnGUIMain();
             if (online != null && !menuOpen && !loading && revealStart < 0f) online.Draw();
+            // the frame is painted: the sim may run on (its thread) until the next Update takes it back
+            if (Event.current.type == EventType.Repaint) ReleaseLive(Time.deltaTime, 1);
         }
 
         /// <summary>Each frame (Update): a dialog up holds the keys and the camera, shows the pointer in the studio (which
@@ -168,7 +170,7 @@ namespace EvolutionReplay
         CreatureRecord RecordOfAnimal(int animalId, double[] rowOverride = null, CreatureBlueprint shapeOverride = null)
         {
             if (liveRun == null) return null;
-            liveRun.Settle();
+            SettleLive();
             ref var k = ref liveRun.k;
             int s = -1;
             for (int i = 0; i < SimKernel.MAXN; i++) if (k.alive[i] && k.ids[i] == animalId) { s = i; break; }

@@ -4,7 +4,10 @@ using System.Collections.Generic;
 namespace EvolutionReplay
 {
     /// <summary>Seamless background loops made with the creature synth: the insect choruses that play under the
-    /// animals' own calls. No Unity calls, so they render on a worker thread.</summary>
+    /// animals' own calls. No Unity calls, so they render on a worker thread.
+    /// The game no longer plays these (a 12-14 s loop was easy to hear repeating): EvoSoundscape uses the live, stereo
+    /// NightChorus / DayChorus (InsectChorus.cs), which follow the same sound design. Kept as the reference the voicelab
+    /// harness compares levels against, and for the shared filters.</summary>
     public static class AmbientBeds
     {
         /// <summary>A warm night: a field of crickets at different pitches and rhythms, near and far.</summary>
@@ -116,7 +119,7 @@ namespace EvolutionReplay
         }
 
         /// <summary>RBJ band-pass (0 dB at the peak): stable at any centre below Nyquist.</summary>
-        sealed class Bpf
+        internal sealed class Bpf
         {
             readonly float b0, b2, a1, a2; float x1, x2, y1, y2;
             public Bpf(float fc, float q, int sr)
@@ -133,7 +136,7 @@ namespace EvolutionReplay
         }
 
         /// <summary>RBJ low-pass (Butterworth Q).</summary>
-        sealed class Lpf
+        internal sealed class Lpf
         {
             readonly float b0, b1, b2, a1, a2; float x1, x2, y1, y2;
             public Lpf(float fc, int sr)

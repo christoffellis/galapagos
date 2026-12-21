@@ -2,6 +2,10 @@
 // The sea and big lakes (planet runs) also get surf: lines of foam rolling in to the beach and the waterline washing up
 // and back down the sand. Now and then a stretch of coast glows at night where the waves break (bioluminescent plankton).
 // uv0 (planet): distance from shore (> 0 in the water), size of this body of water, 1 = valid, near a river's mouth (no surf)
+// Planet, level water (_EvoLevel.x on: EvoWorld.Level): the mesh is a fixed shell over the ground's grid; each vertex is
+// lifted to the standing water's level from a texture (EvoLevel.hlsl), which dips just under the ground where there is no
+// water, so the ground itself cuts the shoreline where the two meet (no surface can hang over dry land). uv0 is unused:
+// the shore's distance, the water's size and the river mouths come from the textures.
 Shader "Evolution/Water"
 {
     Properties
@@ -46,7 +50,10 @@ Shader "Evolution/Water"
             #include "EvoClimate.hlsl"
             #include "EvoStyle.hlsl"
             #include "EvoShore.hlsl"
+            #include "EvoLevel.hlsl"
             #include "EvoWaterStyle.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+            float _EvoWaterSoft;                 // 1: the camera has a depth texture (EvoReplayDirector)
 
             CBUFFER_START(UnityPerMaterial)
                 half4 _Shallow;
@@ -81,6 +88,14 @@ Shader "Evolution/Water"
             Varyings VertCore(float3 p, float4 uv0)
             {
                 Varyings o;
+                if (_EvoPlanetR > 0 && _EvoLevel.x > 0.5)
+                {
+                    // level water: up to the water's level here; the shore's distance and the river mouths from the shore field
+                    float2 lv = EvoLevelAt(p);
+                    float4 sh = _EvoShoreOn > 0.5 ? EvoShore(p) : float4(20, 20, 20, 20);
+                    p = normalize(p) * (length(p) + lv.x);
+                    uv0 = float4(sh.x, lv.y, 1, 1 - smoothstep(0, 1, (sh.y - 3) / 9));
+                }
                 float t = _Time.y;
                 float h = wave(p.xz, t) * _WaveHeight;
                 float hx = wave(p.xz + float2(0.5, 0), t) * _WaveHeight - h;
@@ -203,14 +218,27 @@ Shader "Evolution/Water"
                 }
                 // a little past the shore the surface fades out (it is under the bank there, except where it runs on into
                 // a river's carved channel: EvoWorld.WaterArraysP)
-                if (i.shore.z > 0.5) alpha *= smoothstep(-2.0, -0.6, d);   // gone before the mesh ends (its edge is the 3.2 grid's sawtooth)
+                // (level water: the ground cuts the surface just past the shore; this fade, along the smooth shore field, draws
+                // the waterline itself)
+                // (level water lies flat out over the bank, so on a near-flat beach the ground meets it along its 3.2 facets:
+                // the fade ends it just past the sim's shore instead)
+                if (i.shore.z > 0.5) alpha *= _EvoLevel.x > 0.5 ? smoothstep(-1.0, -0.15, d) : smoothstep(-2.0, -0.6, d);   // gone before the mesh ends (its edge is the 3.2 grid's sawtooth)
                 // standing water lies flat: a facet tilted far past any wave (where the level map steps, at a river's
                 // mouth or a corner off its neighbours) fades out instead of showing as a bright sloping plate
+                // (level water too: there a tilted facet is the step from a level down to dry ground under it, which belongs
+                // under the ground: walls of white round a pocket otherwise)
                 if (_EvoPlanetR > 0)
                 {
                     float3 fn = normalize(cross(ddy(i.positionWS), ddx(i.positionWS)));
                     float tilt = 1 - abs(dot(fn, normalize(i.positionWS)));
                     alpha *= 1 - smoothstep(0.03, 0.08, tilt);
+                }
+                // a soft waterline: the water fades in over its first few tens of cm (along the view, from the scene's depth),
+                // so wherever the flat surface meets the ground it feathers out instead of ending on the ground's facets
+                if (_EvoWaterSoft > 0.5)
+                {
+                    float sceneEye = LinearEyeDepth(SampleSceneDepth(GetNormalizedScreenSpaceUV(i.positionCS)), _ZBufferParams);
+                    alpha *= saturate((sceneEye - i.positionCS.w) / 0.35);
                 }
                 return half4(MixFog(EvoStylize(color), i.fogFactor), alpha);
             }

@@ -608,38 +608,42 @@ namespace EvolutionReplay
             for (int i = 0; i < fade; i++) y[y.Length - 1 - i] *= i / (float)fade;
         }
 
-        /// <summary>Small Schroeder reverb (four damped combs into two all-passes). More space: longer and wetter,
-        /// and the dry call drops back as if it were further away.</summary>
+        /// <summary>Outdoor-ish reverb (Freeverb layout: eight damped combs into four all-passes). More space: longer
+        /// and wetter, and the dry call drops back as if it were further away. Eight combs at moderate feedback with
+        /// strong damping give a soft, dense tail; the old four-comb version at up to 0.94 feedback rang metallically
+        /// on every call.</summary>
         static void Reverb(float[] y, float space, int sr)
         {
             float k = sr / 44100f;
-            int[] cd = { (int)(1116 * k), (int)(1188 * k), (int)(1277 * k), (int)(1356 * k) };
-            int[] ad = { (int)(556 * k), (int)(441 * k) };
-            var cb = new float[4][]; var ci = new int[4]; var cl = new float[4];
-            for (int j = 0; j < 4; j++) cb[j] = new float[cd[j]];
-            var ab = new float[2][]; var ai = new int[2];
-            for (int j = 0; j < 2; j++) ab[j] = new float[ad[j]];
-            float fb = 0.72f + 0.22f * space, damp = 0.3f;
-            float wet = 0.55f * space, dry = 1f - 0.45f * space;
-            int pre = (int)(0.012f * sr); var pb = new float[pre + 1]; int pi = 0;
+            int[] cdBase = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+            int[] adBase = { 556, 441, 341, 225 };
+            int nc = cdBase.Length, na = adBase.Length;
+            var cb = new float[nc][]; var ci = new int[nc]; var cl = new float[nc]; var cd = new int[nc];
+            for (int j = 0; j < nc; j++) { cd[j] = Math.Max(1, (int)(cdBase[j] * k)); cb[j] = new float[cd[j]]; }
+            var ab = new float[na][]; var ai = new int[na]; var ad = new int[na];
+            for (int j = 0; j < na; j++) { ad[j] = Math.Max(1, (int)(adBase[j] * k)); ab[j] = new float[ad[j]]; }
+            float fb = 0.70f + 0.16f * space, damp = 0.45f + 0.15f * space;   // longer tails get duller, as in air
+            float wet = 0.5f * space, dry = 1f - 0.4f * space;
+            int pre = (int)(0.015f * sr); var pb = new float[pre + 1]; int pi = 0;
+            float inG = 0.12f;
             for (int i = 0; i < y.Length; i++)
             {
-                float x = pb[pi]; pb[pi] = y[i]; pi = (pi + 1) % pb.Length;
+                float x = pb[pi] * inG; pb[pi] = y[i]; pi = (pi + 1) % pb.Length;
                 float acc = 0f;
-                for (int j = 0; j < 4; j++)
+                for (int j = 0; j < nc; j++)
                 {
                     float o = cb[j][ci[j]];
                     cl[j] = o * (1f - damp) + cl[j] * damp;
-                    cb[j][ci[j]] = x * 0.25f + cl[j] * fb;
-                    ci[j] = (ci[j] + 1) % cd[j];
+                    cb[j][ci[j]] = x + cl[j] * fb;
+                    if (++ci[j] >= cd[j]) ci[j] = 0;
                     acc += o;
                 }
-                for (int j = 0; j < 2; j++)
+                for (int j = 0; j < na; j++)
                 {
                     float bo = ab[j][ai[j]];
-                    float o = -acc * 0.5f + bo;
+                    float o = -acc + bo;
                     ab[j][ai[j]] = acc + bo * 0.5f;
-                    ai[j] = (ai[j] + 1) % ad[j];
+                    if (++ai[j] >= ad[j]) ai[j] = 0;
                     acc = o;
                 }
                 y[i] = y[i] * dry + acc * wet;

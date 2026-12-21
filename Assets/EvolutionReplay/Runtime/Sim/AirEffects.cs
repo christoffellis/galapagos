@@ -83,6 +83,27 @@ namespace EvolutionReplay.Sim
             return f > fe ? math.min(0.4, 3.0 * (f - fe)) : 0.0;
         }
 
+        // ------------------------------------------------------------ water: the rain map (SimRun.Rain)
+        /// <summary>Rainfall multiplier from warmth: warmer air holds more water (Clausius-Clapeyron, ~7%/K), but rainfall
+        /// is held back by the energy to lift it: ~2.5% more per K globally (Held &amp; Soden 2006; IPCC AR6 1-3%/K). A cold
+        /// world is drier. Clamped 0.4..1.8; exactly 1 at Earth's.</summary>
+        public static double RainScale(in Atmosphere a) => math.clamp(1.0 + 0.025 * GreenhouseK(a), 0.4, 1.8);
+
+        /// <summary>How far (degrees of latitude) the dry subtropical belts and the wet mid-latitudes move poleward as the
+        /// Hadley cells widen in a warmer climate: ~0.3 degrees per K (Lu et al. 2007; observed widening faster), and back
+        /// toward the equator when colder. Clamped -8..10; exactly 0 at Earth's.</summary>
+        public static double BeltShift(in Atmosphere a) => math.clamp(0.3 * GreenhouseK(a), -8.0, 10.0);
+
+        /// <summary>Plants' water-use efficiency from CO2: with more CO2 their pores open less for the carbon they fix, so they
+        /// lose less water and dry country greens (FACE experiments; Keenan et al. 2013; Donohue et al. 2013): ~+35% per
+        /// doubling, less below today's. Scales how wet the ground is to a plant (SimRun.Rain PlantWet). Clamped 0.6..1.8;
+        /// exactly 1 at Earth's.</summary>
+        public static double WaterUse(in Atmosphere a)
+        {
+            double c = math.max(10.0, a.co2 * 1e6), c0 = Atmosphere.Earth.co2 * 1e6;
+            return math.clamp(1.0 + 0.35 * math.log2(c / c0), 0.6, 1.8);
+        }
+
         // ------------------------------------------------------------ CO2: plants
         /// <summary>Plant growth multiplier from CO2 (C3 photosynthesis): a saturating response above the compensation
         /// point (~50 ppm, below which plants lose more than they fix), half-saturation 300 ppm above it, relative to

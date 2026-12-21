@@ -13,13 +13,15 @@ namespace EvolutionReplay
                          C_SETUP = 13, C_LOOP = 14, C_EFFECTS = 15, C_SUBMIT = 16,
                          H_CANOPY = 17, H_COLONIES = 18, H_PADS = 19, L_TICKS = 20, L_PULL = 21, L_ANALYSE = 22, P_LTREE = 23,
                          W_SHORE = 24, W_TMESH = 25, W_LEVEL = 26, W_BAKE = 27, W_WMESH = 28, W_RMESH = 29, PAD_LEVEL = 30, PAD_BAKE = 31,
-                         G_TILES = 32, G_BUILD = 33, G_PICKUPS = 34, G_DRAW = 35, N = 36;
+                         G_TILES = 32, G_BUILD = 33, G_PICKUPS = 34, G_DRAW = 35,
+                         K_RIG = 36, K_GLOBALS = 37, K_CULL = 38, K_FOLLOW = 39, P_SUBMIT = 40, N = 41;
         public static readonly string[] names = { "sample", "morphs", "camera", "world.water", "plants", "home", "groundCover", "nests+fire",
                                                   "ambient+sound", "light+sky", "colours", "creatures", "events",
                                                   "  c.setup", "  c.animalLoop", "  c.dying+fx+glow", "  c.submit",
                                                   "  h.canopy", "  h.colonies", "  h.pads(ground relevel)", "  l.ticks", "  l.pullLive", "  l.analyseStart", "  p.lTrees",
                                                   "  w.shoreTex", "  w.terrainMesh", "  w.relevel", "  w.bakeNormals", "  w.waterMesh", "  w.riverMesh", "  pad.level", "  pad.bake",
-                                                  "  g.tiles", "  g.build", "  g.pickups", "  g.draw" };
+                                                  "  g.tiles", "  g.build", "  g.pickups", "  g.draw",
+                                                  "  k.rig", "  k.globals", "  k.cull+brg", "  k.follow", "  p.submit" };
         public static readonly long[] t = new long[N];
         /// <summary>Managed heap growth in each section (bytes; a collection inside a section counts as nothing).</summary>
         public static readonly long[] alloc = new long[N];

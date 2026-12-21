@@ -138,7 +138,8 @@ namespace EvolutionReplay
                 b.terrain = TerrainArraysP(b.grid, b.still, b.rivers);
                 PackTerrain(b.terrain, out b.tv0, out b.tv1);
                 b.smooth = SmoothPixelsP(b.terrain);
-                b.water = WaterArraysP(b.sd, b.surf, b.still, b.rivers, b.grid);
+                if (LevelOn) { if (liveWater == null) b.level = LvFromFrames(b.still, b.surf, b.sd); }    // (live: the sim's own, TakeLiveWater)
+                else b.water = WaterArraysP(b.sd, b.surf, b.still, b.rivers, b.grid);
                 b.riverArrays = b.rivers != null ? RiverArraysP(b.rivers, b.still, b.grid) : null;
             }
             else
@@ -163,7 +164,13 @@ namespace EvolutionReplay
             terrainMesh = new Mesh { name = "Evo Terrain (low poly)", indexFormat = IndexFormat.UInt32 };
             waterMesh = new Mesh { name = "Evo Water", indexFormat = IndexFormat.UInt32 };
             if (Planet) ApplyTerrainP(r); else r.terrain.Apply(terrainMesh, true);
-            r.water.Apply(waterMesh, false);
+            r.water?.Apply(waterMesh, false);
+            if (LevelOn)
+            {
+                if (liveWater != null && liveWater.stand != null) LvInitLive(r.still);
+                else LvApply(r.level, r.still);
+            }
+            else LvOff();
             if (builtRivers != null)
             {
                 riverMesh = new Mesh { name = "Evo Rivers", indexFormat = IndexFormat.UInt32 };
@@ -181,7 +188,7 @@ namespace EvolutionReplay
                 // one planet at the origin (no tiling: it doesn't wrap, it's round)
                 AddRenderer("Terrain", terrainMesh, ground, Vector3.zero, true);
                 AddRenderer("Scenery", decor, plantMat, Vector3.zero, true);
-                AddRenderer("Water", waterMesh, water, Vector3.zero, false);
+                AddRenderer("Water", lvMesh != null && LevelOn ? lvMesh : waterMesh, water, Vector3.zero, false);
                 if (riverMesh != null) AddRenderer("Rivers", riverMesh, river, Vector3.zero, false);
                 foreach (var mr in root.GetComponentsInChildren<MeshFilter>()) mr.sharedMesh.bounds = new Bounds(Vector3.zero, Vector3.one * (BaseR * 2.2f));
             }
@@ -211,9 +218,12 @@ namespace EvolutionReplay
             public RiverIndex rivers;
             public MeshArrays terrain, water, riverArrays;
             public TerrainV0[] tv0; public TerrainV1[] tv1;       // planet: the terrain packed for the mesh (EvoWorld.Pads)
+            public LevelField level;                              // planet, level water, recorded runs: the water's level (EvoWorld.Level)
             public SmoothPixels smooth;                           // planet: the ground's spline textures (EvoWorld.Smooth)
         }
         System.Threading.Tasks.Task<WaterBuild> pending;
+        /// <summary>A rebuild of the ground and water is being worked out (the swap follows when it's done).</summary>
+        public bool WaterPending => pending != null || (data.waterVersion != builtVersion);
 
         /// <summary>Keep the banks in step with the replay: when the streams' epoch changes, rebuild the ground
         /// and water surface on a worker thread and swap them in when ready (wait = finish it now).</summary>
@@ -232,7 +242,8 @@ namespace EvolutionReplay
                 EvoFrameProf.Lap(EvoFrameProf.W_SHORE, ref wp);
                 if (Planet) ApplyTerrainP(r); else r.terrain.Apply(terrainMesh, true);
                 wp = EvoFrameProf.Now;
-                r.water.Apply(waterMesh, false);
+                if (LevelOn) { if (liveWater != null) LvReconcileShore(r.still); else LvApply(r.level, r.still); }
+                else r.water?.Apply(waterMesh, false);
                 EvoFrameProf.Lap(EvoFrameProf.W_WMESH, ref wp);
                 if (riverMesh != null && r.riverArrays != null) r.riverArrays.Apply(riverMesh, true);
                 EvoFrameProf.Lap(EvoFrameProf.W_RMESH, ref wp);
@@ -417,7 +428,7 @@ namespace EvolutionReplay
         public Spot SpotAt(Vector3 pU)
         {
             float t = HeightP(pU);
-            bool wet = data.WaterSdP(builtSd, pU) > 0f;
+            bool wet = WetP(pU);
             float s = wet ? SurfP(pU) : t;
             return new Spot { origin = Vector3.zero, up = pU.normalized, q = EvoPlanet.FrameRotation(pU), baseR = BaseR,
                               terrain = t, surf = s, wet = wet, ground = wet ? Mathf.Max(t, s - 0.45f) : t };
@@ -426,13 +437,27 @@ namespace EvolutionReplay
         float[] builtSurf;                       // planet: water surface heights the current terrain was built from
 
         /// <summary>Planet: the water surface height at a point (lakes and rivers each have their own level).</summary>
-        public float SurfP(Vector3 pU) => builtSurf == null ? WaterLevel : EvoPlanet.Sample(builtSurf, EvoPlanet.ToSim(pU), data.waterNW);
+        public float SurfP(Vector3 pU)
+        {
+            float st = StandAt(pU);                 // level water: the standing water as it is now (it follows the sim between rebuilds)
+            if (!float.IsNaN(st)) return st;
+            return builtSurf == null ? WaterLevel : EvoPlanet.Sample(builtSurf, EvoPlanet.ToSim(pU), data.waterNW);
+        }
 
         /// <summary>Planet: the height a creature stands at, and whether that's in water.</summary>
         public float WaterOrGroundP(Vector3 pU)
         {
             float t = HeightP(pU);
-            return data.WaterSdP(builtSd, pU) > 0f ? Mathf.Max(t, SurfP(pU)) : t;
+            return WetP(pU) ? Mathf.Max(t, SurfP(pU)) : t;
+        }
+
+        /// <summary>Planet: is there water at a point: standing water as it is now (level water, live), or a river, or
+        /// (without level water) any water in the map the ground was built from.</summary>
+        public bool WetP(Vector3 pU)
+        {
+            if (lvStand == null) return data.WaterSdP(builtSd, pU) > 0f;
+            if (!float.IsNaN(StandAt(pU))) return true;
+            return builtStill != null && data.WaterSdP(builtStill, pU) <= 0f && data.WaterSdP(builtSd, pU) > 0f;   // a river
         }
 
         // ------------------------------------------------------------ 3D noise for hills (no wrapping needed on a sphere)
@@ -488,6 +513,23 @@ namespace EvolutionReplay
             // the sim's own land: ranges, valleys and basins. Under water, the bed sits below that water's own
             // surface (deeper further from shore), so lakes and rivers each lie at their real height.
             float e = data.ElevationAt(p);
+            // level water: the ground is the sim's land as it is (a little texture), not shaped round the
+            // water: the water's surface comes down to meet it (EvoWorld.Level), so a change to the water needs no rebuild
+            // (the texture only lifts dry land and only sinks a bed: dry ground drawn under its sim height let the flat
+            // water spread over the beach)
+            if (LevelWater && surf != null)
+            {
+                float t = LandNoise3(p * 2.3f) - 0.93f;
+                float hl = e + Mathf.Lerp(Mathf.Max(0f, t), Mathf.Min(0f, t), Mathf.SmoothStep(0f, 1f, (d + 1f) * 0.5f)) * 0.35f;
+                // under standing water the bed drops to 0.45 under it within a metre or so of the shore: a bed a hair
+                // under a flat surface pokes through it in the grid's facets (bright straight-edged bits of foam)
+                if (d > 0f)
+                {
+                    float sl = EvoPlanet.Sample(surf, EvoPlanet.ToSim(p), data.waterNW);
+                    hl = Mathf.Min(hl, sl - 0.45f * Mathf.SmoothStep(0f, 1f, d / 1.2f));
+                }
+                return hl;
+            }
             float s = surf != null ? EvoPlanet.Sample(surf, EvoPlanet.ToSim(p), data.waterNW) : 0f;   // the nearest water's level
             if (d > 0 && surf != null)
                 // (at least 0.45 under: at 0.25 the wave troughs, 0.14, and the wash at the shore bared shallow beds in
@@ -507,14 +549,12 @@ namespace EvolutionReplay
         float[] BuildGridP(float[] sd, float[] surf, float[] still, RiverIndex rivers)
         {
             var g = new float[6 * PS * PS];
-            var rng = new System.Random(1234);
-            for (int f = 0; f < 6; f++)
-                for (int i = 0; i < PS; i++)
-                    for (int j = 0; j < PS; j++)
-                    {
-                        g[(f * PS + i) * PS + j] = CornerHeight(CornerDir(f, i, j), sd, surf, still, rivers);
-                        rng.Next();
-                    }
+            // the faces side by side (each corner's height depends on nothing but its own position and the maps)
+            System.Threading.Tasks.Parallel.For(0, 6 * PS, fi =>
+            {
+                int f = fi / PS, i = fi % PS;
+                for (int j = 0; j < PS; j++) g[(f * PS + i) * PS + j] = CornerHeight(CornerDir(f, i, j), sd, surf, still, rivers);
+            });
             return g;
         }
 
@@ -946,6 +986,23 @@ namespace EvolutionReplay
         }
 
         // ------------------------------------------------------------ plants
+        /// <summary>A MeshBuilder's result as arrays (MeshBuilder.Snapshot), built on a worker thread.</summary>
+        public sealed class BuiltArrays
+        {
+            public Vector3[] v, n; public Color32[] c; public int[] t; public Vector4[] uv, uv1, uv2;
+            public bool Empty => v.Length == 0;
+            public Mesh ToMesh(string name)
+            {
+                var m = new Mesh { name = name, indexFormat = IndexFormat.UInt32 };
+                m.SetVertices(v); m.SetNormals(n); m.SetColors(c);
+                if (uv != null) m.SetUVs(0, uv);
+                if (uv1 != null) m.SetUVs(1, uv1);
+                if (uv2 != null) m.SetUVs(2, uv2);
+                m.SetTriangles(t, 0); m.RecalculateBounds();
+                return m;
+            }
+        }
+
         public sealed class MeshBuilder
         {
             public readonly List<Vector3> v = new List<Vector3>();
@@ -1163,6 +1220,17 @@ namespace EvolutionReplay
 
             /// <summary>Mark the vertices added since index `from` with foliage data (a crown's core: x 0.3).</summary>
             public void MarkUV(int from, Vector4 d) { PadUV(); for (int i = from; i < uv.Count; i++) uv[i] = d; }
+
+            /// <summary>The geometry as plain arrays (any thread), to be made a Mesh on the main thread (BuiltArrays.ToMesh):
+            /// the same mesh ToMesh makes.</summary>
+            public BuiltArrays Snapshot()
+            {
+                var a = new BuiltArrays { v = v.ToArray(), n = n.ToArray(), c = c.ToArray(), t = t.ToArray() };
+                if (uv != null) { PadUV(); a.uv = uv.ToArray(); }
+                if (uv1 != null) { PadUV1(v.Count); a.uv1 = uv1.ToArray(); }
+                if (uv2 != null) { PadUV2(v.Count); a.uv2 = uv2.ToArray(); }
+                return a;
+            }
 
             public Mesh ToMesh(string name)
             {

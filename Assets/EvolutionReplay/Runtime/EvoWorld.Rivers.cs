@@ -310,6 +310,7 @@ namespace EvolutionReplay
                 { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, name = "Evo Shore SD" };
             for (int f = 0; f < 6; f++) shoreTex.SetPixelData(all, 0, f, f * N * N * 4);
             shoreTex.Apply(false, false);
+            shorePx = all;                  // (level water, live: patched in place where water comes or goes)
             Shader.SetGlobalTexture(ShoreTexId, shoreTex);
             Shader.SetGlobalFloat(ShoreOnId, 1f);
             Shader.SetGlobalFloat("_EvoShoreN", N);

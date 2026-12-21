@@ -62,6 +62,10 @@ namespace EvolutionReplay.Sim
         /// which volcanoes are erupting (bit v). Main thread, between ticks.</summary>
         public int[] FireCells = new int[0];
         public int FireN, FireErupting;
+        /// <summary>The tick FireCells was published at; the fire moves on every FireStep ticks (the viewer eases its
+        /// flames from one step to the next over that time).</summary>
+        public long FireAt;
+        public const int FireStep = FIRE_STEP;
         /// <summary>The volcanoes' craters (water-grid cells), in the order fire.bin lists them.</summary>
         public int[] VolcanoVents { get; private set; } = new int[0];
 
@@ -109,10 +113,10 @@ namespace EvolutionReplay.Sim
             {
                 double t = cellTemp[c];
                 if (wsd[c] > -0.5 || t < 0.18) { fuel0[c] = 0f; continue; }
-                double dry = Math.Min(1.0, Math.Max(0.0, (-fresh[c] - 20.0) / 40.0));
+                double dry = Dry(c);
                 double warm = Math.Min(1.0, (t - 0.18) / 0.25); warm = warm * warm * (3 - 2 * warm);
                 double f = warm * (0.5 + 0.35 * dry);
-                if (t > 0.85 && dry > 0.85) f *= 0.5;
+                if (RainOn ? dry > 0.8 : t > 0.85 && dry > 0.85) f *= 0.5;      // desert: sparse scrub (with the rain map, however warm)
                 fuel0[c] = (float)f;
             }
         }
@@ -130,7 +134,7 @@ namespace EvolutionReplay.Sim
         double RainAt(int c)
         {
             SimPlanet.Weather(k.clim, water.C[c * 3], water.C[c * 3 + 1], water.C[c * 3 + 2], tick, out _, out double rain);
-            return rain;
+            return RainOn ? Math.Min(1.0, Math.Max(0.0, rain + rainMean[c] - 0.5)) : rain;   // the weather's swing round this place's own
         }
 
         /// <summary>Which cell each land plant stands in, and how many stand in each (once a plant tick, while fire needs it).</summary>
@@ -579,7 +583,7 @@ namespace EvolutionReplay.Sim
             if (FireCells.Length < burning.Count) FireCells = new int[Math.Max(64, burning.Count * 2)];
             int n = 0;
             foreach (int c in burning) if (fireLv[c] != 0) FireCells[n++] = c << 2 | fireLv[c];
-            FireN = n; FireErupting = EruptMask();
+            FireN = n; FireErupting = EruptMask(); FireAt = tick;
         }
 
         /// <summary>fire.bin, after its header (int32 magic, version 1, NW, frame step, volcano count, their crater cells):

@@ -119,7 +119,7 @@ namespace EvolutionReplay.Sim
             if (SimProf.on)
             {   // the same chain, completed stage by stage so each can be timed
                 long t0 = SimProf.Now;
-                new PlantsJob { s = s }.Schedule(SimKernel.NB, 64).Complete(); SimProf.Lap(SimProf.PLANTS, ref t0);
+                new PlantsJob { s = s }.Schedule(s.nb, 64).Complete(); SimProf.Lap(SimProf.PLANTS, ref t0);
                 new GridsPrepJob { s = s }.Schedule(GRID_N, 64).Complete();
                 new GridsLinkJob { s = s }.Schedule().Complete(); SimProf.Lap(SimProf.GRIDS, ref t0);
                 new SenseJob { s = s }.Schedule(SimKernel.MAXN, 16).Complete(); SimProf.Lap(SimProf.SENSE, ref t0);
@@ -128,7 +128,7 @@ namespace EvolutionReplay.Sim
                 SimProf.Lap(SimProf.INTERACT, ref t0);
                 return default;
             }
-            var h = new PlantsJob { s = s }.Schedule(SimKernel.NB, 64);
+            var h = new PlantsJob { s = s }.Schedule(s.nb, 64);
             h = new GridsPrepJob { s = s }.Schedule(GRID_N, 64, h);
             h = new GridsLinkJob { s = s }.Schedule(h);
             h = new SenseJob { s = s }.Schedule(SimKernel.MAXN, 16, h);

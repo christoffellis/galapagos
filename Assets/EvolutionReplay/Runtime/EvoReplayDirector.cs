@@ -37,6 +37,10 @@ namespace EvolutionReplay
         public double liveN2 = 0.78, liveO2 = 0.21, liveCO2 = 4.2e-4, liveCH4 = 1.9e-6;
         [Tooltip("Live: how strongly the light favours the best leaf colour: a plant at the worst hue grows this much slower (0 = leaf colour neutral).")]
         [Range(0f, 1f)] public float liveLeafLight = 0.3f;
+        [Tooltip("Live: plant cover (the main menu's slider): the planet's plant slots as a share of 4,800. The climate decides where they grow (rain map): the wet tropics fill first, savannah and desert stay open.")]
+        [Range(0.5f, 4f)] public float livePlantCover = 2f;
+        [Tooltip("Live: the climate's lasting rainfall (SimRun.Rain): rainforest in the wet tropics, savannah and desert in the dry belts and rain shadows. Off = the old even climate.")]
+        public bool liveRainMap = true;
         [Tooltip("The live sim's working folder (empty: EvoRuns next to Assets in the editor, persistentDataPath/EvoRuns in a build). Live runs are not saved for replay: the bulky files are deleted when play stops; census.csv and events.log are kept.")]
         public string liveRunsFolder = "";
         [Tooltip("How often the species are re-analysed (ticks of sim time).")]
@@ -45,7 +49,14 @@ namespace EvolutionReplay
         [Range(2f, 40f)] public float liveBudgetMs = 14f;
         [Tooltip("Live play: start the next sim tick at the end of a frame so its jobs (sensing: most of a tick) run while the frame is drawn")]
         public bool overlapTicks = true;
-        bool owedOnTicked;      // a tick started for an animal taken over: EvoPossession.OnTicked once it's finished
+        /// <summary>With overlapTicks: whole ticks (jobs and serial part) run on the sim's own thread while the frame is
+        /// drawn (LiveSimWorker); off: only the jobs of one tick overlap and its serial part runs here.</summary>
+        public bool simThread = true;
+        LiveSimWorker simWorker;
+        /// <summary>Profiling A/B: as simThread off, for every director.</summary>
+        public static bool noSimThread;
+        bool owedOnTicked;
+        EvoBRG brg;             // the creature, plant and ground cover draws (one BatchRendererGroup)      // a tick started for an animal taken over: EvoPossession.OnTicked once it's finished
         [Tooltip("Live: stop drawing and run the sim as fast as it can (N toggles it while playing). Switching back picks up the view at the newest tick.")]
         public bool noGraphics = false;
         [Tooltip("No graphics: the longest the sim runs in one frame. Frames are kept as short as they can be while the frame's own cost (the card, the editor) stays near 5% of the time, so the card redraws often; never longer than this.")]
@@ -268,6 +279,8 @@ namespace EvolutionReplay
             yield return null;
             EvoPlants.LeafCentre = data.planet != null ? data.planet.leafCentre : 0.31f;   // leaves drawn round the hue this world's light favours (live or replay)
             Shader.SetGlobalFloat("_EvoLeafShift", EvoPlants.LeafCentre - 0.31f);          // and moss turns the way the plants do (EvoStyle.hlsl EvoLeafHue)
+            EvoWorld.liveWater = liveRun?.water;                        // live: the water drawn from the sim's own standing water
+            EvoArid.Init(data);                                         // the dry country, from the run's rain map (if it has one)
             world = new EvoWorld(data, 1234);
             if (data.IsPlanet) { groundMat.EnableKeyword("_EVO_SNOW"); plantMat.EnableKeyword("_EVO_SNOW"); grassMat?.EnableKeyword("_EVO_SNOW"); }
             groundMat.EnableKeyword("_EVO_GROUND");                       // bumpy, mottled ground up close
@@ -346,8 +359,10 @@ namespace EvolutionReplay
 
         void OnDestroy()
         {
+            try { simWorker?.Dispose(); simWorker = null; } catch (System.Exception e) { Debug.LogException(e); }
             try { online?.Dispose(); } catch (System.Exception e) { Debug.LogException(e); }
             try { DisposeTerra(); } catch (System.Exception e) { Debug.LogException(e); }
+            try { brg?.Dispose(); brg = null; } catch (System.Exception e) { Debug.LogException(e); }
             try { world?.plants?.DisposePool(); soundscape?.Dispose(); soundscape = null; weather?.Dispose(); weather = null; creatures?.Dispose(); tilt?.Dispose(); paper?.Dispose(); proto?.Dispose(); proto = null; }
             catch (System.Exception e) { Debug.LogException(e); }
             finally
@@ -360,7 +375,7 @@ namespace EvolutionReplay
                     try { liveRefresh?.Wait(); } catch { }
                     try { liveRun.Finish(); }
                     catch (System.Exception e) { Debug.LogException(e); }
-                    finally { liveRun.Dispose(); liveRun = null; }
+                    finally { liveRun.Dispose(); liveRun = null; EvoWorld.liveWater = null; }
                     CleanLiveFolder(runFolder);
                 }
             }
@@ -400,7 +415,8 @@ namespace EvolutionReplay
             string dir = System.IO.Path.Combine(root, $"live_seed{liveSeed}_{System.DateTime.Now:yyyyMMdd_HHmmss}");
             var cfg = new SimConfig { seed = liveSeed, ticks = liveTicks, parallel = !liveSerial, predators = livePredators, outDir = dir, live = true,
                                       rampTicks = liveRampTicks, toxins = livePlantPoison,
-                                      star = liveStar, n2 = liveN2, o2 = liveO2, co2 = liveCO2, ch4 = liveCH4, leafLight = liveLeafLight };
+                                      star = liveStar, n2 = liveN2, o2 = liveO2, co2 = liveCO2, ch4 = liveCH4, leafLight = liveLeafLight,
+                                      plantCover = livePlantCover, rainMap = liveRainMap };
             cfg.scavengers = liveScavengers;
             cfg.custom = StartFounder();                  // the menu's starting species, in place of one founding pocket
             if (liveTwoKinds) cfg.swimmers = 0;
@@ -673,28 +689,38 @@ namespace EvolutionReplay
         /// <summary>Finish a tick started at the end of the last frame (LateUpdate) before anything reads the sim.</summary>
         void SettleLive()
         {
+            simWorker?.Settle();
             if (liveRun == null || !liveRun.InFlight) return;
             liveRun.EndTick();
             if (owedOnTicked) { owedOnTicked = false; possess.OnTicked(liveRun); }
         }
 
-        /// <summary>Start the tick the next frame will need, so its jobs run while this frame is drawn. Taken over: only the
-        /// tick the playhead reaches next frame (no extra input lag); watching: within the usual lead.</summary>
-        void LateUpdate()
+        void LateUpdate() => ReleaseLive(Time.deltaTime, 0);
+
+        /// <summary>Start the ticks the next frame will need, to run while this frame is drawn. Taken over: up to the tick
+        /// the playhead reaches next frame (no extra input lag); watching: within the usual lead. On the sim's thread
+        /// (simThread) they run whole until SettleLive takes the sim back; the old way only one tick's jobs overlap.</summary>
+        void ReleaseLive(float dt, int site)
         {
             if (!overlapTicks || data == null || !ready || liveRun == null || liveRun.Done || liveRun.InFlight || NoGraphicsNow || !playing) return;
-            float dt = Time.deltaTime;
+            if (simWorker != null && simWorker.Busy) return;
+            long target; bool ctl = liveView;
             if (liveView)
             {
                 if (!possess.Active || journalOpen || creatorOpen) return;
                 float next = tick + CtlSpeeds[Mathf.Clamp(controlSpeedIndex, 0, CtlSpeeds.Length - 1)] * dt;
-                if (liveRun.tick < (long)Mathf.Floor(next) + 1) { possess.BeforeTick(liveRun); liveRun.BeginTick(); owedOnTicked = true; }
+                target = (long)Mathf.Floor(next) + 1;
             }
             else if (!story.active)
             {
                 float next = tick + Speeds[speedIndex] * dt, lead = Mathf.Max(3 * data.every, Speeds[speedIndex]);
-                if (liveRun.tick < next + lead) liveRun.BeginTick();
+                target = (long)Mathf.Ceil(next + lead);
             }
+            else return;
+            if (liveRun.tick >= target) return;
+            if (simThread && !noSimThread) { (simWorker ??= new LiveSimWorker()).Release(liveRun, ctl ? possess : null, target, 250.0, site); return; }
+            if (ctl) { possess.BeforeTick(liveRun); liveRun.BeginTick(); owedOnTicked = true; }
+            else liveRun.BeginTick();
         }
 
         static bool SkipPressed()
@@ -712,9 +738,9 @@ namespace EvolutionReplay
 
         void Update()
         {
+            SettleLive();                               // the sim is this thread's again (its thread ran on while the last frame was drawn)
             EvoDisplay.Tick();                          // F11: fullscreen / window
             online?.Tick();                             // the library's creature pictures (drawn into textures, so not in OnGUI)
-            SettleLive();
             if (proto != null)
             {
                 if (loading || revealStart >= 0f) { ProtoLayout(out _, out _, out float pr); proto.Tick(forming?.sketch, pr * 1.25f); }
@@ -722,7 +748,11 @@ namespace EvolutionReplay
             }
             if (logMemory && Time.realtimeSinceStartup >= nextMemLog) { nextMemLog = Time.realtimeSinceStartup + 60f; LogMemory(); }
             if (data == null || !ready) return;
-            if (liveRun != null && !liveRun.InFlight) liveRun.TerraFrame();      // the water after the world tools reshaped the land
+            if (liveRun != null && !liveRun.InFlight)
+            {
+                liveRun.TerraFrame();                   // the water after the world tools reshaped the land (holes filling)
+                world.TakeLiveWater(liveRun.water);     // and the water's surface after it, at once
+            }
             var kb = Keyboard.current;
             bool ctl = possess.Active;
             rig.toolMouse = false;                      // (the world tools take the left button again below, while one is in use)
@@ -864,7 +894,9 @@ namespace EvolutionReplay
             }
             afterSample?.Invoke(animals);
             EvoFrameProf.Lap(EvoFrameProf.MORPHS, ref fp);
+            long kp = fp;
             rig.Update(dt, animals, creatures, blockMouse);
+            EvoFrameProf.Lap(EvoFrameProf.K_RIG, ref kp);
             if (rig.clicked.HasValue)
             {   // taken over: a click on the ground is somewhere to go
                 if (liveView && possess.Active && !possess.choosing && !creatorOpen && !journalOpen) possess.MoveTo(rig.clicked.Value, rig.clickRun);
@@ -874,11 +906,18 @@ namespace EvolutionReplay
             // a planet run is really round: no fake globe bend; its climate drives snow, clouds and ice
             float bend = globe && !data.IsPlanet ? 1f / (2f * Mathf.Max(50f, globeRadius)) : 0f;
             Shader.SetGlobalFloat(CurveId, bend);
+            // the water's soft waterline reads the scene's depth: only where the pipeline makes one
+            var urp = UnityEngine.Rendering.Universal.UniversalRenderPipeline.asset;
+            Shader.SetGlobalFloat("_EvoWaterSoft", urp != null && urp.supportsCameraDepthTexture ? 1f : 0f);
             if (data.IsPlanet) data.planet.UploadShaderGlobals(tick); else Shader.SetGlobalFloat("_EvoPlanetR", 0f);
             Shader.SetGlobalVector(CurveCenterId, cam.transform.position);
+            EvoFrameProf.Lap(EvoFrameProf.K_GLOBALS, ref kp);
             // what the camera can see this frame: creatures, plants and ground cover skip the rest (EvoCull)
             EvoCull.Begin(cam, lighting?.sun, data.IsPlanet, bend, cam.transform.position);
+            (brg ??= new EvoBRG()).BeginFrame();                // this frame's instanced draws (EvoBRG)
+            EvoFrameProf.Lap(EvoFrameProf.K_CULL, ref kp);
             world.Follow(rig.target);
+            EvoFrameProf.Lap(EvoFrameProf.K_FOLLOW, ref kp);
             EvoFrameProf.Lap(EvoFrameProf.CAMERA, ref fp);
             world.UpdateWater(tick, syncWorld);
             EvoFrameProf.Lap(EvoFrameProf.WATER, ref fp);
@@ -1048,7 +1087,7 @@ namespace EvolutionReplay
         System.Func<int, float> liveFruitFn;
         float LiveFruit(int b)
         {
-            if (liveRun == null || b < 0 || b >= SimKernel.NB) return 0f;
+            if (liveRun == null || b < 0 || b >= liveRun.NB) return 0f;
             return liveRun.k.bfallow[b] != 0 ? -1f : (float)(liveRun.k.berries[b] / SimRun.BERRY_MAX);
         }
 
@@ -1093,6 +1132,7 @@ namespace EvolutionReplay
         /// <summary>Testing (editor menu): the fire + hearth kit for the animal you control.</summary>
         public void TestFireKit()
         {
+            SettleLive();                                // (an editor menu: any time, the sim's thread may be running)
             if (liveRun == null || !possess.Active) { Debug.Log("Test kit: take over an animal in live play first"); return; }
             possess.TestFireKit(liveRun, data);
         }

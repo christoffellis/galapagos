@@ -47,7 +47,8 @@ namespace EvolutionReplay.Editor
 
         /// <summary>Batch mode: render stills of a run without opening the editor UI.
         /// Unity.exe -batchmode -projectPath ... -executeMethod EvolutionReplay.Editor.EvoReplaySetup.RenderPreview
-        ///   -evoRun "D:\...\runs\r3_seed3" -evoOut "D:\...\preview" -evoShots "150120:188:218:14:30:20,..." (tick:x:z:distance:pitch:yaw)</summary>
+        ///   -evoRun "D:\...\runs\r3_seed3" -evoOut "D:\...\preview" -evoShots "150120:188:218:14:30:20,..." (tick:x:z:distance:pitch:yaw;
+        ///   planet runs: p:tick:x:y:z:distance:pitch:yaw, a Unity-space direction to the point looked at)</summary>
         public static void RenderPreview()
         {
             int code = 0;
@@ -61,6 +62,8 @@ namespace EvolutionReplay.Editor
                 d.showUI = false;
                 d.syncWorld = true;
                 d.tiltShift = (Arg("-evoTilt") ?? "1") != "0";
+                EvoPlants.LBuildsPerFrame = 100000;    // stills: every tree in view built before the shot (live play spreads it, 8 a frame)
+                if (Arg("-evoTreeShare") != null) EvoPlants.LTreeShare = float.Parse(Arg("-evoTreeShare"), System.Globalization.CultureInfo.InvariantCulture);   // A/B of tree mesh sharing (0: off)
                 if (!d.Init()) throw new Exception("could not load run " + run);
                 d.creatures.synchronous = true;     // stills: wait for bodies to be built from genes
                 var cam = Camera.main;
@@ -71,10 +74,22 @@ namespace EvolutionReplay.Editor
                 foreach (var shot in shots.Split(','))
                 {
                     var p = shot.Split(':');
-                    d.tick = float.Parse(p[0]);
-                    d.rig.LookAt(float.Parse(p[1]), float.Parse(p[2]), float.Parse(p[3]));
-                    d.rig.pitch = p.Length > 4 ? float.Parse(p[4]) : 24f;
-                    d.rig.yaw = p.Length > 5 ? float.Parse(p[5]) : 30f;
+                    if (p[0] == "p")
+                    {   // planet: p:tick:x:y:z:distance:pitch:yaw (a Unity-space direction to the point on the globe)
+                        var inv = System.Globalization.CultureInfo.InvariantCulture;
+                        d.tick = float.Parse(p[1], inv);
+                        var dir = new Vector3(float.Parse(p[2], inv), float.Parse(p[3], inv), float.Parse(p[4], inv)).normalized;
+                        d.rig.LookAt(dir * d.data.planet.R, float.Parse(p[5], inv));
+                        d.rig.pitch = p.Length > 6 ? float.Parse(p[6], inv) : 24f;
+                        d.rig.yaw = p.Length > 7 ? float.Parse(p[7], inv) : 30f;
+                    }
+                    else
+                    {
+                        d.tick = float.Parse(p[0]);
+                        d.rig.LookAt(float.Parse(p[1]), float.Parse(p[2]), float.Parse(p[3]));
+                        d.rig.pitch = p.Length > 4 ? float.Parse(p[4]) : 24f;
+                        d.rig.yaw = p.Length > 5 ? float.Parse(p[5]) : 30f;
+                    }
                     // a few steps so poses settle (facing, walk cycle) before the still
                     // draws are queued per frame and batch mode never ends the frame, so only draw on the last step
                     for (int i = 0; i < 12; i++) { d.tick += 2; d.Step(1f / 30f, 2f, false, i == 11); }
