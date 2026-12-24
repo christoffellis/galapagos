@@ -15,7 +15,7 @@ namespace EvolutionReplay
     /// Also the player's home (live play), from Resources/EvoModels/EvoHome.glb (object-gen models/evo/home.py), growing
     /// with its stage: a camp is a trampled bed ringed by a few stones; a nesting ground widens the ring; a colony adds a
     /// cairn; a settlement adds standing stones round the ring and a bigger cairn.</summary>
-    public sealed class EvoNests
+    public sealed partial class EvoNests
     {
         readonly ReplayData data;
         readonly EvoWorld world;
@@ -50,6 +50,10 @@ namespace EvolutionReplay
         /// (seconds into the hold, where). Lit or not is EvoFire's.</summary>
         public bool hearthOn; public Vector3 hearthP; public float hearthBuildT = -1f;
         public float hearthGatherT = -1f; public Vector3 hearthGatherP;
+        /// <summary>The player's larder (EvoPossession.Build): built (where, seconds since: its stones drop in), or being
+        /// dug (seconds in, where), and how full its stores are (0..1: the heap of litter covering the food grows).</summary>
+        public bool larderOn; public Vector3 larderP; public float larderBuildT = -1f;
+        public float larderGatherT = -1f; public Vector3 larderGatherP; public float larderFill;
         float lastGatherT = -1f, cancelAt = -100f, cancelT; Vector3 lastGatherP, madeP;
         readonly Lod[] litter = new Lod[4];
         const int Gathered = 9;
@@ -67,6 +71,8 @@ namespace EvolutionReplay
         public float homeMaxDist = 600f;
         // colonies of other kinds (EvoColonies, set by EvoReplayDirector): drawn with the same parts, by their stage
         public List<EvoColonies.Colony> colonies;
+        /// <summary>Neighbouring tribes' camps (EvoTribes, set by the director): drawn like a colony of their size.</summary>
+        public List<(Vector3 p, int stage)> tribeSites;
         readonly Lod homeBed, homeStone, homeStanding, homeCairn;
 
         public EvoNests(ReplayData data, EvoWorld world, Material mat, EvoParts parts)
@@ -127,6 +133,13 @@ namespace EvolutionReplay
             else stageWas = -1;
             if (hearthGatherT >= 0f) DrawHearth(hearthGatherP, hearthGatherT * 0.55f, camPos);           // going up as you hold Q
             else if (hearthOn) DrawHearth(hearthP, hearthBuildT >= 0f ? hearthBuildT + EvoPossession.HomeHoldSecs * 0.55f : 1e3f, camPos);
+            if (larderGatherT >= 0f) DrawLarder(larderGatherP, larderGatherT * 0.55f, camPos, 0f);
+            else if (larderOn) DrawLarder(larderP, larderBuildT >= 0f ? larderBuildT + EvoPossession.HomeHoldSecs * 0.55f : 1e3f, camPos, larderFill);
+            DrawCamp(camPos);
+            if (tribeCamps != null)
+                foreach (var t in tribeCamps) DrawTribeCamp(t, camPos);
+            else if (tribeSites != null)
+                foreach (var (p, st) in tribeSites) DrawSite(p, st, camPos);
             if (colonies != null)
                 foreach (var c in colonies)
                     if (!homeOn || (c.p - homeP).sqrMagnitude > 15f * 15f)     // your own kind nesting at your home: draw it once
@@ -269,6 +282,30 @@ namespace EvolutionReplay
             }
         }
 
+        // ------------------------------------------------------------ the larder (from the home's and nests' parts)
+        /// <summary>The larder at `centre`, `bt` seconds into its making: a dug pit (the home's bed, small) that opens as
+        /// it's dug, a tight ring of small stones dropping in round it, and over the food a heap of leaf litter (the mound
+        /// nest's) that grows with how full the stores are (`fill` 0..1).</summary>
+        void DrawLarder(Vector3 centre, float bt, Vector3 camPos, float fill)
+        {
+            LoadCamp();
+            if (CampReady) { DrawCampLarder(centre, bt, camPos, fill); return; }      // EvoCamp.glb's pit, lid and heap
+            float d2 = (centre - camPos).sqrMagnitude;
+            if (homeBed.near == null || d2 > homeMaxDist * homeMaxDist) return;
+            bool close = d2 < (closeDist + 8f) * (closeDist + 8f);
+            EvoPlanet.Frame(centre, out var east, out var north, out _);
+            AddSitePart(homeBed, close, centre, east, north, 0f, 0f, 65f, 0.6f * Ease(bt / 1.3f));
+            const int Stones = 8;
+            for (int q = 0; q < Stones; q++)
+            {
+                float a = (q + 0.15f * Mathf.Sin(q * 2.9f)) / Stones * Mathf.PI * 2f, r = 1.05f * (0.95f + 0.1f * Mathf.Sin(q * 1.3f));
+                float k = Drop(bt, 0.35f + q * 0.14f, out float rise);
+                AddSitePart(homeStone, close, centre, east, north, Mathf.Cos(a) * r, Mathf.Sin(a) * r, q * 53f, 0.45f * (0.9f + 0.2f * Mathf.Sin(q * 2.2f)) * k, rise);
+            }
+            if (fill > 0.01f && mound.near != null)
+                AddSitePart(mound, close, centre, east, north, 0f, 0f, 30f, Mathf.Lerp(0.7f, 1.5f, Mathf.Clamp01(fill)));
+        }
+
         const float BedGathered = 0.45f;                       // how far the bed is formed when the gathering's done
 
         /// <summary>The gathering, `t` seconds in (all landed past HomeHoldSecs), faded by `fade` (1 full, 0 gone): the bed
@@ -356,6 +393,15 @@ namespace EvolutionReplay
                 eggMeshes[key] = m = (close ? PartMesh(name, c) : null) ?? PartMesh(name + "_Far", c) ?? PartMesh(name, c);
             }
             return m;
+        }
+
+        /// <summary>What an animal carries home in its jaws (meat: a haunch; else fruit in a leaf), drawn at once (EvoCreatures).</summary>
+        public void DrawCarry(bool meat, bool close, in Matrix4x4 w)
+        {
+            LoadCamp();
+            var l = meat ? campCarryMeat : campCarryFruit;
+            var m = l?.Pick(close);
+            if (m != null) Graphics.RenderMesh(rp, m, 0, w);
         }
 
         void Add(Mesh m, in Matrix4x4 x)

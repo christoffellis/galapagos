@@ -757,12 +757,13 @@ namespace EvolutionReplay
             bool ctl = possess.Active;
             rig.toolMouse = false;                      // (the world tools take the left button again below, while one is in use)
             rig.possessed = ctl;                        // set before the keys, so the Esc that lets go doesn't also stop following
+            WallFrame();                                // laying a wall: the camera looks down, the clicks set posts (EvoReplayDirector.Walls)
             OnlineFrame();
             if (kb != null && !(stopFieldFocused && NoGraphicsNow) && !OnlineOpen && !IntroKeys(kb))
             {
                 // taken over, Space bites and the arrows steer (EvoPossession); P pauses; C / V would take the camera away
                 if (!ctl && kb.spaceKey.wasPressedThisFrame) playing = !playing;
-                bool choosing = ctl && possess.choosing;
+                bool choosing = ctl && (possess.choosing || possess.Walling);   // (the wall view has Enter and Esc)
                 bool creatorKey = ctl && !choosing && !(journalOpen && nameEditing) && liveRun != null && CreatorKeys(kb);
                 if (ctl && !choosing && !creatorOpen && !(journalOpen && nameEditing) && kb.pKey.wasPressedThisFrame) playing = !playing;
                 if (ctl)
@@ -942,6 +943,7 @@ namespace EvolutionReplay
             {
                 soundscape ??= new EvoSoundscape();
                 soundscape.volume = ambientVolume;
+                CampSound(soundscape);
                 soundscape.Update(data, world, rig.target, cam.transform.position, tick, dt);
             }
             else if (soundscape != null) { soundscape.Dispose(); soundscape = null; }
@@ -1056,7 +1058,7 @@ namespace EvolutionReplay
             // choosing: the camera goes with the card you're on (a click on a card changes it from OnGUI, after Update)
             if (possess.choosing) rig.followId = possess.FocusId;
             if (liveRun == null || NoGraphicsNow) LetGo("You let go");
-            else if (rig.followId != possess.FocusId || rig.cinematic || story.active) LetGo("You let go");
+            else if ((rig.followId != possess.FocusId && !wallView) || rig.cinematic || story.active) LetGo("You let go");   // (the wall view frees the camera)
             else if (tick < liveRun.tick - 4 * data.every) LetGo("You let go (went back in time)");
         }
 
@@ -1326,7 +1328,13 @@ namespace EvolutionReplay
                 world.nests.hearthGatherT = hearthing ? possess.HearthGatherT : -1f; world.nests.hearthGatherP = possess.HearthGatherAt;
                 world.nests.hearthOn = liveRun != null && possess.hearthOn; world.nests.hearthP = possess.hearthAt; world.nests.hearthBuildT = possess.HearthBuildT;
                 world.nests.hearthStage = Mathf.Clamp(stage, 0, 2); world.nests.hearthPop = h != null ? h.living : 6;
-                world.nests.hearthDiet = possess.DietMix(liveRun); }
+                world.nests.hearthDiet = possess.DietMix(liveRun);
+                bool digging = liveView && possess.Active && possess.LarderGatherT >= 0f;
+                world.nests.larderGatherT = digging ? possess.LarderGatherT : -1f; world.nests.larderGatherP = possess.LarderGatherAt;
+                world.nests.larderOn = liveRun != null && possess.larderOn; world.nests.larderP = possess.larderAt; world.nests.larderBuildT = possess.LarderBuildT;
+                world.nests.larderFill = world.nests.larderOn ? LarderFill() : 0f; }
+            CampVisuals(on, pU);
+            TribeVisuals();
             if (world.fire != null) { world.fire.hearthP = possess.hearthAt; world.fire.hearthLit = liveRun != null && possess.hearthOn && possess.hearthLit ? 1f : 0f; }
             // a new home's nesting ground spreads out from the middle (in steps: each rebuilds the floor round it)
             float bt = on ? possess.HomeBuildT : -1f;
@@ -1355,6 +1363,9 @@ namespace EvolutionReplay
                 if (on) pads.Add(new EvoWorld.Pad(pU, (3.6f + 0.7f * Mathf.Clamp(stage, 0, 3)) * Mathf.Max(0.3f, spread), 4f));
                 if (liveRun != null && possess.hearthOn)
                     pads.Add(new EvoWorld.Pad(possess.hearthAt, 1.2f + 0.8f * Mathf.Clamp(stage, 0, 2), 3f));
+                if (liveRun != null && possess.larderOn)
+                    pads.Add(new EvoWorld.Pad(possess.larderAt, 1.4f, 2.5f));
+                CampPads(pads);
                 if (colonies != null)
                     foreach (var c in colonies.colonies)
                         if (!on || (c.p - pU).sqrMagnitude > 15f * 15f)
@@ -1373,20 +1384,25 @@ namespace EvolutionReplay
                 if (on) { cs.Add((pU, (float)SimRun.HOME_CLEAR * Mathf.Max(0.15f, spread))); sig = 1 + stage; }
                 if (on && liveRun != null && possess.hearthOn)     // the hearth's floor too (its seats reach ~1.6 m, the oven ~2.5)
                 { cs.Add((possess.hearthAt, 1.6f + 0.5f * Mathf.Clamp(stage, 0, 2))); sig = sig * 13 + 5 + Mathf.Clamp(stage, 0, 2); }
+                if (on && liveRun != null && possess.larderOn)     // the larder's pit and stones (~1.3 m)
+                { cs.Add((possess.larderAt, 1.5f)); sig = sig * 17 + 3 + Mathf.RoundToInt(possess.larderAt.x + 7f * possess.larderAt.z); }
+                if (on) CampCover(cs, ref sig);
                 if (colonies != null) foreach (var c in colonies.colonies) { cs.Add((c.p, EvoColonies.ClearRadius(c.stage))); sig = sig * 7 + c.stage + 1; }
                 if (cs.Count != before || sig != coverSig) world.cover.Invalidate();
                 coverSig = sig;
             }
             // live play: the sim keeps the colonies' ground clear too (the home's it clears itself: ClearForHome)
-            if (liveRun != null && colonies != null && colonies.version != clearVersion)
+            int campSig = CampClearSig();
+            if (liveRun != null && colonies != null && (colonies.version != clearVersion || campSig != campClearSig))
             {
-                clearVersion = colonies.version;
+                clearVersion = colonies.version; campClearSig = campSig;
                 simClear.Clear();
                 foreach (var c in colonies.colonies)
                 {
                     var s = EvoPlanet.ToSim(c.p);
                     simClear.Add((s.x, s.y, s.z, EvoColonies.ClearRadius(c.stage)));
                 }
+                CampClearings(simClear);
                 liveRun.SetClearings(simClear);
             }
             if (world.cover != null)
@@ -1397,6 +1413,7 @@ namespace EvolutionReplay
                 if (shown != homeStageShown || (on && (pU - homePShown).sqrMagnitude > 1f)) world.cover.Invalidate();
                 else if (on && spread != homeSpreadShown) world.cover.InvalidateNear(pU, 5f + 2f * stage + 2f);
                 homeSpreadShown = spread;
+                CampPaths(on, pU);
             }
             homeStageShown = on ? stage : -2; homePShown = pU;
         }
@@ -1533,7 +1550,7 @@ namespace EvolutionReplay
             ("X", "alarm call: warns your kind nearby"),
             ("B", "fed: breed now  ·  not fed: breeding on its own / by hand  ·  by a willing partner: mate"),
             ("Q", "rally call: your kind follows you for a while"),
-            ("hold Q", "standing still: make a home here (your kind settles round it)"),
+            ("hold Q", "standing still: make a home here (your kind settles round it)  ·  with a home: build (nest, hearth, larder)"),
             ("Tab", "back the next of your young  (your heir if you die near it)"),
             ("hold Tab", "become that young one, once it's grown"),
             ("J", "field journal: the four pillars and what you've done"),
@@ -1631,6 +1648,21 @@ namespace EvolutionReplay
             EvoUI.Round(bar, new Color(1f, 1f, 1f, 0.18f * a), 3f);
             float f = Mathf.Clamp01(denFood / DenFoodFull);
             if (f > 0.005f) EvoUI.Round(new Rect(bar.x, bar.y, bar.width * f, bar.height), new Color(EvoUI.Leaf.r, EvoUI.Leaf.g, EvoUI.Leaf.b, a), 3f);
+        }
+
+        float larderFill, larderFillAt;
+        /// <summary>How full the larder's stores are (0..1 of DenFoodFull), every half second.</summary>
+        float LarderFill()
+        {
+            ref var k = ref liveRun.k;
+            if (!k.larderOn || !k.storeFood.IsCreated) return 0f;
+            if (Time.realtimeSinceStartup < larderFillAt) return larderFill;
+            larderFillAt = Time.realtimeSinceStartup + 0.5f;
+            double sum = 0;
+            for (int q = 0; q < SimKernel.NSTORE; q++)
+                if (k.storeFood[q] > 0.0 && SimPlanet.Dist3(k.storePos[q * 3], k.storePos[q * 3 + 1], k.storePos[q * 3 + 2], k.larderX, k.larderY, k.larderZ) < SimKernel.LARDER_R)
+                    sum += k.storeFood[q];
+            return larderFill = Mathf.Clamp01((float)sum / DenFoodFull);
         }
 
         bool HomeAvailable(out Vector3 pU, out EvoJournal.Home home)
@@ -2027,6 +2059,8 @@ namespace EvolutionReplay
         bool MouseOverUI()
         {
             if (OnlineOpen) return true;                                  // a dialog is up: the world takes no clicks
+            if (liveView && possess.Active && possess.BuildMenuBlocksMouse) return true;   // the build menu takes the clicks
+            if (liveView && possess.Active && PlanUIHasMouse()) return true;                // the nest panel, the wall view's buttons
             if (!showUI || Mouse.current == null || (liveView && possess.Active)) return false;   // the game HUD has nothing to click
             var p = Mouse.current.position.ReadValue();
             var gp = new Vector2(p.x, Screen.height - p.y);
@@ -2120,8 +2154,15 @@ namespace EvolutionReplay
                 if (possess.Read(liveRun, data, hudInfo))
                 {
                     gameHud.Draw(hudInfo);
-                    if (possess.HomeGather01 >= 0f) gameHud.HoldRing(possess.HomeGather01, hudInfo.colour);
+                    if (possess.HomeGather01 >= 0f)
+                        gameHud.HoldRing(possess.HomeGather01, hudInfo.colour,
+                                         possess.BuildingIcon >= 0 && liveRun != null && liveRun.k.homeOn ? EvoPossession.BuildIcons[possess.BuildingIcon] : EvoIcons.Icon.Range);
+                    gameHud.BuildMenu(possess, hudInfo.colour);
+                    WallGUI();
+                    NestGUI();
+                    gameHud.OrderMenu(possess, hudInfo.colour);
                 }
+                TribeGUI();
                 GameStrip();
                 InventorySlot();
                 if (!journalOpen) QuestCard();

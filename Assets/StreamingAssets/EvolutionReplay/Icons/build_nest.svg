@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Build a nest: a lined egg in a lined bowl (round ends and joins), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <g fill="none" stroke="#9e4539" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 12.5 C27 12.5 23.5 19 23.5 24 C23.5 28 26.5 30.5 32 30.5 C37.5 30.5 40.5 28 40.5 24 C40.5 19 37 12.5 32 12.5 Z"/>
+    <path d="M13 37 H51 C49.5 45.5 42 50.5 32 50.5 C22 50.5 14.5 45.5 13 37 Z"/>
+  </g>
+</svg>

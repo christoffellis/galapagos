@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Build an outpost: a second shelter with its own ring (round ends and joins), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <g fill="none" stroke="#a7b05c" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14 44 C20 40 44 40 50 44"/>
+    <path d="M22 44 L32 22 L42 44"/>
+    <path d="M32 22 L32 16"/>
+    <path d="M27 34 L37 34"/>
+  </g>
+</svg>

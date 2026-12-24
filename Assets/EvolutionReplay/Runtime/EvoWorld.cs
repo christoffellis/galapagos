@@ -1011,7 +1011,7 @@ namespace EvolutionReplay
             public readonly List<int> t = new List<int>();
             public float glow;                       // vertex alpha for what is added next: glow (night-only on plants)
             // surface detail for what is added next where a part does not say (TEXCOORD1: kind, grain direction)
-            public const byte SurfaceBark = 1, SurfaceWood = 2, SurfaceRock = 3, SurfaceLitter = 4, SurfaceMoss = 5, SurfaceStraw = 6, SurfaceEarth = 7;
+            public const byte SurfaceBark = 1, SurfaceWood = 2, SurfaceRock = 3, SurfaceLitter = 4, SurfaceMoss = 5, SurfaceStraw = 6, SurfaceEarth = 7, SurfaceDaub = 8, SurfaceThatch = 9, SurfaceLeafThatch = 10;
             public byte surface;
             public List<Vector4> uv1;
             void PadUV1(int to) { uv1 ??= Take(ref spareUv1); while (uv1.Count < to) uv1.Add(Vector4.zero); }
@@ -1054,6 +1054,11 @@ namespace EvolutionReplay
                     int src = i - b0;
                     byte k = own && p.mat[src] != 0 ? p.mat[src] : surface;
                     var a = axes != null ? m.MultiplyVector(axes[src]).normalized : up;
+                    if (k == SurfaceThatch || k == SurfaceLeafThatch)
+                    {   // thatch is laid down the slope: its grain runs from the ridge to the eave, whatever the piece's shape
+                        var nn = n[i]; var d = up - nn * Vector3.Dot(up, nn);
+                        a = d.sqrMagnitude > 1e-4f ? d.normalized : a;
+                    }
                     uv1.Add(k == 0 ? Vector4.zero : new Vector4(k, a.x, a.y, a.z));
                 }
             }
@@ -1218,6 +1223,21 @@ namespace EvolutionReplay
                 }
             }
 
+            /// <summary>One laid leaf card at P on a surface with normal N (EvoVertexLit's laid cards: it lies along the surface,
+            /// pointing down its slope, its tip lifted, a few big leaves): for a leaf-thatched roof. size is its half-width.</summary>
+            public void AddLaidLeaf(Vector3 P, Vector3 N, Color col, float size, float rnd)
+            {
+                PadUV();
+                var cc = col; cc.a = glow;
+                int i0 = v.Count;
+                for (int k = 0; k < 4; k++)
+                {
+                    v.Add(P); n.Add(N); c.Add(cc);
+                    uv.Add(new Vector4(k < 2 ? -1f : 1f, k == 1 || k == 2 ? 1f : -1f, size, 2f + rnd));
+                }
+                t.Add(i0); t.Add(i0 + 1); t.Add(i0 + 2); t.Add(i0); t.Add(i0 + 2); t.Add(i0 + 3);
+            }
+
             /// <summary>Mark the vertices added since index `from` with foliage data (a crown's core: x 0.3).</summary>
             public void MarkUV(int from, Vector4 d) { PadUV(); for (int i = from; i < uv.Count; i++) uv[i] = d; }
 
@@ -1275,6 +1295,8 @@ namespace EvolutionReplay
     /// <summary>Simple procedural shapes (unit size) used to build plants.</summary>
     public sealed class Prim
     {
+        /// <summary>A shallow copy: swap one array (say its tint) without touching the shared part.</summary>
+        public Prim Clone() => (Prim)MemberwiseClone();
         public Vector3[] v, n;
         public int[] t;
         public bool smooth;          // shade softly (shared corners) instead of as flat facets

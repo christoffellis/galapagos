@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Build a workshop: a knapped stone hand axe with its ridge (round ends and joins), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <g fill="none" stroke="#625565" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 10 C41 19 46 30 45 40 C44 48 38 53 32 53 C26 53 20 48 19 40 C18 30 23 19 32 10 Z"/>
+    <path d="M32 22 V43"/>
+  </g>
+</svg>

@@ -209,6 +209,7 @@ namespace EvolutionReplay.Sim
             {
                 if (storeFood[s] > 0.0)
                 {
+                    if (storeMeat[s] != 0) continue;                      // a meat store: not for fruit
                     double d = Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], tx, ty, tz);
                     if (d < bd) { bd = d; best = s; }
                 }
@@ -219,7 +220,7 @@ namespace EvolutionReplay.Sim
             if (q < 0) { carry[i] += amount; return; }
             if (best < 0)
             {
-                storePos[q * 3] = tx; storePos[q * 3 + 1] = ty; storePos[q * 3 + 2] = tz; storeEaten[q] = 0.0;
+                storePos[q * 3] = tx; storePos[q * 3 + 1] = ty; storePos[q * 3 + 2] = tz; storeEaten[q] = 0.0; storeMeat[q] = 0;
                 for (int c = 0; c < 3; c++) storeCol[q * 3 + c] = genes[i * NG + 12 + c];
             }
             storeFood[q] += amount;

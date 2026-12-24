@@ -43,6 +43,9 @@ namespace EvolutionReplay
             "Moss" => EvoWorld.MeshBuilder.SurfaceMoss,
             "Straw" => EvoWorld.MeshBuilder.SurfaceStraw,
             "Earth" => EvoWorld.MeshBuilder.SurfaceEarth,
+            "Mud" or "Daub" => EvoWorld.MeshBuilder.SurfaceDaub,
+            "Thatch" => EvoWorld.MeshBuilder.SurfaceThatch,
+            "Leafthatch" => EvoWorld.MeshBuilder.SurfaceLeafThatch,
             _ => 0,
         };
 

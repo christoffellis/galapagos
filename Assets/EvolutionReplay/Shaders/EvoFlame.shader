@@ -15,6 +15,7 @@ Shader "Evolution/Flame"
         _Soot ("Soot", Range(0, 1)) = 0.55
         _FlameTime ("Time override (tests; 0 = the clock)", Float) = 0
         _Seed ("Phase (per fire, set by EvoFire)", Float) = 0
+        _Tint ("Tint (rgb; a: how much: a torch's coloured flame, EvoFire.Torch)", Vector) = (1, 1, 1, 0)
     }
     SubShader
     {
@@ -37,6 +38,7 @@ Shader "Evolution/Flame"
 
             CBUFFER_START(UnityPerMaterial)
                 float _Bright, _Rise, _Soot, _FlameTime, _Seed;
+                float4 _Tint;
             CBUFFER_END
 
             struct Attributes { float4 positionOS : POSITION; };
@@ -162,6 +164,9 @@ Shader "Evolution/Flame"
                     float glow = exp(-pow(d / 0.012, 2)) * (1 - u) * smoothstep(0.0, 0.1, u);
                     if (along > tin - 0.01 && along < tout + 0.01) col += Blackbody(0.65) * glow * 2.5 * trans;
                 }
+                // a coloured flame (a torch's): its brightness kept, its hue the tint's (the hottest core stays pale)
+                float lum = dot(col, float3(0.3, 0.55, 0.15));
+                col = lerp(col, lerp(lum * _Tint.rgb * 2.2, lum.xxx * 1.4, saturate(lum * 0.9 - 0.6)), _Tint.a);
                 return half4(col * _Bright, saturate(1 - trans));
             }
             ENDHLSL

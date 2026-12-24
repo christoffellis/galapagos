@@ -47,6 +47,11 @@ namespace EvolutionReplay
         /// <summary>Homes and colonies (set by EvoReplayDirector): centre and radius. Nothing grows there (no grass, flowers,
         /// moss, shrubs, mushrooms); what lies on the ground (stones, twigs, bedding, eggshell) stays.</summary>
         public readonly List<(Vector3 p, float r)> sites = new List<(Vector3, float)>();
+        /// <summary>Where the fallen wood (logs, branches, twigs) was cleared away (the player's camp): none grows back there.</summary>
+        public readonly List<(Vector3 p, float r)> woodFree = new List<(Vector3, float)>();
+        readonly List<(Vector3 p, float r2)> woodBare = new List<(Vector3, float)>();
+        bool WoodBare(Vector3 p) { foreach (var c in woodBare) if ((c.p - p).sqrMagnitude < c.r2) return true; return false; }
+        static bool Wood(P p) => p == P.Log || p == P.Branch || p == P.Twigs;
         readonly List<(Vector3 p, float r2)> bare = new List<(Vector3, float)>();
         bool Bare(Vector3 p)
         {
@@ -941,6 +946,8 @@ namespace EvolutionReplay
                 cleared.Add((n.p, cr * cr));
             }
             foreach (var s in sites) if ((s.p - target).sqrMagnitude < r2 + s.r * s.r) bare.Add((s.p, s.r * s.r));
+            woodBare.Clear();
+            foreach (var s in woodFree) if ((s.p - target).sqrMagnitude < (radius + 6f + s.r) * (radius + 6f + s.r)) woodBare.Add((s.p, s.r * s.r));
             for (int b = 0; b < data.bushes.Count; b++)
             {
                 int kind = data.HasPlantGenes ? data.PlantAt(b, tick).kind : (int)data.bushes[b].z;
@@ -1146,6 +1153,7 @@ namespace EvolutionReplay
                     else continue;
                     if (!Has(kind)) continue;                                              // a parts-only kind without its part
                     if (bare.Count > 0 && !Tilts(kind) && Bare(p)) continue;                // a home or colony: nothing grows here
+                    if (woodBare.Count > 0 && Wood(kind) && WoodBare(p)) continue;          // the camp's wood cleared away
                     if (kind == P.Log) size = Mathf.Max(size, 0.8f) * (0.9f + 0.6f * U(h, 13));
                     if (CgGrass(kind))
                     {

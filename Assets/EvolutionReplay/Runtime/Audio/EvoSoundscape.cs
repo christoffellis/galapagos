@@ -16,10 +16,14 @@ namespace EvolutionReplay
     public sealed class EvoSoundscape : IDisposable
     {
         public float volume = 0.7f;
+        /// <summary>Your camp (live play; set by the director each frame): the hearth (lit 0..1), the work places' middle
+        /// (knapping by day), and where your tribe is gathered and how many (the murmur). campOn false: silent.</summary>
+        public bool campOn; public Vector3 fireP, workP, crowdP; public float fireLit; public bool workOn; public int crowd;
 
         const int SR = 44100;
         GameObject root;
-        AudioSource windSrc, nightSrc, daySrc;
+        AudioSource windSrc, nightSrc, daySrc, campSrc;
+        CampAmbience camp;
         WindSynth wind;
         NightChorus nightSynth;
         DayChorus daySynth;
@@ -48,6 +52,8 @@ namespace EvolutionReplay
             windSrc = Live("Wind", wind);
             nightSrc = Live("Night insects", nightSynth);
             daySrc = Live("Day insects", daySynth);
+            camp = new CampAmbience(sr);
+            campSrc = Live("Camp", camp);
             wxA = (float)rng.NextDouble(); wxB = (float)rng.NextDouble();
         }
 
@@ -93,12 +99,27 @@ namespace EvolutionReplay
             nightSynth.gain = vNight * volume;
             daySynth.gain = vDay * volume;
             wind.gain = vWind * volume;
+
+            // the camp: each part by how near the camera's target is, placed left or right of the view
+            var fwd = target - camPos; var up = target.sqrMagnitude > 1e-6f ? target.normalized : Vector3.up;
+            var right = Vector3.Cross(up, fwd); right = right.sqrMagnitude > 1e-8f ? right.normalized : Vector3.right;
+            float Pan(Vector3 p) { var d = p - camPos; return d.sqrMagnitude < 1e-6f ? 0.5f : 0.5f + 0.42f * Vector3.Dot(d.normalized, right); }
+            float near = 1f - Smooth(12f, 70f, camDist);            // (from high up the camp is too far to hear)
+            float tF = 0f, tT = 0f, tM = 0f;
+            if (campOn)
+            {
+                tF = 0.9f * fireLit * (1f - Smooth(2f, 28f, Vector3.Distance(target, fireP))) * near;
+                tT = workOn ? 0.55f * day * (1f - Smooth(4f, 35f, Vector3.Distance(target, workP))) * near : 0f;
+                tM = 0.5f * Mathf.Clamp01(crowd / 8f) * (1f - Smooth(4f, 30f, Vector3.Distance(target, crowdP))) * near;
+                camp.firePan = Pan(fireP); camp.toolPan = Pan(workP); camp.murmurPan = Pan(crowdP);
+            }
+            camp.fire = tF * volume; camp.tools = tT * volume; camp.murmur = tM * volume;
         }
 
         public void Dispose()
         {
             if (!root) return;
-            foreach (var s in new[] { windSrc, nightSrc, daySrc })
+            foreach (var s in new[] { windSrc, nightSrc, daySrc, campSrc })
                 if (s && s.clip) Kill(s.clip);
             Kill(root);
             root = null;

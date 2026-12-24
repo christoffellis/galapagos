@@ -189,6 +189,9 @@ namespace EvolutionReplay
         // live play: the stick or rock the player holds (EvoPossession.held), drawn in its grasping limb (heldChain:
         // the chain slot that grips best, or any arm)
         public int heldId = -1, heldChain = -1; public EvoGroundCover.Item heldItem;
+        /// <summary>Live play: animals carrying food home (SimKernel.carry), by id: true = meat (a haunch in the jaws), false =
+        /// fruit (a bundle). Set by the director; drawn at the mouth while they aren't eating or biting.</summary>
+        public readonly Dictionary<long, bool> carrying = new Dictionary<long, bool>();
         /// <summary>Live play: the player throwing (EvoPossession.ThrowT): who, and seconds into the swing (-1: none).</summary>
         public int throwId = -1; public float throwT = -1f;
         public float heldLit;                  // the held stick burns (0..1 strength; set by the director from EvoPossession)
@@ -1048,6 +1051,20 @@ namespace EvolutionReplay
                         SolveArm(grasping, body, Vector3.Lerp(pose.fruit.p, atMouth, ef.toMouth), ef.hand, pose);
                     }
                     DrawEatenFruit(pose, ef);
+                }
+                else if (carrying.Count > 0 && pose.mouthOk && pose.act == 0 && camD < legHideDistance && world.nests != null && carrying.TryGetValue(a.id, out bool meat))
+                {   // carrying food home: in its jaws, along its head
+                    var dir = pose.mouthW - pose.neckW;
+                    if (dir.sqrMagnitude > 1e-8f)
+                    {
+                        var cUp = pose.mouthW.normalized;
+                        var fwd = dir.normalized;
+                        float sc = Mathf.Clamp(tr.S * 0.9f, 0.35f, 1.6f);
+                        var at = pose.mouthW + fwd * (0.05f * sc) - cUp * (0.04f * sc);
+                        // the haunch held across the jaws (its +X sideways), the bundle hanging under the chin
+                        var cRot = Quaternion.LookRotation(fwd, cUp);      // (the models' +X, along the haunch, lands sideways)
+                        world.nests.DrawCarry(meat, camD < 30f, Matrix4x4.TRS(meat ? at : at - cUp * (0.06f * sc), cRot, Vector3.one * sc));
+                    }
                 }
                 Lp(6, ref lt);
             }

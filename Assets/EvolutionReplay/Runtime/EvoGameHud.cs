@@ -148,7 +148,7 @@ namespace EvolutionReplay
 
         /// <summary>Holding Q to make a home: a ring in the middle of the screen filling clockwise from the top as the
         /// bedding comes in (f 0..1), in your kind's colour, round the home icon on a soft white disc.</summary>
-        public void HoldRing(float f, Color kind)
+        public void HoldRing(float f, Color kind, EvoIcons.Icon icon = EvoIcons.Icon.Range)
         {
             Styles();
             var c = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
@@ -165,8 +165,124 @@ namespace EvolutionReplay
                 GL.PopMatrix();
             }
             float beat = 1f + 0.06f * Mathf.Sin(Time.realtimeSinceStartup * 9f);
-            EvoIcons.Draw(Centred(c, isz * beat * (0.8f + 0.2f * pop)), EvoIcons.Icon.Range, pop);
+            EvoIcons.Draw(Centred(c, isz * beat * (0.8f + 0.2f * pop)), icon, pop);
         }
+
+        // ------------------------------------------------------------ the build menu (hold Q with a home: EvoPossession.Build)
+        GUIStyle menuName, menuWhy, menuKey, menuWhyWrap;
+        float menuOpenAt = -1f; int menuPageShown = -2;
+        readonly float[] menuGrow = new float[EvoPossession.BuildCount];
+
+        /// <summary>The build menu: the options on an arc over the middle of the screen, each its icon on a white disc
+        /// with its name under it and its key (1-3) on a little tab. The one under the pointer swells and gets a ring in
+        /// your kind's colour; one that can't go here is faded, its reason shown in the middle when pointed at. Sets
+        /// p.menuHover from the pointer (the nearest option within reach), and p.menuClick on a click.</summary>
+        public void BuildMenu(EvoPossession p, Color kind)
+        {
+            if (p.menuPage != menuPageShown) { menuPageShown = p.menuPage; if (menuOpenAt >= 0f) menuOpenAt = Time.realtimeSinceStartup - 0.06f; }   // a new page pops in
+            string idle = p.menuPage < 0 ? "Point at a group" : "Point at one, let go of Q";
+            p.menuHover = Radial(p.BuildMenuOpen, ref menuOpenAt, menuGrow, p.menuIcons, p.menuNames, p.menuAbout, p.menuSlotLock, kind,
+                                 null, idle, out bool click, -1, false);
+            if (click) p.menuClick = p.menuHover;
+        }
+
+        float orderOpenAt = -1f;
+        readonly float[] orderGrow = new float[4];
+        /// <summary>The tribe's orders (hold V): the same ring as the build menu, the one in force marked.</summary>
+        public void OrderMenu(EvoPossession p, Color kind)
+        {
+            for (int i = 0; i < p.orderLock.Length; i++) p.orderLock[i] = null;
+            p.orderHover = Radial(p.OrderMenuOpen, ref orderOpenAt, orderGrow, EvoPossession.OrderIcons, EvoTribes.OrderNames,
+                                  EvoTribes.OrderAbout, p.orderLock, kind, "let go of V to order", "Point at an order, let go of V  ·  or press 1-4", out bool click,
+                                  p.tribes.order);
+            if (click) p.orderClick = p.orderHover;
+        }
+
+        /// <summary>A ring of options over the middle of the screen (an arc above it): each its icon on a white disc, its
+        /// name under it and its key on a little tab. The one under the pointer swells and gets a ring in your kind's
+        /// colour; a locked one (locks[i] != null) is faded and shows why in the middle; `current` gets a dot. Returns the
+        /// option under the pointer (-1 none); `clicked` when it was clicked.</summary>
+        int Radial(bool isOpen, ref float openAt, float[] grow, EvoIcons.Icon[] icons, string[] names, string[] about, string[] locks,
+                   Color kind, string pickHint, string idleHint, out bool clicked, int current = -1, bool labels = true)
+        {
+            clicked = false;
+            Styles();
+            if (menuName == null)
+            {
+                menuName = new GUIStyle(EvoUI.bold) { fontSize = 15, alignment = TextAnchor.MiddleCenter, wordWrap = false, normal = { textColor = Color.white } };
+                menuWhy = new GUIStyle(EvoUI.bold) { fontSize = 13, alignment = TextAnchor.MiddleCenter, wordWrap = false, normal = { textColor = Color.white } };
+                menuKey = new GUIStyle(EvoUI.bold) { fontSize = 11, alignment = TextAnchor.MiddleCenter, wordWrap = false, normal = { textColor = EvoUI.Ink } };
+            }
+            if (!isOpen) { openAt = -1f; return -1; }
+            float now = Time.realtimeSinceStartup;
+            if (openAt < 0f) { openAt = now; for (int i = 0; i < grow.Length; i++) grow[i] = 0f; }
+            float open = Ease01((now - openAt) / 0.18f);
+            var c = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
+            int n = icons.Length;
+            bool ring = n > 6;                                         // many: a whole ring round the middle, not an arc over it
+            float R = Mathf.Clamp(Screen.height * (ring ? 0.24f : 0.16f), ring ? 170f : 105f, ring ? 230f : 150f) * Mathf.Lerp(0.7f, 1f, open);
+            float disc = ring ? 60f : 70f, isz = ring ? 48f : 58f;
+            float span = n <= 3 ? 104f : 132f;                         // the arc they sit on (degrees), centred on the top
+
+            var at = new Vector2[n];
+            for (int i = 0; i < n; i++) at[i] = ring ? Point(c, R, 90f - 360f * i / n) : Point(c, R, 90f + span * 0.5f - span * i / Mathf.Max(1, n - 1));
+
+            var mp = Event.current.mousePosition;
+            int hover = -1; float best = disc * 0.5f + 30f;
+            for (int i = 0; i < n; i++) { float d = (mp - at[i]).magnitude; if (d < best) { best = d; hover = i; } }
+            if (hover >= 0 && Event.current.type == EventType.MouseDown && Event.current.button == 0) { clicked = true; Event.current.Use(); }
+
+            float dt = Mathf.Min(0.1f, Time.unscaledDeltaTime);
+            if (Event.current.type == EventType.Repaint)
+                for (int i = 0; i < n; i++) grow[i] = Mathf.MoveTowards(grow[i], i == hover ? 1f : 0f, dt * 8f);
+
+            if (ring) EvoUI.Round(Centred(c, R * 2f + disc * 2.2f), new Color(0.05f, 0.06f, 0.09f, 0.32f * open), R + disc * 1.1f);
+            else EvoUI.Round(Centred(c + new Vector2(0f, -R * 0.45f), R * 2f + disc * 1.6f), new Color(0.05f, 0.06f, 0.09f, 0.28f * open), R + disc * 0.8f);
+            for (int i = 0; i < n; i++)
+            {
+                bool locked = locks[i] != null;
+                float g = grow[i], a = open * (locked ? 0.45f : 1f);
+                float d = disc * (1f + 0.14f * g);
+                EvoUI.Round(Centred(at[i], d), new Color(1f, 1f, 1f, (locked ? 0.7f : 0.96f) * open), d * 0.5f);
+                if ((g > 0.01f || i == current) && Event.current.type == EventType.Repaint)
+                {
+                    Begin();
+                    var col = locked ? new Color(0.6f, 0.6f, 0.65f, 1f) : Color.Lerp(kind, EvoUI.Teal, 0.25f);
+                    col.a = Mathf.Max(g, i == current ? 0.55f : 0f) * open;
+                    Arc(at[i], d * 0.5f + 4f, 5f, 0f, 360f, col, false, false);
+                    GL.PopMatrix();
+                }
+                EvoIcons.Draw(Centred(at[i], isz * (1f + 0.14f * g)), icons[i], a);
+                var kp = at[i] + new Vector2(d * 0.36f, d * 0.36f);
+                EvoUI.Round(Centred(kp, 20f), new Color(1f, 1f, 1f, open), 10f);
+                var oc = GUI.color; GUI.color = new Color(1f, 1f, 1f, a);
+                GUI.Label(Centred(kp, 20f), EvoPossession.BuildKey(i), menuKey);
+                GUI.color = oc;
+                if (labels) EvoUI.Shadowed(new Rect(at[i].x - 80f, at[i].y + d * 0.5f + 4f, 160f, 22f), names[i] + (i == current ? "  ·  now" : ""), menuName, Color.white, a);
+            }
+
+            string mid; Color mc = Color.white;
+            if (!labels)
+            {   // unlabelled: the one pointed at gets its name over the line about it (or why not here)
+                if (hover >= 0) EvoUI.Shadowed(new Rect(c.x - 200f, c.y - 18f, 400f, 24f), names[hover], menuName, Color.white, open);
+                if (hover >= 0 && locks[hover] != null) { mid = locks[hover]; mc = new Color(1f, 0.82f, 0.74f); }
+                else mid = hover >= 0 ? about[hover] : idleHint;
+                EvoUI.Shadowed(new Rect(c.x - 260f, c.y + 10f, 520f, 22f), mid, menuWhy, mc, open);
+                return hover;
+            }
+            if (hover >= 0 && locks[hover] != null) { mid = locks[hover]; mc = new Color(1f, 0.82f, 0.74f); }
+            else if (hover >= 0) mid = about[hover] + "  ·  " + pickHint;
+            else mid = idleHint;
+            if (ring)
+            {   // in the middle of the ring: the one pointed at, big, then what it does (or why not)
+                if (hover >= 0) EvoUI.Shadowed(new Rect(c.x - 160f, c.y - 26f, 320f, 24f), names[hover], menuName, Color.white, open);
+                EvoUI.Shadowed(new Rect(c.x - R + 30f, c.y + 2f, 2f * R - 60f, 44f), mid, menuWhyWrap ??= new GUIStyle(menuWhy) { wordWrap = true }, mc, open);
+            }
+            else EvoUI.Shadowed(new Rect(c.x - 260f, c.y + 10f, 520f, 22f), mid, menuWhy, mc, open);
+            return hover;
+        }
+
+        static float Ease01(float x) { x = Mathf.Clamp01(x); return x * x * (3f - 2f * x); }
 
         // ------------------------------------------------------------ close to death
         long lastBite;

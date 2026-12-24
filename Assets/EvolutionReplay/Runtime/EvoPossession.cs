@@ -88,6 +88,7 @@ namespace EvolutionReplay
             if (design.HasBase && design.parentId != id && design.AnyChange && design.born == 0) notice = "Your design for your young went unused: its points are kept";
             if (design.parentId != id) design.Reset(ref k, s, ShapeOf(id));
             hooked = run; run.onBirth = OnBirth;
+            everLit = tribes.fireKnowers.Contains(id);   // what it knows is its own (EvoTribes.Knowledge)
         }
 
         /// <summary>Watch the run's births without taking anyone over, so custom shapes pass to young (a spawned species'
@@ -208,6 +209,8 @@ namespace EvolutionReplay
             EndMove();
             id = -1; slot = -1; wantFly = false; curTurn = curSpeed = 0; breedPending = false; eatT = -1f; eatFood = false; EatPlant = -1;
             choosing = false;                         // a chooser left open would block taking over again
+            wallKind = -1; wallDraft.Clear(); wallDraftClosed = false;   // (a wall half laid is dropped)
+            unlockAll = false;                        // (F10's test unlocks last only while you play that animal)
         }
 
         static void Neutral(ref SimKernel k)
@@ -248,6 +251,8 @@ namespace EvolutionReplay
                 return;
             }
             if (choosing) { Neutral(ref k); curTurn = curSpeed = 0; if (kb != null) ChooserKeys(run, data, kb); return; }
+            if (Walling) { Neutral(ref k); curTurn = curSpeed = 0; if (kb != null) WallKeys(run, kb); return; }   // the wall view has the keys
+            CapacityTick(run);                             // how many your tribe holds, and whether it's full
             if (kb == null || !AliveIn(run)) { Neutral(ref k); curTurn = curSpeed = 0; return; }
             if (kb.eKey.wasPressedThisFrame && !OpenChooser(run, data, true)) { notice = "None of your line is grown yet (500 ticks)"; }
             bool fwd = kb.wKey.isPressed || kb.upArrowKey.isPressed;
@@ -283,9 +288,11 @@ namespace EvolutionReplay
             HandsKey(run, kb);
             if (kb.bKey.wasPressedThisFrame) Breed(run, data);
             RallyKey(run, data, kb, dt);
+            OrderKey(run, kb);
             TabKey(run, data, kb, dt);
 #if UNITY_EDITOR
             if (kb.f9Key.wasPressedThisFrame) TestFireKit(run, data);     // editor testing: fire + hearth kit
+            if (kb.f10Key.wasPressedThisFrame) TestTribeKit(run, data);   // editor testing: skip to the tribe
 #endif
         }
 
@@ -461,6 +468,7 @@ namespace EvolutionReplay
         public void OnTicked(SimRun run)
         {
             ref var k = ref run.k;
+            if (AliveIn(run)) tribes.Tick(run, slot);
             if (breedPending && AliveIn(run))
             {
                 if (k.preg[slot] > 0) notice = pendingMate != null ? $"You mated with a {pendingMate}: young on the way" : "You're expecting young";
@@ -481,9 +489,10 @@ namespace EvolutionReplay
         }
 
         // ------------------------------------------------------------ rally call and home
-        // Q: a tap calls your kind (a rally). Held, standing still on good ground, you gather bedding in round you for
-        // HomeHoldSecs (a loader in the middle of the screen fills meanwhile): EvoCreatures shows you raking it in from
-        // round about, EvoNests the twigs and bedding coming in. Let go or move before it's full and nothing is made.
+        // Q: a tap calls your kind (a rally). Held with no home yet, standing still on good ground, you gather bedding in
+        // round you for HomeHoldSecs (a loader in the middle of the screen fills meanwhile): EvoCreatures shows you raking
+        // it in from round about, EvoNests the twigs and bedding coming in. Let go or move before it's full and nothing is
+        // made. Held once you have a home, it opens the build menu instead (EvoPossession.Build: nest, hearth, larder).
         float qHeld = -1f; bool qDone;
         long rallyReady;
         float homeMadeAt = -1f, gatherT = -1f;
@@ -495,36 +504,41 @@ namespace EvolutionReplay
         /// <summary>Holding Q to make a home: seconds into the gathering (-1: not), and where (Unity space).</summary>
         public float HomeGatherT => gatherT;
         public Vector3 HomeGatherAt => gatherAt;
-        public float HomeGather01 => gatherT >= 0f ? Mathf.Clamp01(gatherT / HomeHoldSecs) : hearthT >= 0f ? Mathf.Clamp01(hearthT / HomeHoldSecs) : -1f;
+        public float HomeGather01 => gatherT >= 0f ? Mathf.Clamp01(gatherT / HomeHoldSecs) : hearthT >= 0f ? Mathf.Clamp01(hearthT / HomeHoldSecs)
+                                   : larderT >= 0f ? Mathf.Clamp01(larderT / HomeHoldSecs) : campT >= 0f ? Mathf.Clamp01(campT / HomeHoldSecs) : -1f;
         const long RallyCooldown = 200, RallyTicks = 300;
         const double RallyCost = 0.6;
 
         void RallyKey(SimRun run, ReplayData data, Keyboard kb, float dt)
         {
             ref var k = ref run.k;
-            if (kb.qKey.wasPressedThisFrame) { qHeld = 0f; qDone = false; gatherT = -1f; hearthT = -1f; }
-            if (qHeld < 0f) return;
+            if (kb.qKey.wasPressedThisFrame)
+            {
+                qHeld = 0f; qDone = false;
+                if (Building)
+                {   // a press stops whatever is going up (and calls no one)
+                    if (buildAuto) notice = $"You stopped: the {BuildNames[(int)building].ToLower()} wasn't built";
+                    StopBuild(); qDone = true;
+                }
+                CloseMenu();
+            }
+            BuildStep(run, data, dt);                      // a build picked from the menu goes on by itself
+            if (qHeld < 0f) { if (menuOpen) CloseMenu(); return; }
             if (kb.qKey.isPressed)
             {
                 qHeld += dt;
                 if (qDone || qHeld < TapSecs) return;
-                // knowing fire, near your home: the hold builds a hearth there instead (EvoPossession.Hearth)
-                if (gatherT < 0f && hearthT < 0f && HearthHere(run, out string hwhy))
+                // with a home: the hold opens the build menu (EvoPossession.Build)
+                if (k.homeOn && !buildAuto)
                 {
-                    if (hwhy != null) { notice = hwhy; qDone = true; return; }
-                    hearthT = 0f; hearthGatherAt = HandsAt(run, out _);
+                    if (!menuOpen) OpenMenu(run);
+                    MenuKeys(run, data, kb);
                     return;
                 }
-                if (hearthT >= 0f)
-                {
-                    if (k.last_spd[slot] > 0.05) { notice = "You moved off: the hearth wasn't built"; hearthT = -1f; qDone = true; return; }
-                    hearthT += dt;
-                    if (hearthT >= HomeHoldSecs) { hearthT = -1f; qDone = true; BuildHearth(run); }
-                    return;
-                }
+                if (buildAuto) return;
+                // the first home is always a nest: held, standing still on good ground, the bedding comes in
                 if (gatherT < 0f)
                 {
-                    // held: can a home go here?
                     if (k.last_spd[slot] > 0.05) { notice = "Stand still to make a home here"; qDone = true; return; }
                     if (!HomeGround(run, out string why)) { notice = why; qDone = true; return; }
                     gatherT = 0f;
@@ -537,10 +551,9 @@ namespace EvolutionReplay
             }
             else
             {
-                if (gatherT >= 0f) notice = "Hold Q until the ring fills to make a home";
-                else if (hearthT >= 0f) notice = "Hold Q until the ring fills to build the hearth";
+                if (menuOpen) MenuRelease(run, data);
+                else if (!buildAuto && gatherT >= 0f) { notice = "Hold Q until the ring fills to make a home"; gatherT = -1f; }
                 else if (!qDone && qHeld < TapSecs) Rally(run, data, false);
-                gatherT = -1f; hearthT = -1f;
                 qHeld = -1f;
             }
         }
@@ -584,7 +597,7 @@ namespace EvolutionReplay
                 if (cd >= SimKernel.KIN_CD) continue;
                 if (SimPlanet.Dist3(k.pos[j * 3], k.pos[j * 3 + 1], k.pos[j * 3 + 2], px, py, pz) > hear) continue;
                 k.rally[j] = RallyTicks;
-                if (home) k.homeBound[j] = true;
+                if (home && (k.homeBound[j] || TribePop < TribeCap)) { if (!k.homeBound[j]) TribePop++; k.homeBound[j] = true; }
                 n++;
             }
             journal.Rallied(n);
@@ -597,6 +610,8 @@ namespace EvolutionReplay
                 journal.SetHome(px, py, pz, b);
                 journal.current.colour = new Color((float)k.genes[gi + 12], (float)k.genes[gi + 13], (float)k.genes[gi + 14]);
                 homeMadeAt = Time.realtimeSinceStartup;            // you scrape it out (EvoCreatures) as the ring goes down (EvoNests)
+                LarderFollowsHome(run, EvoPlanet.ToUnity(new Vector3((float)px, (float)py, (float)pz)));
+                CampFollowsHome(run, EvoPlanet.ToUnity(new Vector3((float)px, (float)py, (float)pz)));
                 if (hearthOn && (hearthAt - EvoPlanet.ToUnity(new Vector3((float)px, (float)py, (float)pz))).magnitude > HearthRange)
                 {   // a home moved away: the old hearth is left behind (cold)
                     hearthOn = false; hearthLit = false;
@@ -655,6 +670,7 @@ namespace EvolutionReplay
             foreach (var s in journal.news) notice = s;
             journal.news.Clear();
             if (alive) quests.Update(run, slot, EatSerial, journal, levels, line, Holding);
+            if (alive) TribeStep(run, data, tick);
             foreach (var s in quests.news) notice = s;
             quests.news.Clear();
             if (choosing) return;
@@ -1131,7 +1147,7 @@ namespace EvolutionReplay
                 h.biteState = bs;
             }
             string fly = CanFly(k) ? (wantFly ? " · R land" : " · R fly") : "";
-            h.keys = "W walk · Shift run · A/D turn · click: go there · F eat · Space bite (beside a nest: smash) · X alarm · B breed · Q rally (hold: home) · Tab your young · J journal" + fly;
+            h.keys = "W walk · Shift run · A/D turn · click: go there · F eat · Space bite (beside a nest: smash) · X alarm · B breed · Q rally (hold: home, then build) · hold V orders (a tribe) · Tab your young · J journal" + fly;
             // food: the plant F would eat from
             if (!EatTarget(run, out _, out float ff, out int es)) { h.food = "No fruit nearby"; h.foodState = -1; }
             else

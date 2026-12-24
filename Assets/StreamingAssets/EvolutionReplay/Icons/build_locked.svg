@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Locked: a padlock (round ends and joins), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <g fill="none" stroke="#7f708a" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21 30 H43 V50 H21 Z"/>
+    <path d="M25 30 V23 C25 18 28 15 32 15 C36 15 39 18 39 23 V30"/>
+  </g>
+</svg>

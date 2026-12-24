@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Not known yet: a question mark (round ends and joins), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <g fill="none" stroke="#7f708a" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M23 23 C23 17 27 13 32 13 C37 13 41 17 41 22 C41 28 32 29 32 36 V38"/>
+    <path d="M32 49 V49.5"/>
+  </g>
+</svg>

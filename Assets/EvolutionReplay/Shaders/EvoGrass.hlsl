@@ -35,6 +35,43 @@ float EvoGrassNoise(float3 p)
     return lerp(lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y), lerp(lerp(e, g, u.x), lerp(h, k, u.x), u.y), u.z);
 }
 
+// the village's walkways (EvoReplayDirector.Camp.CampPaths, live play): curving paths as segments _EvoPathA[k] ->
+// _EvoPathB[k] (Unity space; A.w the half width, m) and clearings _EvoPathC[k] (xyz centre, w radius), all within the
+// sphere _EvoPathBound. Compared by direction (so terrain height doesn't matter) and melted together (a smooth union),
+// so paths widen into the clearings they meet. On them the grass is worn away to bare earth.
+#define EVO_PATH_MAX 96
+#define EVO_PATHC_MAX 24
+float _EvoPathN, _EvoPathCN;
+float4 _EvoPathA[EVO_PATH_MAX];
+float4 _EvoPathB[EVO_PATH_MAX];
+float4 _EvoPathC[EVO_PATHC_MAX];
+float4 _EvoPathBound;
+
+float EvoPathSmin(float a, float b, float k) { float h = saturate(0.5 + 0.5 * (b - a) / k); return lerp(b, a, h) - k * h * (1 - h); }
+
+// 1 on a walkway .. 0 off it (its edge fraying and wandering)
+float EvoPathK(float3 p)
+{
+    if (_EvoPathN + _EvoPathCN < 0.5) return 0;
+    float r = length(_EvoPathBound.xyz);
+    float3 q = normalize(p) * r;
+    if (distance(q, normalize(_EvoPathBound.xyz) * r) > _EvoPathBound.w) return 0;
+    float d = 1e5;
+    int n = (int)min(_EvoPathN, EVO_PATH_MAX);
+    for (int k = 0; k < n; k++)
+    {
+        float3 a = normalize(_EvoPathA[k].xyz) * r, b = normalize(_EvoPathB[k].xyz) * r;
+        float3 ab = b - a;
+        float t = saturate(dot(q - a, ab) / max(dot(ab, ab), 1e-6));
+        d = EvoPathSmin(d, distance(q, a + ab * t) - _EvoPathA[k].w, 0.3);
+    }
+    int nc = (int)min(_EvoPathCN, EVO_PATHC_MAX);
+    for (int c = 0; c < nc; c++)
+        d = EvoPathSmin(d, distance(q, normalize(_EvoPathC[c].xyz) * r) - _EvoPathC[c].w, 0.6);
+    float wob = (EvoGrassNoise(p * 0.8 + 7.7) - 0.5) * 0.5 + (EvoGrassNoise(p * 3.1 + 2.3) - 0.5) * 0.3;
+    return 1 - smoothstep(-0.2, 0.3, d + wob);
+}
+
 // the patch noise at a point of the base sphere (direction * planet radius): 0..1
 float EvoGrassPatchRaw(float3 pb)
 {
@@ -47,7 +84,7 @@ float EvoGrassPatch(float3 pb, float wd, float T, float under)
 {
     float wetness = smoothstep(-30, -6, wd), dryness = EvoAridDry(pb, T);
     float cut = lerp(0.42, 0.2, wetness) + 0.1 * dryness + 0.12 * under;
-    return smoothstep(cut - 0.08, cut + 0.14, EvoGrassPatchRaw(pb));
+    return smoothstep(cut - 0.08, cut + 0.14, EvoGrassPatchRaw(pb)) * (1 - EvoPathK(pb));
 }
 
 // the grass's base colour here (sRGB), as EvoGroundCover's kinds: lush by water, meadow inland, golden in dry country

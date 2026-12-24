@@ -64,6 +64,31 @@ namespace EvolutionReplay
             return Mathf.Lerp(Mathf.Lerp(a[y0 * w + xa], a[y0 * w + xb], fx), Mathf.Lerp(a[(y0 + 1) * w + xa], a[(y0 + 1) * w + xb], fx), fy);
         }
 
+        /// <summary>The leaf colour of the woods round p (within reach metres): the strongest tree's, as the map picks it
+        /// (an average of a mixed wood is grey); fallback where there's nothing living near. For things made of the local
+        /// leaves (a leaf-thatched hut).</summary>
+        public Color LocalLeaf(Vector3 p, float tick, float reach, Color fallback)
+        {
+            if (plants == null) return fallback;
+            float best = 0f; var col = fallback;
+            for (int b = 0; b < data.bushes.Count; b++)
+            {
+                var bp = data.BushPosP(b, tick);
+                if (bp.sqrMagnitude < 1f) continue;
+                float d = (bp - p).magnitude / reach;
+                if (d >= 1f) continue;
+                int kind = data.HasPlantGenes ? data.PlantAt(b, tick).kind : (int)data.bushes[b].z;
+                string kn = kind >= 0 && kind < data.bushKinds.Count ? data.bushKinds[kind] : "";
+                if (kn == "kelp") continue;
+                data.BushAt(b, tick, out _, out _, out float vig, out bool dead, out float grown);
+                if (dead) continue;
+                float sc = (kn == "tree" || kn == "nut" ? 1.5f : 0.25f) * (0.5f + 0.5f * vig) * Mathf.Max(0.2f, grown) * (1f - d) * (1f - d);
+                if (sc > best) { best = sc; col = plants.LeafColourOf(b, tick); }
+            }
+            col.a = 1f;
+            return col;
+        }
+
         public void Update(float tick)
         {
             if (!data.IsPlanet || Mathf.Abs(tick - builtTick) < Every) return;

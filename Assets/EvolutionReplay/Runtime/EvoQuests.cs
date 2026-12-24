@@ -23,7 +23,7 @@ namespace EvolutionReplay
             public bool done;
         }
 
-        public static readonly string[] WaveNames = { "FIRST STEPS", "YOUR DEN", "THE HANDS" };
+        public static readonly string[] WaveNames = { "FIRST STEPS", "YOUR DEN", "THE HANDS", "THE TRIBE" };
         public readonly List<Quest> list = new List<Quest>();
         public readonly List<string> news = new List<string>();
         readonly Dictionary<string, Quest> byKey = new Dictionary<string, Quest>();
@@ -74,8 +74,19 @@ namespace EvolutionReplay
             Add(2, "stock", "Stores for the lean season", $"Fill your den's stores to {LeanStock:0}", 1, 1);
             Add(2, "handsline", "Hands across your line", $"Half of your living line has a grasping limb (at least {LineMin})", 1, 2);
             Add(2, "settlement", "A settlement", "10 broods, 8 born and 6 of your kind living at your den", 1, 3);
+            // wave 4: the tribe (EvoTribes, TRIBAL.md)
+            Add(3, "hearthq", "A hearth", "Know fire (hold a stick to flames), then hold Q near home and pick the hearth", 1, 1);
+            Add(3, "larder", "A larder", "Carry food home, then hold Q near home and pick the larder", 1, 1);
+            Add(3, "tribe", "Become a tribe", $"A hearth, a larder and {EvoTribes.TribePop} of your kind living at home", 1, 3);
+            Add(3, "teach", "Teach fire", "Stand with a burning stick (or by your lit hearth) near your people: they learn by watching", 3, 2);
+            Add(3, "order", "Lead them", "Hold V and give your tribe an order", 1, 1);
+            Add(3, "meet", "Meet the neighbours", "Find another tribe's home", 1, 1);
+            Add(3, "lean", "Through the lean season", $"Come out of a lean season with {EvoTribes.TribePop} of your people alive", 1, 3);
             Describe(Niche.Plant);
         }
+
+        /// <summary>Count toward a quest (done once `have` reaches its need).</summary>
+        public void Count(string key, int have, EvoLimbLevels levels) { if (byKey.TryGetValue(key, out var q) && have > q.have) Progress(key, have, levels); }
 
         void Add(int wave, string key, string title, string how, int need, int reward)
         {
@@ -128,6 +139,9 @@ namespace EvolutionReplay
         }
 
         public void Done(string key, EvoLimbLevels levels) => Progress(key, int.MaxValue, levels);
+
+        /// <summary>Has this quest been done (false for a key there isn't)?</summary>
+        public bool IsDone(string key) => byKey.TryGetValue(key, out var q) && q.done;
 
         /// <summary>A rally call: n of your kind answered.</summary>
         public void Answered(int n, EvoLimbLevels levels) { if (n > byKey["call"].have) Progress("call", n, levels); }

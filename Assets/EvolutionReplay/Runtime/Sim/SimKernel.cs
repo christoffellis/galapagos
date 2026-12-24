@@ -324,6 +324,9 @@ namespace EvolutionReplay.Sim
         public const int NSTORE = 512;
         const double CARRY_MAX = 6.0, STORE_FED = 0.75, STORE_STEER = 0.25, STORE_DROP = 3.0, STORE_MERGE = 5.0,
                      STORE_HUNGRY = 0.6, STORE_LOW = 0.35, STORE_NEAR = 8.0;
+        /// <summary>The player standing within NEST_EAT_IN of home's middle eats from any of its kind's stores within NEST_EAT_R
+        /// (the larder, the granary, the rack) until NEST_EAT_FULL of its most energy.</summary>
+        public const double NEST_EAT_IN = 3.0, NEST_EAT_R = 16.0, NEST_EAT_FULL = 0.95;
         public const double STORE_HALF = 6000.0;
         [NativeDisableParallelForRestriction] public NativeArray<double> carry, storePos, storeFood, storeCol;
         // what animals other than the player have eaten from each store since it was made (the quests: your kind eats)
@@ -378,7 +381,190 @@ namespace EvolutionReplay.Sim
                                                                  // (all for the quests; no limb experience)
         // the player's home (EvoPossession): animals that answered the rally call there (homeBound) drift back to it
         public bool homeOn; public double homeX, homeY, homeZ;
+        // the player's larder (EvoPossession.Build): a store pit near the home. Your kind's loads go there instead of the
+        // home itself, and stores within LARDER_R of it spoil LARDER_KEEP x slower (storeKeepLarder). Live play only.
+        public bool larderOn; public double larderX, larderY, larderZ;
+        public double storeKeepLarder;           // per tick: 0.5 ^ (1 / (STORE_HALF x LARDER_KEEP)) (set by the driver)
+        public const double LARDER_R = 5.0, LARDER_KEEP = 4.0;
         const double HOME_NEST = 15.0;      // home-bound egg-layers lay within this of home
+        // the player's orders to its tribe (EvoTribes, the tribal stage): what the home-bound do instead of drifting home
+        public int homeOrder; public double homeGoalX, homeGoalY, homeGoalZ;
+        public const int ORDER_FREE = 0, ORDER_FOLLOW = 1, ORDER_GATHER = 2, ORDER_GUARD = 3;
+
+        // ---------------------------------------------------------------- the player's camp (EvoPossession.Build; live play only)
+        // One of each building, where campAt says (sim space), on when its bit (1 << CAMP_*) is set in campMask. What each
+        // does here (the marker works in EvoTribes: raiders weigh it; the midden only shows):
+        //   windbreak: within WIND_R the cold costs WIND_KEEP of what it would (not the heat);
+        //   rack:      carcasses within RACK_R dry into a meat store there (RACK_DRY a tick), which keeps like the larder's;
+        //   grove:     fruit plants within GROVE_R grow their fruit GROVE_GROW x as fast (tended);
+        //   pen:       plant eaters (not the tribe's, not flying) that wander within PEN_R can't get out again;
+        //   weir:      on water, fish come into its trap: a meat store there filling by WEIR_RATE a tick, up to WEIR_MAX;
+        //   workshop:  stone tools: your tribe's bites (and yours) hit TOOL_HIT x as hard;
+        //   granary:   stores within LARDER_R of it keep GRANARY_KEEP x longer (storeKeepGranary).
+        // Meat stores (storeMeat 1: the rack's, the weir's) feed meat eaters as a carcass does, and loads of fruit don't
+        // go into them. campCol: the colour of the player's kind, for the stores the camp makes (who may eat them).
+        public const int CAMP_WINDBREAK = 0, CAMP_RACK = 1, CAMP_GROVE = 2, CAMP_PEN = 3, CAMP_WEIR = 4, CAMP_WORKSHOP = 5,
+                         CAMP_MARKER = 6, CAMP_GRANARY = 7, NCAMP = 8;
+        public int campMask;
+        [NativeDisableParallelForRestriction] public NativeArray<double> campAt;      // NCAMP x 3
+        public double campColR, campColG, campColB;
+        [NativeDisableParallelForRestriction] public NativeArray<byte> storeMeat;     // NSTORE
+        public double storeKeepGranary;          // per tick: 0.5 ^ (1 / (STORE_HALF x GRANARY_KEEP)) (set by the driver)
+        public const double WIND_R = 8.0, WIND_KEEP = 0.4, RACK_R = 6.0, RACK_DRY = 0.06, GROVE_R = 9.0, GROVE_GROW = 2.0,
+                            PEN_R = 4.0, WEIR_RATE = 0.004, WEIR_MAX = 30.0, TOOL_HIT = 1.25, GRANARY_KEEP = 10.0;
+        public bool CampOn(int c) => (campMask & (1 << c)) != 0;
+
+        /// <summary>The laid fence: the turn that keeps an animal at p (heading h) from crossing the nearest segment (0 if
+        /// it's clear of them, heading away, or going in through the gate).</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        double PenWalls(double px, double py, double pz, double hx, double hy, double hz)
+        {
+            int segs = wallGate1 > 0 ? wallN : wallN - 1;
+            double bd = WALL_R, qx = 0, qy = 0, qz = 0; int bs = -1;
+            for (int s = 0; s < segs; s++)
+            {
+                int a = s * 3, b = ((s + 1) % wallN) * 3;
+                double abx = campPts[WALL_AT + b] - campPts[WALL_AT + a], aby = campPts[WALL_AT + b + 1] - campPts[WALL_AT + a + 1], abz = campPts[WALL_AT + b + 2] - campPts[WALL_AT + a + 2];
+                double ll = abx * abx + aby * aby + abz * abz;
+                double t = ll > 1e-9 ? ((px - campPts[WALL_AT + a]) * abx + (py - campPts[WALL_AT + a + 1]) * aby + (pz - campPts[WALL_AT + a + 2]) * abz) / ll : 0.0;
+                t = math.max(0.0, math.min(1.0, t));
+                double cx = campPts[WALL_AT + a] + abx * t, cy = campPts[WALL_AT + a + 1] + aby * t, cz = campPts[WALL_AT + a + 2] + abz * t;
+                double d = Dist3(cx, cy, cz, px, py, pz);
+                if (d < bd) { bd = d; bs = s; qx = cx; qy = cy; qz = cz; }
+            }
+            if (bs < 0) return 0.0;
+            if (bs == wallGate1 - 1)
+            {   // the gate: outside (farther from the pen's middle than the gate is), it lets them through
+                double mx = campAt[CAMP_PEN * 3], my = campAt[CAMP_PEN * 3 + 1], mz = campAt[CAMP_PEN * 3 + 2];
+                if (Dist3(px, py, pz, mx, my, mz) > Dist3(qx, qy, qz, mx, my, mz)) return 0.0;
+            }
+            Local(px, py, pz, hx, hy, hz, qx, qy, qz, out double dx, out double dy, out _);
+            if (dx <= 0.0) return 0.0;                                    // heading away from it already
+            return math.max(-0.8, math.min(0.8, math.atan2(-dy, -dx))) * (1.0 - bd / WALL_R + 0.4);
+        }
+        // torches (EvoPossession: up to NTORCH, torchAt sim space): at night (daylight under TORCH_DARK) hunters (diet over
+        // 0.5) that aren't the tribe's or a neighbour's turn away within TORCH_R of one
+        public const int NTORCH = 12;
+        public int torchN;
+        public const double TORCH_R = 7.0, TORCH_DARK = 0.35;
+        // the pen's fence as the player laid it (EvoPossession.Walls): posts wallAt (sim space, wallN of them), segment q
+        // from post q to q+1; closed, the last one runs back to the first and is the gate (wallGate1). Wild plant eaters can't cross a fence within WALL_R; the gate lets them in, not out. No posts: PEN_R circle.
+        public const int NWALL = 32;
+        public int wallN, wallGate1;           // wallGate1: the gate's segment + 1 (0: open fence, no gate)
+        public const double WALL_R = 1.1;
+        // the player's outposts (EvoPossession: secondary nests, up to NOUT, outAt sim space): the tribe spreads over its
+        // nests (member by id: home, or outpost q), drifting back to and laying at its own. homeFull: the tribe is at its
+        // capacity (set by EvoPossession), so its young are born free, not bound home.
+        public const int NOUT = 3;
+        public int outN; public bool homeFull;
+        // every placed point of the camp in one array (Mono passes the kernel by value, and won't past ~10 kB: one array
+        // instead of one each keeps it under): torches at TORCH_AT, fence posts at WALL_AT, outposts at OUT_AT, huts at
+        // HUT_AT, the hearth at HEARTH_AT (x, y, z each, sim space)
+        [NativeDisableParallelForRestriction] public NativeArray<double> campPts;
+        // village life (TRIBAL.md section 11; live play only). The hearth (hearthOn, sim space) and the family huts (hutAt,
+        // hutN; EvoPossession.Village). Free (no order), the home's own members keep a day by the local clock (LocalHour:
+        // the sun's angle round the axis, 600 ticks a day): through the evening (EVENING_AT..BED_AT) and early morning
+        // (RISE_AT..MORNING_END) they sit round the hearth, through the night they sleep in their family's hut (a young one
+        // in its mother's: VillageKey), where the cold costs HUT_KEEP of what it would; through the working day
+        // (WORK_FROM..WORK_TO) one in WORK_EVERY stays by the camp's work places (larder, workshop, rack, granary, grove). Sitting, sleeping or working they move
+        // at a fraction of their pace. The hungry (energy under VILLAGE_HUNGRY of their most) go and eat instead.
+        public bool hearthOn;
+        public const int NHUT = 10, WORK_EVERY = 6;
+        public int hutN;
+        public const int TORCH_AT = 0, WALL_AT = TORCH_AT + NTORCH * 3, OUT_AT = WALL_AT + NWALL * 3, HUT_AT = OUT_AT + NOUT * 3,
+            HEARTH_AT = HUT_AT + NHUT * 3, NCAMPPTS = HEARTH_AT + 3;
+        public const double EVENING_AT = 17.5, BED_AT = 22.0, RISE_AT = 5.5, MORNING_END = 7.0, WORK_FROM = 8.5, WORK_TO = 16.0, HEARTH_SEAT = 3.2, HEARTH_NEAR = 1.6, HUT_IN = 0.8, HUT_KEEP = 0.3,
+            WORK_NEAR = 2.8, VILLAGE_HUNGRY = 0.35, VILLAGE_WALK = 0.6;
+
+        /// <summary>The local hour (0..24, 12 noon) at sim point p with the sun at s: from the sun's angle round the axis.</summary>
+        public static double LocalHour(double px, double py, double sx, double sy)
+        {
+            double phi = math.atan2(px * sy - py * sx, px * sx + py * sy);      // 0 at noon, growing through the afternoon
+            double h = 12.0 + phi / (2.0 * math.PI) * 24.0;
+            return h >= 24.0 ? h - 24.0 : h < 0.0 ? h + 24.0 : h;
+        }
+
+        /// <summary>Whose hut an animal sleeps in: its mother's id while it's young, its own once grown.</summary>
+        public long VillageKey(int i) => Grown(i) < 1.0 ? parent[i] : ids[i];
+        /// <summary>The hut a key sleeps in (0..hutN-1).</summary>
+        public int HutFor(long key) => hutN <= 0 ? -1 : (int)(((key * 2654435761L) & 0x7fffffffL) % hutN);
+
+        /// <summary>Village life's goal for home-bound animal i at this local hour: where it goes (false: none, it drifts home as
+        /// before), how near counts as there, how fast it moves once there (seat, x its pace) and how near it won't go (the fire).</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        bool VillageGoal(int i, double hour, out double gx, out double gy, out double gz, out double leash, out double seat, out double near)
+        {
+            gx = gy = gz = 0.0; leash = 0.0; seat = 1.0; near = 0.0;
+            if (energy[i] < VILLAGE_HUNGRY * stats[i * NS + 3]) return false;
+            if (outN > 0 && ids[i] % (outN + 1) != 0) return false;           // an outpost's: its own nest
+            bool night = hour >= BED_AT || hour < RISE_AT, fireside = (hour >= EVENING_AT && hour < BED_AT) || (hour >= RISE_AT && hour < MORNING_END);
+            if (night && hutN > 0)
+            {
+                int h = HutFor(VillageKey(i));
+                gx = campPts[HUT_AT + h * 3]; gy = campPts[HUT_AT + h * 3 + 1]; gz = campPts[HUT_AT + h * 3 + 2]; leash = HUT_IN; seat = 0.05;
+                return true;
+            }
+            if ((fireside || night) && hearthOn)
+            {
+                gx = campPts[HEARTH_AT]; gy = campPts[HEARTH_AT + 1]; gz = campPts[HEARTH_AT + 2]; leash = HEARTH_SEAT; seat = 0.15; near = HEARTH_NEAR;
+                return true;
+            }
+            if (hour >= WORK_FROM && hour < WORK_TO && ids[i] % WORK_EVERY == 1)
+            {
+                int n = (larderOn ? 1 : 0);
+                if (campMask != 0) { if (CampOn(CAMP_WORKSHOP)) n++; if (CampOn(CAMP_RACK)) n++; if (CampOn(CAMP_GRANARY)) n++; if (CampOn(CAMP_GROVE)) n++; }
+                if (n == 0) return false;
+                int pick = (int)(ids[i] / WORK_EVERY % n);
+                if (larderOn) { if (pick == 0) { gx = larderX; gy = larderY; gz = larderZ; leash = WORK_NEAR; seat = 0.35; return true; } pick--; }
+                for (int c = 0; c < NCAMP; c++)
+                {
+                    if (c != CAMP_WORKSHOP && c != CAMP_RACK && c != CAMP_GRANARY && c != CAMP_GROVE || !CampOn(c)) continue;
+                    if (pick-- == 0) { gx = campAt[c * 3]; gy = campAt[c * 3 + 1]; gz = campAt[c * 3 + 2]; leash = WORK_NEAR; seat = 0.35; return true; }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>A seated / sleeping / working animal's pace (its own call: keeps fast-math from reordering the speed's
+        /// products for everyone else).</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static double VillageSlow(double spd, double seat) => spd * seat;
+        /// <summary>Heading to the hearth or its hut: at least a steady walk (VILLAGE_WALK of its top pace).</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static double VillageWalk(double spd, double top) => math.max(spd, VILLAGE_WALK * top);
+
+        /// <summary>In the dark, inside one of the huts: out of the cold (HUT_KEEP).</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        bool InHut(double px, double py, double pz)
+        {
+            for (int h = 0; h < hutN; h++)
+                if (Dist3(campPts[HUT_AT + h * 3], campPts[HUT_AT + h * 3 + 1], campPts[HUT_AT + h * 3 + 2], px, py, pz) < HUT_IN + 0.6) return true;
+            return false;
+        }
+
+        double HomeDist(int i, double px, double py, double pz) { HomeOf(i, out double x, out double y, out double z); return Dist3(px, py, pz, x, y, z); }
+
+        /// <summary>The nest a home-bound animal belongs to: the home, or one of the outposts (by its id).</summary>
+        void HomeOf(int i, out double x, out double y, out double z)
+        {
+            int q = outN > 0 ? (int)(ids[i] % (outN + 1)) : 0;
+            if (q == 0) { x = homeX; y = homeY; z = homeZ; return; }
+            x = campPts[OUT_AT + (q - 1) * 3]; y = campPts[OUT_AT + (q - 1) * 3 + 1]; z = campPts[OUT_AT + (q - 1) * 3 + 2];
+        }
+        public double CampDist(int c, double x, double y, double z) => Dist3(campAt[c * 3], campAt[c * 3 + 1], campAt[c * 3 + 2], x, y, z);
+
+        // ---------------------------------------------------------------- neighbouring tribes (EvoTribes; live play only)
+        // tribeOf: the tribe an animal belongs to, + 1 (0: none); its young are born into it. Each tribe has a home, a goal
+        // and a mode its mind (an evolved recurrent net, EvoTribes.Mind) picks: members not at the goal are pulled to it
+        // (harder the further out than the mode's leash), carry their loads to the tribe's home, and raiders take food from
+        // other kinds' stores at the goal to carry home.
+        public const int NTRIBE = 16;
+        public const int TRIBE_NONE = 0, TRIBE_FORAGE = 1, TRIBE_STORE = 2, TRIBE_GUARD = 3, TRIBE_RAID = 4, TRIBE_MIGRATE = 5;
+        [NativeDisableParallelForRestriction] public NativeArray<int> tribeOf, tribeMode;
+        [NativeDisableParallelForRestriction] public NativeArray<double> tribeHome, tribeGoal;
+        [NativeDisableParallelForRestriction] public NativeArray<double> tribeStolen;   // food raided per tribe (the driver reads and zeroes it)
+        const double RAID_TAKE = 1.5;
+        static double TribeLeash(int mode) => mode == TRIBE_GUARD ? 9.0 : mode == TRIBE_STORE ? 16.0 : mode == TRIBE_RAID ? 3.0 : mode == TRIBE_MIGRATE ? 4.0 : 24.0;
 
         // ---------------------------------------------------------------- state (same names and layout as step()'s arguments)
         [NativeDisableParallelForRestriction] public NativeArray<bool> alive, flying, burrowed;
@@ -883,7 +1069,13 @@ namespace EvolutionReplay.Sim
         void StoreTarget(int i, out double x, out double y, out double z)
         {
             bool me = ctrlOn && i == ctrlSlot && ids[i] == ctrlId;
-            if (homeOn && (homeBound[i] || me)) { x = homeX; y = homeY; z = homeZ; return; }
+            int tb = tribeOf.IsCreated ? tribeOf[i] - 1 : -1;
+            if (tb >= 0 && !me && tribeMode[tb] != TRIBE_NONE) { x = tribeHome[tb * 3]; y = tribeHome[tb * 3 + 1]; z = tribeHome[tb * 3 + 2]; return; }
+            if (homeOn && (homeBound[i] || me))
+            {
+                if (larderOn) { x = larderX; y = larderY; z = larderZ; } else { x = homeX; y = homeY; z = homeZ; }
+                return;
+            }
             x = site[i * 3]; y = site[i * 3 + 1]; z = site[i * 3 + 2];
         }
 
@@ -894,6 +1086,23 @@ namespace EvolutionReplay.Sim
             int si = i * NS, gi = i * NG;
             double max = stats[si + 3];
             if (carry[i] > 0.0 && energy[i] < STORE_LOW * max) { energy[i] += carry[i]; intake[i] += carry[i]; carry[i] = 0.0; }
+            int rt = tribeOf.IsCreated && !me ? tribeOf[i] - 1 : -1;
+            if (rt >= 0 && tribeMode[rt] == TRIBE_RAID && carry[i] < CARRY_MAX)
+            {   // a raider at the goal: takes from another kind's store within reach, to carry home
+                double reach_ = stats[si + 4] + 2.5;
+                int hi_ = (int)glob[5];
+                for (int s = 0; s < hi_; s++)
+                {
+                    if (storeFood[s] <= 0.0) continue;
+                    if (Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], px, py, pz) > reach_) continue;
+                    double cd_ = math.abs(storeCol[s * 3] - genes[gi + 12]) + math.abs(storeCol[s * 3 + 1] - genes[gi + 13]) + math.abs(storeCol[s * 3 + 2] - genes[gi + 14]);
+                    if (cd_ < KIN_CD) continue;                                   // its own kind's: not a raid
+                    double take_ = math.min(storeFood[s], math.min(RAID_TAKE, CARRY_MAX - carry[i]));
+                    storeFood[s] -= take_; carry[i] += take_; tribeStolen[rt] += take_;
+                    Act(i, ACT_PLANT, 14);
+                    break;
+                }
+            }
             StoreTarget(i, out double tx, out double ty, out double tz);
             double dT = Dist3(px, py, pz, tx, ty, tz);
             if (dT > STORE_NEAR) return;
@@ -905,7 +1114,7 @@ namespace EvolutionReplay.Sim
                 for (int s = 0; s < hi; s++)
                 {
                     double d = Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], tx, ty, tz);
-                    if (d < bd && storeFood[s] > 0.0) { bd = d; best = s; }
+                    if (d < bd && storeFood[s] > 0.0 && storeMeat[s] == 0) { bd = d; best = s; }
                 }
                 if (me) ctrlUse[CU_STORE] += carry[i];
                 if (best >= 0) storeFood[best] += carry[i];
@@ -920,6 +1129,7 @@ namespace EvolutionReplay.Sim
                 {
                     if (storeFood[s] > 0.0)
                     {
+                        if (storeMeat[s] != 0) continue;                  // a meat store (the rack's, the weir's): not for fruit
                         double d = Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], tx, ty, tz);
                         if (d < bd) { bd = d; best = s; }
                     }
@@ -931,7 +1141,7 @@ namespace EvolutionReplay.Sim
                 {
                     if (best < 0)
                     {
-                        storePos[q * 3] = tx; storePos[q * 3 + 1] = ty; storePos[q * 3 + 2] = tz; storeEaten[q] = 0.0;
+                        storePos[q * 3] = tx; storePos[q * 3 + 1] = ty; storePos[q * 3 + 2] = tz; storeEaten[q] = 0.0; storeMeat[q] = 0;
                         for (int c = 0; c < 3; c++) storeCol[q * 3 + c] = genes[gi + 12 + c];
                     }
                     if (me) ctrlUse[CU_STORE] += carry[i];
@@ -939,17 +1149,21 @@ namespace EvolutionReplay.Sim
                     if (q >= glob[5]) glob[5] = q + 1;
                 }
             }
-            if (diet < 0.95 && energy[i] < STORE_HUNGRY * max)
+            bool nestEat = me && homeOn && Dist3(px, py, pz, homeX, homeY, homeZ) < NEST_EAT_IN;   // you, in your nest: anything in reach of home
+            if (energy[i] < (nestEat ? NEST_EAT_FULL : STORE_HUNGRY) * max)
             {
-                double reach = stats[si + 4] + 1.5;
-                double bite = 0.4 * genes[gi + 6] * math.sqrt(genes[gi + 0]) * 4.0 * (1.0 - diet);
+                double reach = nestEat ? NEST_EAT_R : stats[si + 4] + 1.5;
+                double bite0 = 0.4 * genes[gi + 6] * math.sqrt(genes[gi + 0]) * 4.0;
                 int hi = (int)glob[5];
                 for (int s = 0; s < hi; s++)
                 {
                     if (Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], px, py, pz) > reach) continue;
                     if (storeFood[s] <= 0.0) continue;
+                    bool meat = storeMeat.IsCreated && storeMeat[s] != 0;
+                    if (meat ? diet < 0.3 : diet >= 0.95) continue;               // fruit for plant eaters, dried meat and fish for meat eaters
                     double cd = math.abs(storeCol[s * 3] - genes[gi + 12]) + math.abs(storeCol[s * 3 + 1] - genes[gi + 13]) + math.abs(storeCol[s * 3 + 2] - genes[gi + 14]);
                     if (cd >= KIN_CD) continue;                                   // another kind's store
+                    double bite = bite0 * (meat ? diet : 1.0 - diet);
                     double take = math.min(storeFood[s], bite);
                     storeFood[s] -= take;
                     energy[i] += take; intake[i] += take; xstat[11] += take;
@@ -1045,6 +1259,7 @@ namespace EvolutionReplay.Sim
             double slow = 1.0 - 0.15 * math.min(1.0, ramp);
             berries[b] = math.min(BERRY_MAX, berries[b] + 0.012 * bfert[b] * 1.3 * bgrow[b] * (0.3 + 0.7 * bvig[b]) * bmul[b] * slow
                                                           * Flesh(bpg[b * NPG + PG_SU]) * (0.4 + 0.6 * leafy));
+            if (campMask != 0) Tended(b, slow, leafy);
             if (lmax > 0.0 && bleaf[lo] < lmax)
                 bleaf[lo] = math.min(lmax, bleaf[lo] + LEAF_GROW * math.max(0.0, bgrow[b]) * (0.3 + 0.7 * bvig[b]) * (lmax / LEAF_MAX) * slow);
             if (bclim[b] < 0.05)
@@ -1603,7 +1818,7 @@ namespace EvolutionReplay.Sim
             }
             // answering the player's rally call: follow the caller for a while (a hungry animal gives up); animals bound to
             // the player's home drift back to it, so they breed and nest there
-            double rallyD = 0.0;
+            double rallyD = 0.0, villSeat = 1.0; bool villWalk = false;
             if (rally[i] > 0 && !ctrl)
             {
                 rally[i] -= 1;
@@ -1616,9 +1831,47 @@ namespace EvolutionReplay.Sim
                 }
             }
             else if (homeOn && homeBound[i] && !ctrl)
-            {
-                Local(px_, py_, pz_, hx, hy, hz, homeX, homeY, homeZ, out double hdx_, out double hdy_, out double hd_);
-                if (hd_ > 12.0) turn += math.max(-0.15, math.min(0.15, math.atan2(hdy_, hdx_)));
+            {   // the player's tribe: its orders (EvoTribes) or, free, a drift back home
+                int ls = ctrlSlot;
+                if (homeOrder == ORDER_FOLLOW && ctrlOn && ls >= 0 && ls < MAXN && alive[ls] && ids[ls] == ctrlId)
+                {
+                    Local(px_, py_, pz_, hx, hy, hz, OPos(ls, 0), OPos(ls, 1), OPos(ls, 2), out double odx_, out double ody_, out double od_);
+                    if (od_ > 5.0) { rallyD = od_; turn += math.max(-0.3, math.min(0.3, math.atan2(ody_, odx_))) * 0.7; }
+                }
+                else
+                {
+                    bool gather = homeOrder == ORDER_GATHER;
+                    double gx = homeGoalX, gy = homeGoalY, gz = homeGoalZ;
+                    double leash = gather ? 4.0 : homeOrder == ORDER_GUARD ? 6.0 : 12.0, vseat = 1.0, vnear = 0.0;
+                    bool vill = homeOrder == ORDER_FREE && VillageGoal(i, LocalHour(px_, py_, sx, sy), out gx, out gy, out gz, out leash, out vseat, out vnear);
+                    if (!vill)
+                    {
+                        gx = homeGoalX; gy = homeGoalY; gz = homeGoalZ;
+                        leash = gather ? 4.0 : homeOrder == ORDER_GUARD ? 6.0 : 12.0;
+                        if (!gather) HomeOf(i, out gx, out gy, out gz);   // (its own nest: the home or an outpost)
+                    }
+                    Local(px_, py_, pz_, hx, hy, hz, gx, gy, gz, out double hdx_, out double hdy_, out double hd_);
+                    if (hd_ > leash) { double w = homeOrder == ORDER_FREE && !vill ? 0.15 : vill ? 0.5 : 0.3; turn += math.max(-w, math.min(w, math.atan2(hdy_, hdx_))); if (homeOrder != ORDER_FREE) rallyD = hd_; villWalk = vill; }
+                    else if (vill)
+                    {   // there: sit / sleep / work, and keep out of the fire
+                        villSeat = vseat;
+                        if (hd_ < vnear) { turn += math.max(-0.4, math.min(0.4, math.atan2(-hdy_, -hdx_))); villSeat = 1.0; }
+                    }
+                }
+            }
+            else if (tribeOf.IsCreated && tribeOf[i] > 0 && !ctrl && tribeMode[tribeOf[i] - 1] != TRIBE_NONE)
+            {   // a neighbouring tribe's member: to its tribe's goal (home, once it's carrying a raid's spoils)
+                int tb = tribeOf[i] - 1, md = tribeMode[tb];
+                bool back = md == TRIBE_RAID && carry[i] > 0.5 * CARRY_MAX;
+                double gx = back ? tribeHome[tb * 3] : tribeGoal[tb * 3], gy = back ? tribeHome[tb * 3 + 1] : tribeGoal[tb * 3 + 1], gz = back ? tribeHome[tb * 3 + 2] : tribeGoal[tb * 3 + 2];
+                double leash = TribeLeash(md);
+                Local(px_, py_, pz_, hx, hy, hz, gx, gy, gz, out double tdx_, out double tdy_, out double td_);
+                if (td_ > leash)
+                {
+                    double w = math.min(1.0, (td_ - leash) / leash + 0.3);
+                    turn += math.max(-0.3, math.min(0.3, math.atan2(tdy_, tdx_))) * w;
+                    if (md == TRIBE_RAID || md == TRIBE_MIGRATE) rallyD = td_;
+                }
             }
             else if (homeRange > 0.0 && !ctrl)
             {   // home range: past homeRange from its site it's turned back, harder the further out. The site moves with each
@@ -1629,6 +1882,30 @@ namespace EvolutionReplay.Sim
                 {
                     double w = math.min(1.0, (rd_ - hr) / (0.5 * hr));
                     turn += math.max(-0.3, math.min(0.3, math.atan2(rdy_, rdx_))) * w;
+                }
+            }
+            if (campMask != 0 && CampOn(CAMP_PEN) && !ctrl && !fly_now && diet < 0.5 && !homeBound[i] && (!tribeOf.IsCreated || tribeOf[i] == 0))
+            {   // the pen: a plant eater that wandered in meets the fence and turns back in
+                if (wallN >= 2) turn += PenWalls(px_, py_, pz_, hx, hy, hz);
+                else
+                {
+                    Local(px_, py_, pz_, hx, hy, hz, campAt[CAMP_PEN * 3], campAt[CAMP_PEN * 3 + 1], campAt[CAMP_PEN * 3 + 2], out double pdx_, out double pdy_, out double pd_);
+                    if (pd_ < PEN_R + 0.6 && pd_ > PEN_R - 1.2) turn += math.max(-0.6, math.min(0.6, math.atan2(pdy_, pdx_)));
+                }
+            }
+            if (torchN > 0 && light < TORCH_DARK && diet > 0.5 && !ctrl && !homeBound[i] && (!tribeOf.IsCreated || tribeOf[i] == 0))
+            {   // torches at night: a hunter turns away from the nearest one it comes near
+                double bd_ = TORCH_R; int bt_ = -1;
+                for (int q = 0; q < torchN; q++)
+                {
+                    double d_ = Dist3(campPts[TORCH_AT + q * 3], campPts[TORCH_AT + q * 3 + 1], campPts[TORCH_AT + q * 3 + 2], px_, py_, pz_);
+                    if (d_ < bd_) { bd_ = d_; bt_ = q; }
+                }
+                if (bt_ >= 0)
+                {
+                    Local(px_, py_, pz_, hx, hy, hz, campPts[TORCH_AT + bt_ * 3], campPts[TORCH_AT + bt_ * 3 + 1], campPts[TORCH_AT + bt_ * 3 + 2], out double tdx2_, out double tdy2_, out _);
+                    double away_ = math.atan2(-tdy2_, -tdx2_);
+                    turn += math.max(-0.6, math.min(0.6, away_)) * (1.0 - bd_ / TORCH_R + 0.3);
                 }
             }
             if (carry[i] > 0.0 && !ctrl)
@@ -1664,6 +1941,8 @@ namespace EvolutionReplay.Sim
                 if (hop[i] > 0) { hop[i] -= 1; spd += stats[si + 25]; }
             }
             spd *= 1.0 - 0.5 * math.abs(outv[0]);
+            if (villSeat < 1.0) spd = VillageSlow(spd, villSeat);
+            else if (villWalk && !wants_fly && !in_water) spd = VillageWalk(spd, st1);   // heading home for the evening / the night                 // sitting at the hearth, asleep in a hut, at work
             spd *= 0.55 + 0.45 * Young(i);                                        // young are slow...
             if (preg[i] > 0) spd *= 1.0 - 0.15 * (1.0 - preg[i] / (double)math.max(1L, gestTicks));   // ...and so is a mother near her time
             double slopeC = 0.0;
@@ -1701,6 +1980,8 @@ namespace EvolutionReplay.Sim
             energy[i] -= running; drain[i * DR] += running;
             // a harsher world (ramp): a narrower comfort band, and what's outside it costs more
             double stress = math.max(0.0, math.abs(temp_i - pref) - COMFORT * (1.0 - 0.25 * ramp)) * (burrowed[i] ? 0.5 : 1.0);
+            if (campMask != 0 && temp_i < pref && CampOn(CAMP_WINDBREAK) && CampDist(CAMP_WINDBREAK, px_, py_, pz_) < WIND_R) stress *= WIND_KEEP;
+            if (hutN > 0 && temp_i < pref && homeBound[i] && InHut(px_, py_, pz_)) stress = VillageSlow(stress, HUT_KEEP);
             double therm = THERM * (1.0 + 0.5 * ramp) * stress * st0 * need;     // (full ramp: 0.4 / x2 killed off the hunters, big and few, by ~30k ticks on 3 seeds of 3)
             energy[i] -= therm; drain[i * DR + 2] += therm;
             if (fireOn)
@@ -1920,7 +2201,9 @@ namespace EvolutionReplay.Sim
                                         if (take > 0.0) Act(i, ACT_PLANT, 14);
                                         // hoarding: a fed animal carries part of the fruit home (the player: all of it, on purpose); leaves aren't carried
                                         double share_ = browse ? 0.0 : meEat ? (ctrlStore ? 1.0 : 0.0)
-                                                      : energy[i] >= STORE_FED * stats[si + 3] ? genes[gi + G_HOARD] : 0.0;
+                                                      : energy[i] >= STORE_FED * stats[si + 3]
+                                                        ? (tribeOf.IsCreated && tribeOf[i] > 0 && tribeMode[tribeOf[i] - 1] == TRIBE_STORE ? math.max(genes[gi + G_HOARD], 0.6) : genes[gi + G_HOARD])
+                                                        : 0.0;
                                         double load_ = math.min(math.max(0.0, CARRY_MAX - carry[i]), gain_ * share_);
                                         if (load_ > 0.0) { carry[i] += load_; gain_ -= load_; xstat[10] += load_; }
                                         energy[i] += gain_; intake[i] += gain_;
@@ -2060,7 +2343,7 @@ namespace EvolutionReplay.Sim
                     Act(i, ACT_BITE, 14);
                     energy[i] -= 0.03;
                     poison[i] += skinBite * SKIN_BITE * math.max(0.0, genes[ga + 33] - SimTables.POISON_FROM);   // the skin's stored toxin only (tolerance alone poisons no one)
-                    double dmg = stats[si + 14] * Young(i) * (meEat ? 1.0 + ctrlWeapon : 1.0) - 0.5 * (stats[sa + 5] - 0.6 * genes[ga + 15] * (stats[si + 15] + stats[si + 30]));
+                    double dmg = stats[si + 14] * Young(i) * (meEat ? 1.0 + ctrlWeapon : 1.0) * (campMask != 0 && CampOn(CAMP_WORKSHOP) && (meEat || homeBound[i]) ? TOOL_HIT : 1.0) - 0.5 * (stats[sa + 5] - 0.6 * genes[ga + 15] * (stats[si + 15] + stats[si + 30]));
                     energy[i] -= stats[sa + 12] * math.max(0.0, 1.0 - 0.3 * genes[gi + 15]);
                     dmg *= 1.0 + PACK_BONUS * math.min(3L, soc[soa + SOC_BITTEN]);
                     soc[soa + SOC_BITTEN] += 1;
@@ -2149,7 +2432,9 @@ namespace EvolutionReplay.Sim
                     // An egg-layer with nowhere to lay waits (it walks on and tries again), it never falls back to live birth.
                     double pe = math.saturate((genes[gi + G_NEST] - 0.4) / 0.2);
                     // bound to the player's home: lay there (wait until back within reach of it), so nests gather into a colony
-                    if (pe > 0.0 && homeOn && homeBound[i] && !me && Dist3(px, py, pz, homeX, homeY, homeZ) > HOME_NEST) return;
+                    if (pe > 0.0 && homeOn && homeBound[i] && !me && HomeDist(i, px, py, pz) > HOME_NEST) return;
+                    if (pe > 0.0 && !me && tribeOf.IsCreated && tribeOf[i] > 0 && tribeMode[tribeOf[i] - 1] != TRIBE_NONE
+                        && Dist3(px, py, pz, tribeHome[(tribeOf[i] - 1) * 3], tribeHome[(tribeOf[i] - 1) * 3 + 1], tribeHome[(tribeOf[i] - 1) * 3 + 2]) > HOME_NEST) return;
                     if (pe > 0.0 && Rnd() < pe) { if (parB) Op(OP_LAY, i, mate); else TryLay(i, mate); return; }
                 }
                 else if (Rnd() < genes[gi + G_NEST] * nestScale && TryLay(i, mate)) return;
@@ -2305,7 +2590,8 @@ namespace EvolutionReplay.Sim
             ink_flash[slot] = 0; act[slot] = 0; still[slot] = 0; burrowed[slot] = false; hyd[slot] = 0.8; gut[slot * 3] = -1;
             grow0[slot] = g0; preg[slot] = 0; pregE[slot] = 0.0; nestOf[slot] = -1; mateWait[slot] = 0;
             pregMate[slot] = false; rally[slot] = 0; carry[slot] = 0.0;
-            homeBound[slot] = pslot >= 0 && pslot < MAXN && homeBound[pslot];     // a colony's young stay with it
+            homeBound[slot] = pslot >= 0 && pslot < MAXN && homeBound[pslot] && !homeFull;     // a colony's young stay with it (room allowing)
+            if (tribeOf.IsCreated) tribeOf[slot] = pslot >= 0 && pslot < MAXN ? tribeOf[pslot] : 0;     // and a tribe's
             double ox_ = rng.Normal() * spread, oy_ = rng.Normal() * spread;
             OffsetPoint(x, y, z, ox_, oy_, out double qx, out double qy, out double qz);
             pos[slot * 3] = qx; pos[slot * 3 + 1] = qy; pos[slot * 3 + 2] = qz;
@@ -2533,15 +2819,89 @@ namespace EvolutionReplay.Sim
             if (nEv < nEvMax) Ev(EV_NEST_LOST, k, cause);
         }
 
+        /// <summary>A fruit plant in the player's grove (GROVE_R of it) is tended: its fruit grows GROVE_GROW x as fast.
+        /// Out of line (see GrowRain: Plant's own sum is left alone).</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        void Tended(int b, double slow, double leafy)
+        {
+            if (!CampOn(CAMP_GROVE) || CampDist(CAMP_GROVE, bpos[b * 3], bpos[b * 3 + 1], bpos[b * 3 + 2]) > GROVE_R) return;
+            berries[b] = math.min(BERRY_MAX, berries[b] + (GROVE_GROW - 1.0) * 0.012 * bfert[b] * 1.3 * bgrow[b] * (0.3 + 0.7 * bvig[b]) * bmul[b] * slow
+                                                        * Flesh(bpg[b * NPG + PG_SU]) * (0.4 + 0.6 * leafy));
+        }
+
+        /// <summary>The player's camp, once a tick (serial, after the stores spoil): the rack dries the carcasses round it
+        /// into its meat store, and the weir's trap fills with fish while it stands in water.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        void CampTick()
+        {
+            if (CampOn(CAMP_RACK))
+            {
+                double rx = campAt[CAMP_RACK * 3], ry = campAt[CAMP_RACK * 3 + 1], rz = campAt[CAMP_RACK * 3 + 2];
+                double dried = 0.0;
+                for (int c = 0; c < NCAR; c++)
+                {
+                    if (cmeat[c] <= 0.0 || Dist3(cpos[c * 3], cpos[c * 3 + 1], cpos[c * 3 + 2], rx, ry, rz) > RACK_R) continue;
+                    double d = math.min(cmeat[c], RACK_DRY);
+                    cmeat[c] -= d; dried += d;
+                    if (cmeat[c] < 0.3) { dried += cmeat[c]; cmeat[c] = 0.0; }
+                }
+                if (dried > 0.0) CampStore(rx, ry, rz, dried, 1e9);
+            }
+            if (CampOn(CAMP_WEIR))
+            {
+                double wx = campAt[CAMP_WEIR * 3], wy = campAt[CAMP_WEIR * 3 + 1], wz = campAt[CAMP_WEIR * 3 + 2];
+                if (wsd[CellOf(wx, wy, wz, NWW)] > 0.0) CampStore(wx, wy, wz, WEIR_RATE, WEIR_MAX);
+            }
+        }
+
+        /// <summary>Into the camp's meat store at (x, y, z) (one within 1.5 there, else a new one in your kind's colour),
+        /// up to `cap` in it.</summary>
+        void CampStore(double x, double y, double z, double amount, double cap)
+        {
+            int best = -1, free = -1; double bd = 1.5;
+            int hi = (int)glob[5];
+            for (int s = 0; s < hi; s++)
+            {
+                if (storeFood[s] > 0.0)
+                {
+                    if (storeMeat[s] == 0) continue;
+                    double d = Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], x, y, z);
+                    if (d < bd) { bd = d; best = s; }
+                }
+                else if (free < 0) free = s;
+            }
+            if (free < 0 && hi < NSTORE) free = hi;
+            int q = best >= 0 ? best : free;
+            if (q < 0) return;
+            if (best < 0)
+            {
+                storePos[q * 3] = x; storePos[q * 3 + 1] = y; storePos[q * 3 + 2] = z; storeEaten[q] = 0.0; storeMeat[q] = 1;
+                storeCol[q * 3] = campColR; storeCol[q * 3 + 1] = campColG; storeCol[q * 3 + 2] = campColB;
+            }
+            storeFood[q] = math.min(math.max(storeFood[q], cap), storeFood[q] + amount);
+            if (q >= glob[5]) glob[5] = q + 1;
+        }
+
         /// <summary>Once a tick, after the animals: each clutch incubates (a den twice as fast with its parent resting in
         /// it; a mound by the warmth around it, stalling in the cold; spawn as long as there is water; a high nest as
         /// long as its tree lives), herds trample mounds, and ripe clutches hatch.</summary>
         void NestTick()
         {
             int shi = (int)glob[5];
-            for (int s = 0; s < shi; s++) if (storeFood[s] > 0.0) { storeFood[s] *= storeKeep; if (storeFood[s] < 0.05) storeFood[s] = 0.0; }
+            for (int s = 0; s < shi; s++)
+                if (storeFood[s] > 0.0)
+                {
+                    bool kept = larderOn && Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], larderX, larderY, larderZ) < LARDER_R;
+                    if (campMask != 0 && !kept && storeMeat[s] != 0) kept = true;           // dried meat, fish in the trap: kept as in a larder
+                    if (campMask != 0 && CampOn(CAMP_GRANARY) && CampDist(CAMP_GRANARY, storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2]) < LARDER_R)
+                        storeFood[s] *= storeKeepGranary;
+                    else
+                    storeFood[s] *= kept ? storeKeepLarder : storeKeep;
+                    if (storeFood[s] < 0.05) storeFood[s] = 0.0;
+                }
             while (shi > 0 && storeFood[shi - 1] <= 0.0) shi--;
             glob[5] = shi;
+            if (campMask != 0) CampTick();
             for (int k = 0; k < NNEST; k++)
             {
                 if (neggs[k] <= 0) continue;

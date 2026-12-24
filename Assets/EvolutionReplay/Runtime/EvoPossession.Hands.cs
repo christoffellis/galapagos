@@ -190,21 +190,23 @@ namespace EvolutionReplay
             bool lava = false;
             if (!fromHearth && (fire == null || !fire.NearFire(HandsAt(run, out _), CatchFromEdge + fire.CellHalf, out lava))) return;
             torchAll = torchLeft = BurnTime(held);
-            bool first = !everLit; everLit = true;
+            bool first = !everLit; everLit = true; tribes.fireKnowers.Add(id);
             journal.Done("fire");
             string from = fromHearth ? "your hearth" : lava ? "the lava" : "the flames";
             notice = first ? $"You hold your {held.Name} to {from} and it catches: you have fire! It burns about {torchAll / 60f:0.#} min"
                            : $"Your {held.Name} catches from {from}";
         }
         bool everLit;
-        /// <summary>You've had a stick burning (fire is known: a hearth can be built at home).</summary>
+        /// <summary>You've had a stick burning (fire is known: a hearth can be built at home). Known by the animal, not the
+        /// line: an heir knows it only if it learned it (EvoTribes.fireKnowers: watching someone tend a flame).</summary>
         public bool FireKnown => everLit;
 
         /// <summary>Testing (editor: F9, or Tools > Evolution Replay > Test: fire + hearth kit): a home where you stand if
-        /// you have none, fire known, and a burning twig in your hand. Then walk 3-10 m off and hold Q for the hearth.</summary>
+        /// you have none, fire known, and a burning twig in your hand. Then walk 7-10 m off, hold Q and pick the hearth.</summary>
         public void TestFireKit(SimRun run, ReplayData data)
         {
             if (run == null || !AliveIn(run)) { notice = "Test kit: take over a living animal first"; return; }
+            unlockAll = true;                          // (testing: every building in the menu)
             ref var k = ref run.k;
             if (!k.homeOn) Rally(run, data, true);
             var at = HandsAt(run, out _);
@@ -213,14 +215,14 @@ namespace EvolutionReplay
                 if (Holding) DropHeld(run);
                 held = cover.MakeItem(EvoGroundCover.TestTwig, at);
             }
-            everLit = true;
+            everLit = true; tribes.fireKnowers.Add(id);
             if (Holding && !held.IsRock) { torchAll = torchLeft = BurnTime(held); }
-            notice = Holding ? "Test kit: home here, fire known, a burning twig in hand · walk 3-10 m off and hold Q for a hearth"
-                             : "Test kit: home here, fire known (no ground cover for a twig) · walk 3-10 m off and hold Q";
+            notice = Holding ? "Test kit: home here, fire known, a burning twig in hand · walk 7-10 m off, hold Q and pick the hearth"
+                             : "Test kit: home here, fire known (no ground cover for a twig) · walk 7-10 m off, hold Q and pick the hearth";
         }
 
         // ------------------------------------------------------------ the hearth
-        // Once you know fire: hold Q within HearthRange of your home to build a hearth there (a ring of stones round a
+        // Once you know fire: pick it from the build menu (hold Q, EvoPossession.Build) within HearthRange of your home to build a hearth there (a ring of stones round a
         // fire bed). Built holding a burning stick, it's lit; else bring one to it. A lit hearth lights sticks held to it.
         public const float HearthRange = 10f, HearthMinFromHome = 6.5f;   // the home's ring grows to ~5.6 m; the hearth reaches ~1.5 m toward it
         public bool hearthOn, hearthLit;
@@ -231,20 +233,6 @@ namespace EvolutionReplay
         public float HearthBuildT => hearthMadeAt < 0f ? -1f : Time.realtimeSinceStartup - hearthMadeAt;
         public float HearthGatherT => hearthT;
         public Vector3 HearthGatherAt => hearthGatherAt;
-
-        /// <summary>Does holding Q here mean a hearth? False: no (a home as before). True with why: yes, but not here.</summary>
-        bool HearthHere(SimRun run, out string why)
-        {
-            why = null;
-            ref var k = ref run.k;
-            if (!FireKnown || !k.homeOn || hearthOn) return false;
-            double d = SimPlanet.Dist3(k.pos[slot * 3], k.pos[slot * 3 + 1], k.pos[slot * 3 + 2], k.homeX, k.homeY, k.homeZ);
-            if (d > HearthRange) return false;
-            if (k.last_spd[slot] > 0.05) why = "Stand still to build a hearth here";
-            else if (d < HearthMinFromHome) why = "Too close to the nest for a fire: step out a little";
-            else if (InWater(k)) why = "Too wet for a hearth";
-            return true;
-        }
 
         void BuildHearth(SimRun run)
         {

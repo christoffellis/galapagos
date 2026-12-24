@@ -130,6 +130,7 @@ Shader "Evolution/Grass"
             wp = root + (wp - root) * k;
         }
         wp = root + (wp - root) * EvoBurnGrassK(root);      // burnt off by a fire, growing back (EvoBurn.hlsl)
+        wp = root + (wp - root) * (1 - EvoPathK(root));     // worn away on the village's paths
         return GrassWind(wp, root, g.y, g.z);
     }
     ENDHLSL

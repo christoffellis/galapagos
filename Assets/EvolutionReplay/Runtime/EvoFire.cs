@@ -34,6 +34,13 @@ namespace EvolutionReplay
         public int drawn;
         /// <summary>The player's hearth (EvoNests draws its stones): where, and how strongly it burns (0: cold / none).</summary>
         public Vector3 hearthP; public float hearthLit;
+        /// <summary>The flame tips of your torches (EvoNests.TorchTips: on the ground position, up 1.62 m), each burning.</summary>
+        public readonly List<Vector3> torchTips = new List<Vector3>();
+        /// <summary>Each torch's flame colour (a = 0: an ordinary flame), as torchTips.</summary>
+        public readonly List<Color> torchTints = new List<Color>();
+        /// <summary>Each torch's flame size (1 a standing torch; the pen's small ones less), as torchTips.</summary>
+        public readonly List<float> torchSizes = new List<float>();
+        static readonly int TintId = Shader.PropertyToID("_Tint");
 
         // what burns now (rebuilt each frame from the replay or the run)
         readonly List<int> now = new List<int>(1024);
@@ -286,7 +293,7 @@ namespace EvolutionReplay
 
         /// <summary>A flame on the end of a held stick: tip is where it burns (world), up the way it rises, size its height;
         /// strength 0..1 (it dies down as the stick burns out). Its soot and embers are the shader's; its light falls on what's around.</summary>
-        public void Torch(Vector3 tip, Vector3 up, float size, float strength, EvoCreatures creatures, float seed = 0f)
+        public void Torch(Vector3 tip, Vector3 up, float size, float strength, EvoCreatures creatures, float seed = 0f, Color tint = default)
         {
             if (strength <= 0f) return;
             float t = Time.time;
@@ -300,13 +307,15 @@ namespace EvolutionReplay
                 float hs = size * (0.4f + 0.6f * strength);
                 flameProps ??= new MaterialPropertyBlock();
                 flameProps.SetFloat(SeedId, seed);
+                flameProps.SetVector(TintId, tint.a > 0f ? (Vector4)tint.linear : new Vector4(1, 1, 1, 0));
                 var rpf = rpFlame; rpf.matProps = flameProps;
                 // the flame fills the lower ~65% of its box; above it the shader's soot and embers
                 Graphics.RenderMesh(rpf, flameQuad, 0, Matrix4x4.TRS(tip - up * (0.05f * hs), face, new Vector3(hs * 1.1f, hs * 1.55f, hs * 1.1f)));
             }
             else if ((flame.near ?? ember.near) is Mesh mesh)                    // no shader: the old mesh flame
                 Graphics.RenderMesh(rpFx, mesh, 0, Matrix4x4.TRS(tip - up * (0.1f * h), spin, new Vector3(h * 0.8f, h, h * 0.8f)));
-            creatures?.AddGlow(tip + up * (0.4f * h), 3f + 3f * strength, FlameLight * (1.3f * strength * flick), 0.8f);
+            var light = tint.a > 0f ? Color.Lerp(FlameLight, tint, tint.a) : FlameLight;
+            creatures?.AddGlow(tip + up * (0.4f * h), 3f + 3f * strength, light * (1.3f * strength * flick), 0.8f);
         }
 
         // ------------------------------------------------------------ what burns now
@@ -470,8 +479,16 @@ namespace EvolutionReplay
             Shader.SetGlobalVectorArray(VentsId, ventsGpu);
             Shader.SetGlobalFloat(VentNId, nv);
 
+            if (hearthLit > 0f && (hearthP - camPos).sqrMagnitude < 260f * 260f)
+            {   // the hearth's smoke: a thin column you can see from across the land, leaning off with its drift
+                var hu = hearthP.normalized;
+                if (plumeMat != null) Wisp(hearthP + hu * 0.3f, hu, 4171, 3.6f, 10f);
+                else Smoke(hearthP + hu * 0.4f, hu, 4171, time * 0.8f, 5, 11f, 0.8f, (hearthP - camPos).sqrMagnitude < 40f * 40f);
+            }
             if (hearthLit > 0f && (hearthP - camPos).sqrMagnitude < maxDist * maxDist)
                 Torch(hearthP + hearthP.normalized * 0.05f, hearthP.normalized, 1.0f, hearthLit, creatures, 17.3f);
+            for (int q = 0; q < torchTips.Count; q++)
+                if ((torchTips[q] - camPos).sqrMagnitude < maxDist * maxDist) Torch(torchTips[q], torchTips[q].normalized, 0.42f * (q < torchSizes.Count ? torchSizes[q] : 1f), 1f, creatures, 31.7f + q * 5.3f, q < torchTints.Count ? torchTints[q] : default);
             Flush(fx, rpFx);
             Flush(solid, rpSolid);
         }
@@ -505,6 +522,18 @@ namespace EvolutionReplay
             var rp = rpPlume; rp.matProps = plumeProps;
             // on a fixed heading (never turned to the camera: it's a volume)
             Graphics.RenderMesh(rp, flameQuad, 0, Matrix4x4.TRS(p - up * 2f, Quaternion.FromToRotation(Vector3.up, up), new Vector3(w, h, w)));
+        }
+
+        /// <summary>A thin wisp of smoke over a fire at p (the volcano's plume shader at its quietest, w across, h high).</summary>
+        void Wisp(Vector3 p, Vector3 up, int seed, float w, float h)
+        {
+            if (flameQuad == null) return;
+            float a = H(seed, 8) * Mathf.PI * 2f;
+            plumeProps.SetFloat(EruptId, 0.3f);                // (a little ash in it: wood smoke, greyer than steam)
+            plumeProps.SetFloat(SeedId, H(seed, 3) * 37f);
+            plumeProps.SetVector(WindId, new Vector4(Mathf.Cos(a), 0f, Mathf.Sin(a), 0f));
+            var rp = rpPlume; rp.matProps = plumeProps;
+            Graphics.RenderMesh(rp, flameQuad, 0, Matrix4x4.TRS(p, Quaternion.FromToRotation(Vector3.up, up), new Vector3(w, h, w)));
         }
 
         /// <summary>A column of n smoke puffs over p, each rising to height and growing (to `size` across) on its own phase,

@@ -6,14 +6,16 @@ using Unity.VectorGraphics;
 namespace EvolutionReplay
 {
     /// <summary>The game's icons: water, food, the three journal pillars (Social, Hands, Range), and breeding (a heart:
-    /// ready; a little one: expecting), and the lifespan (an hourglass, once it is getting old). Each is a thick rounded line in one colour on a white disc (StreamingAssets/EvolutionReplay/Icons), so it reads on any ground or sky. They're parsed and
+    /// ready; a little one: expecting), and the lifespan (an hourglass, once it is getting old), and the build menu's three (a nest, a hearth, a larder: EvoPossession.Build), and the tribe's four orders (EvoPossession.Tribe). Each is a thick rounded line in one colour on a white disc (StreamingAssets/EvolutionReplay/Icons), so it reads on any ground or sky. They're parsed and
     /// tessellated with Unity's vector graphics module and filled on the CPU (4x supersampled, mipmapped) into a texture
     /// once, the first time each is drawn: no importer settings or vector shaders involved, so the .svg files are the
     /// source to edit.</summary>
     public static class EvoIcons
     {
-        public enum Icon { Water, Food, Social, Hands, Range, Breed, Child, Age }
-        static readonly string[] Files = { "water", "food", "social", "hands", "range", "breed", "child", "age" };
+        public enum Icon { Water, Food, Social, Hands, Range, Breed, Child, Age, BuildNest, BuildHearth, BuildLarder, OrderFree, OrderFollow, OrderGather, OrderGuard,
+                           BuildWindbreak, BuildRack, BuildGrove, BuildPen, BuildWeir, BuildWorkshop, BuildMarker, BuildGranary, BuildLocked, BuildUnknown, BuildBack, BuildTorch, BuildOutpost, BuildPath, BuildAxe, BuildHammer }
+        static readonly string[] Files = { "water", "food", "social", "hands", "range", "breed", "child", "age", "build_nest", "build_hearth", "build_larder", "order_free", "order_follow", "order_gather", "order_guard",
+            "build_windbreak", "build_rack", "build_grove", "build_pen", "build_weir", "build_workshop", "build_marker", "build_granary", "build_locked", "build_unknown", "build_back", "build_torch", "build_outpost", "build_path", "build_axe", "build_hammer" };
         static readonly Texture2D[] tex = new Texture2D[Files.Length];
         static readonly bool[] tried = new bool[Files.Length];
         /// <summary>Texture size (pixels); the HUD draws them smaller, through the mipmaps.</summary>

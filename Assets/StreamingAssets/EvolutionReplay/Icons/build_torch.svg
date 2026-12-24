@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- Build a torch: a flame on a stick with its bound head (round ends and joins), on a white disc -->
+  <circle cx="32" cy="32" r="30" fill="#ffffff"/>
+  <g fill="none" stroke="#f57d4a" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M32 30 V52"/>
+    <path d="M25 30 H39"/>
+    <path d="M32 9 C37 14 39 18 39 21 C39 25 36 28 32 28 C28 28 25 25 25 21 C25 18 27 14 32 9 Z"/>
+  </g>
+</svg>

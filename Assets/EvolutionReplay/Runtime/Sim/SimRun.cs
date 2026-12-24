@@ -558,6 +558,9 @@ namespace EvolutionReplay.Sim
             k.mateGenes = new NativeArray<double>(N * NG, P); k.pregMate = new NativeArray<bool>(N, P);
             k.pregMateId = new NativeArray<long>(N, P);
             k.homeBound = new NativeArray<bool>(N, P); k.rally = new NativeArray<long>(N, P);
+            k.tribeOf = new NativeArray<int>(N, P); k.tribeMode = new NativeArray<int>(SimKernel.NTRIBE, P);
+            k.tribeHome = new NativeArray<double>(SimKernel.NTRIBE * 3, P); k.tribeGoal = new NativeArray<double>(SimKernel.NTRIBE * 3, P);
+            k.tribeStolen = new NativeArray<double>(SimKernel.NTRIBE, P);
             k.intake = new NativeArray<double>(N, P);
             k.plankS = new NativeArray<double>(nwc, P); k.plankT = new NativeArray<long>(nwc, P);
             for (int c = 0; c < nwc; c++) k.plankT[c] = -1;                // full everywhere to start
@@ -569,7 +572,8 @@ namespace EvolutionReplay.Sim
             k.carry = new NativeArray<double>(N, P); k.storePos = new NativeArray<double>(SimKernel.NSTORE * 3, P);
             k.storeFood = new NativeArray<double>(SimKernel.NSTORE, P); k.storeCol = new NativeArray<double>(SimKernel.NSTORE * 3, P);
             k.storeEaten = new NativeArray<double>(SimKernel.NSTORE, P);
-            k.storeKeep = Math.Pow(0.5, 1.0 / SimKernel.STORE_HALF);
+            k.storeMeat = new NativeArray<byte>(SimKernel.NSTORE, P); k.campAt = new NativeArray<double>(SimKernel.NCAMP * 3, P); k.campPts = new NativeArray<double>(SimKernel.NCAMPPTS, P);
+            k.storeKeep = Math.Pow(0.5, 1.0 / SimKernel.STORE_HALF); k.storeKeepLarder = Math.Pow(0.5, 1.0 / (SimKernel.STORE_HALF * SimKernel.LARDER_KEEP)); k.storeKeepGranary = Math.Pow(0.5, 1.0 / (SimKernel.STORE_HALF * SimKernel.GRANARY_KEEP));
             k.site = new NativeArray<double>(N * 3, P);
             // constant tables
             var pi = new long[PARTS.Length]; var pm = new double[PARTS.Length]; var pu = new double[PARTS.Length];

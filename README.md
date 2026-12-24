@@ -1,7 +1,8 @@
 # Galapagos
 
 An evolution sim and game in Unity (6000.6.4f1): creatures evolve on a living planet while you watch, or you take one
-over and play. The project lives in `Assets/EvolutionReplay` (see its [README](Assets/EvolutionReplay/README.md)).
+over and play. The project lives in `Assets/EvolutionReplay`. Its [README](Assets/EvolutionReplay/README.md) is an index: it says which doc covers each area
+(the sim, bodies, world, game, tribal stage, builds...) and which code to start in.
 
 ## Builds
 

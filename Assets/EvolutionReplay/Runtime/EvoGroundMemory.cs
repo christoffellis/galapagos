@@ -21,6 +21,12 @@ namespace EvolutionReplay
         // the player's home (live play, set by EvoReplayDirector): the ground round it reads as a well-used nesting ground
         // from the day it's made (trampled, bedded), out to homeR, before any nest is laid there
         public bool homeOn; public Vector3 homeP; public float homeR = 5f;
+        // the village's walkways (live play, set by EvoReplayDirector.CampPaths): curving paths as short segments (a, b,
+        // w the half width, m) and open clearings (p, r) round the busy spots; the ground cover reads both as trodden earth
+        public readonly System.Collections.Generic.List<(Vector3 a, Vector3 b, float w)> paths = new System.Collections.Generic.List<(Vector3, Vector3, float)>();
+        public readonly System.Collections.Generic.List<(Vector3 p, float r)> clearings = new System.Collections.Generic.List<(Vector3, float)>();
+        /// <summary>A walkway's traffic inside it; it frays out over PathFray (m) past its edge.</summary>
+        public const float PathTraffic = 24f, PathFray = 0.8f;
 
         public EvoGroundMemory(ReplayData data)
         {
@@ -62,7 +68,18 @@ namespace EvolutionReplay
         public float Traffic(Vector3 pU, float tick)
         {
             int c = EvoPlanet.CellOf(EvoPlanet.ToSim(pU), N);
-            return Decayed(walk[c], tick - walkT[c], window);
+            float v = Decayed(walk[c], tick - walkT[c], window);
+            float edge = 1e5f;   // signed distance to the walkways' edge (< 0 inside)
+            for (int q = 0; q < paths.Count; q++) edge = Mathf.Min(edge, SegDist(pU, paths[q].a, paths[q].b) - paths[q].w);
+            for (int q = 0; q < clearings.Count; q++) edge = Mathf.Min(edge, (pU - clearings[q].p).magnitude - clearings[q].r);
+            if (edge < PathFray) v = Mathf.Max(v, PathTraffic * Mathf.Clamp01(1f - edge / PathFray));
+            return v;
+        }
+
+        static float SegDist(Vector3 p, Vector3 a, Vector3 b)
+        {
+            var ab = b - a; float t = Mathf.Clamp01(Vector3.Dot(p - a, ab) / Mathf.Max(1e-6f, ab.sqrMagnitude));
+            return (p - (a + ab * t)).magnitude;
         }
 
         /// <summary>Nests laid by the tick (they're kept in laying order): each marks its spot and a ring round it.</summary>
