@@ -26,7 +26,8 @@ namespace EvolutionReplay
             get
             {
                 if (online != null) return online;
-                online = new EvoOnlineUI { notify = OnlineNotify, onChoose = ChooseStart, onLoad = LoadIntoDesign, onSpawn = SpawnPopulation };
+                online = new EvoOnlineUI { notify = OnlineNotify, onChoose = ChooseStart, onLoad = LoadIntoDesign, onSpawn = SpawnPopulation, onHost = NetHost, onJoin = NetJoin, onLeave = NetLeave,
+                                             worlds = SavedWorlds, onSaveWorld = SaveWorld, onOpenWorld = OpenWorld, onDeleteWorld = DeleteWorld };
                 GalapagosAuth.Warm();
                 return online;
             }
@@ -39,6 +40,7 @@ namespace EvolutionReplay
         void OnGUI()
         {
             OnGUIMain();
+            if (!menuOpen && !loading && revealStart < 0f) NetGUI();
             if (online != null && !menuOpen && !loading && revealStart < 0f) online.Draw();
             // the frame is painted: the sim may run on (its thread) until the next Update takes it back
             if (Event.current.type == EventType.Repaint) ReleaseLive(Time.deltaTime, 1);
@@ -51,7 +53,7 @@ namespace EvolutionReplay
             bool open = OnlineOpen;
             if (rig != null) rig.keysBlocked = open;
             if (creatorOpen && studioPhase == StudioPhase.Up) Cursor.visible = open;
-            if (open && !onlinePaused && liveRun != null && playing && !creatorOpen && !menuOpen) { onlinePaused = true; playing = false; }
+            if (open && !Together && !onlinePaused && liveRun != null && playing && !creatorOpen && !menuOpen) { onlinePaused = true; playing = false; }
             else if (!open && onlinePaused) { onlinePaused = false; playing = true; }
         }
 
@@ -238,6 +240,7 @@ namespace EvolutionReplay
         void SpawnPopulation(CreatureRecord r, int n)
         {
             if (liveRun == null) { OnlineNotify("Spawning needs a live world"); return; }
+            if (Guest) { Notify("Only the host can do that"); return; }
             var f = CreatureCodec.Founder(r);
             if (f == null) { Notify($"\"{r.name}\" can't be spawned"); return; }
             double[] near;
@@ -272,26 +275,43 @@ namespace EvolutionReplay
             EvoUI.Round(StudioSaveRect, EvoUI.Hairline, 18f, 1f); EvoUI.Round(StudioLoadRect, EvoUI.Hairline, 18f, 1f);
         }
 
-        /// <summary>Watching: a row on the panel (spawn a population, your animals, the account). Returns its height.</summary>
-        float HudOnlineRow(float x, float y, float w)
+        /// <summary>The watching panel's Menu drawer: worlds, animals, playing together, the account, and how to get about.
+        /// Returns its height.</summary>
+        float HudMenu(float x, float y, float w)
         {
-            if (liveRun == null) return 0f;
-            var soft = new Color(EvoUI.Ink.r, EvoUI.Ink.g, EvoUI.Ink.b, 0.07f);
-            if (EvoUI.Button(new Rect(x, y, 140, 30), "Spawn population", EvoUI.Teal, EvoUI.centreSmallLight)) OpenSpawn();
-            if (EvoUI.Button(new Rect(x + 148, y, 112, 30), "Your animals", soft, EvoUI.centreSmall)) Online.OpenLibrary(LibraryMode.Manage);
-            string acc = GalapagosAuth.SignedIn ? "Profile" : "Sign in";
-            if (EvoUI.Button(new Rect(x + w - 84, y, 84, 30), acc, soft, EvoUI.centreSmall)) Online.OpenAccount();
-            return 40f;
+            float y0 = y;
+            if (liveRun != null)
+            {
+                var soft = new Color(EvoUI.Ink.r, EvoUI.Ink.g, EvoUI.Ink.b, 0.07f);
+                float bw = (w - 8f) * 0.5f; int n = 0;
+                // two to a row, in order (a guest has fewer)
+                bool Item(string text)
+                {
+                    var r = new Rect(x + (n % 2) * (bw + 8f), y + (n / 2) * 38f, bw, 30f); n++;
+                    return EvoUI.Button(r, text, soft, EvoUI.centreSmall);
+                }
+                if (!Guest && Item("Save / open world")) OpenWorlds();
+                if (Item(EvolutionReplay.Net.EvoNet.Current?.code is string code ? $"Together: {code}" : "Play together")) Online.OpenTogether();
+                if (!Guest && Item("Spawn population")) OpenSpawn();
+                if (Item("Your animals")) Online.OpenLibrary(LibraryMode.Manage);
+                if (Item(GalapagosAuth.SignedIn ? "Profile" : "Sign in")) Online.OpenAccount();
+                y += (n + 1) / 2 * 38f + 2f;
+            }
+            GUI.Label(new Rect(x, y, w, 18), "drag: orbit  ·  wheel: zoom  ·  WASD: move", EvoUI.small);
+            GUI.Label(new Rect(x, y + 18f, w, 18), liveRun != null ? "click an animal: follow  ·  then Enter: play as it" : "click an animal: follow", EvoUI.small);
+            return y + 36f - y0;
         }
 
         /// <summary>Playing, paused: save yourself, spawn a population, your animals.</summary>
         void PauseOnlineRow(Rect r, float y)
         {
-            float bw = 170f, gap = 12f, x = r.center.x - (3 * bw + 2 * gap) * 0.5f;
+            float gap = 10f, bw = Mathf.Min(170f, (r.width - 40f - 3 * gap) / 4f), x = r.center.x - (4 * bw + 3 * gap) * 0.5f;
             var glass = new Color(1f, 1f, 1f, 0.14f);
             if (EvoUI.Button(new Rect(x, y, bw, 34f), "Save this animal", glass, EvoUI.centreLight)) OpenSaveAnimal(possess.id);
-            if (EvoUI.Button(new Rect(x + bw + gap, y, bw, 34f), "Spawn population", glass, EvoUI.centreLight)) OpenSpawn();
+            if (!Guest && EvoUI.Button(new Rect(x + bw + gap, y, bw, 34f), "Spawn population", glass, EvoUI.centreLight)) OpenSpawn();
             if (EvoUI.Button(new Rect(x + 2 * (bw + gap), y, bw, 34f), "Your animals", glass, EvoUI.centreLight)) Online.OpenLibrary(LibraryMode.Manage);
+            if (EvoUI.Button(new Rect(x + 3 * (bw + gap), y, bw, 34f), "Play together", glass, EvoUI.centreLight)) Online.OpenTogether();
+            if (!Guest && EvoUI.Button(new Rect(r.xMax - 172f, r.y + 20f, 152f, 34f), "Save / open world", glass, EvoUI.centreLight)) OpenWorlds();
         }
     }
 }

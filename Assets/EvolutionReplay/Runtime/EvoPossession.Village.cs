@@ -84,7 +84,7 @@ namespace EvolutionReplay
                 {
                     float a = (q * 137.508f + huts.Count * 53f) * Mathf.Deg2Rad;
                     p = (homeU + (f * Mathf.Cos(a) + s * Mathf.Sin(a)) * ring).normalized * R;
-                    if (Crowded(p, HutSize, -1) != null) continue;
+                    if (Crowded(p, HutSize, -1) != null || Crowded((p + (homeU - p).normalized * 2.6f).normalized * R, 0.7f, -1) != null) continue;      // (nor with something across its door)
                     bool bad = false;
                     foreach (var h in huts) if ((h - p).magnitude < 2f * HutSize + 0.9f) { bad = true; break; }
                     foreach (var o in outposts) if ((o - p).magnitude < OutpostSize + HutSize + 2f) { bad = true; break; }
@@ -101,7 +101,7 @@ namespace EvolutionReplay
         void HutsFollowHome(SimRun run, Vector3 homeU)
         {
             for (int q = huts.Count - 1; q >= 0; q--)
-                if ((huts[q] - homeU).magnitude > HutRings[HutRings.Length - 1] + 3f) { huts.RemoveAt(q); hutMadeAt.RemoveAt(q); }
+                if ((huts[q] - homeU).magnitude > HutRings[HutRings.Length - 1] + 3f) { huts.RemoveAt(q); hutMadeAt.RemoveAt(q); if (q < hutFace.Count) hutFace.RemoveAt(q); if (q < hutStyle.Count) hutStyle.RemoveAt(q); if (q < hutDesign.Count) hutDesign.RemoveAt(q); }
             HutsToSim(run);
         }
 

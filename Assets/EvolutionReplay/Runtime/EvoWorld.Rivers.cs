@@ -643,6 +643,14 @@ namespace EvolutionReplay
             return Mathf.Lerp(bank, h, t);
         }
 
+        /// <summary>Planet: is there water to get over at pU, however shallow, and the height of its surface (above BaseR)?</summary>
+        public bool WaterOver(Vector3 pU, out float surf)
+        {
+            var p = pU.normalized * BaseR; float g = HeightP(p); var ri = builtRivers;
+            if (ri != null && ri.Nearest(p, 1.5f, out float d, out float r, out surf) && d < r + 0.7f) return true;
+            surf = WaterOrGroundP(p); return surf - g > 0.04f;
+        }
+
         /// <summary>Planet: true where a river ribbon covers the ground (no grass or pebbles there).</summary>
         public bool UnderRiver(Vector3 pU) => UnderRiver(pU, 0f);
 

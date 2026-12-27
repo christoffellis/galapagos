@@ -112,6 +112,36 @@ namespace EvolutionReplay.Trees
             new[] { 0.093, 0.790, 0.725, 0.000, 0.643, 1.000, 0.422, -0.607, -1.200 },
             new[] { 1.000, 0.944, 0.540, -0.815, 0.563 }, new[] { 0.806, 0.989, 0.000, 0.410 });
 
+        /// <summary>Willow: a small tree whose branches bend down (their tropism), so it is drawn weeping (EvoPlants). ~6.9 m
+        /// and as wide; the same light over upkeep (1.36), fruit (~110) and cells (~500) as SmallTree, so no head start;
+        /// ~98% of its once-mutated copies are viable and ~99% of them still weep (treetrial/willow).</summary>
+        public static TreeGenome Willow() => Make("LBTBL", "BLFL", 0.100, 1.000, 0.195, 11,
+            new[] { 0.791, 0.081, 0.158, 0.000, 0.941, 0.446, 0.341, 0.060, -0.371 },
+            new[] { 0.743, 0.737, 0.698, 0.000, 0.842, 0.055, -0.602, -0.663, -0.081 },
+            new[] { 0.447, 0.593, 0.175, 0.238, 0.342, 0.234, 0.779, -0.916, -0.003 },
+            new[] { 0.200, 0.969, 0.435, 0.000, 0.666, 0.469, 0.670, 0.792, -0.590 },
+            new[] { 0.140, 0.610, 0.684, -0.586, 0.641 }, new[] { 0.943, 0.929, 0.503, 1.000 });
+
+        // ---- the large-leaved understory founders: low (~1.4 m), the same light over upkeep (1.73), fruit (64) and cells
+        // as Bush, so no head start; ~95% of once-mutated copies viable, ~98% still low and large-leaved (treetrial/willow).
+        // EvoPlants draws such plants with their own leaves, shaped by the leaf genes
+
+        /// <summary>Fern: long narrow deeply lobed leaves (drawn as fronds).</summary>
+        public static TreeGenome Fern() => Make("BB", "BFLF", 1.429, 0.850, 0.916, 17,
+            new[] { 0.892, 0.257, 0.365, 0.000, 0.361, 0.693, -0.729, 0.415, 0.107 },
+            new[] { 0.810, 0.637, 0.184, 0.000, 1.000, 0.600, 0.251, 0.453, -0.374 },
+            new[] { 0.887, 0.000, 0.000, 0.724, 0.409, 0.588, 0.309, 0.607, 0.419 },
+            new[] { 0.754, 0.044, 0.000, 0.000, 0.513, 1.000, -0.001, -0.772, -1.200 },
+            new[] { 1.000, 0.086, 0.800, -0.320, 0.968 }, new[] { 0.424, 0.293, 1.000, 0.001 });
+
+        /// <summary>Monstera: big broad deeply lobed leaves.</summary>
+        public static TreeGenome Monstera() => Make("BFB", "FBFLF", 1.417, 0.966, 1.000, 15,
+            new[] { 0.746, 0.364, 0.023, 0.000, 0.446, 0.365, -0.452, -0.654, 0.215 },
+            new[] { 0.695, 0.343, 0.243, 0.000, 1.000, 0.641, 0.654, 0.192, -0.105 },
+            new[] { 0.596, 0.000, 0.000, 0.799, 0.647, 0.301, 0.098, 1.170, 0.593 },
+            new[] { 0.689, 0.045, 0.341, 0.000, 1.000, 1.000, 0.775, -1.200, -0.679 },
+            new[] { 1.000, 0.860, 0.900, -0.134, 0.666 }, new[] { 0.273, 0.137, 0.073, 0.020 });
+
         static TreeGenome Make(string ruleT, string ruleB, double spread, double decay, double azimuth, int passes,
                                double[] T, double[] B, double[] L, double[] F, double[] leaf, double[] roots)
         {

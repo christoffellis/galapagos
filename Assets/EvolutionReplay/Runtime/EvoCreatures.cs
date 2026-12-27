@@ -145,6 +145,7 @@ namespace EvolutionReplay
             public uint rng;
             public int idle, idleLast, idleOther = -1, idleSeed, scratchLeg = -1;
             public float idleT, idleDur, idleGap = -1f, idleW, idleSide, stillT, exert, breathPh, clock, wetT, scanAt, scanX, scanZ, tilt;
+            public bool idleJob;                 // doing it because its job says so (JobIdle)
             public bool wasSwim, idleRear, lookPt, dusty;
             public float digEnv;                // digging a home: how far the raking forefoot is into its stroke (0..1..0)
             public float lookAmt, idleLift, idlePitch, idleRoll, idleBow, wag, tailStiff, breath, hackle, scratchW, faceAmt, leanK = 1f;
@@ -192,6 +193,9 @@ namespace EvolutionReplay
         /// <summary>Live play: animals carrying food home (SimKernel.carry), by id: true = meat (a haunch in the jaws), false =
         /// fruit (a bundle). Set by the director; drawn at the mouth while they aren't eating or biting.</summary>
         public readonly Dictionary<long, bool> carrying = new Dictionary<long, bool>();
+        public readonly HashSet<long> carryFish = new HashSet<long>();       // (of those, whose load is fish)
+        /// <summary>Live play: villagers at their work, by id: what they're doing (SimKernel.VK_*). Set by the director with `carrying`.</summary>
+        public readonly Dictionary<long, int> jobs = new Dictionary<long, int>();
         /// <summary>Live play: the player throwing (EvoPossession.ThrowT): who, and seconds into the swing (-1: none).</summary>
         public int throwId = -1; public float throwT = -1f;
         public float heldLit;                  // the held stick burns (0..1 strength; set by the director from EvoPossession)
@@ -535,7 +539,7 @@ namespace EvolutionReplay
             }
             float strideK = 4f * Mathf.Sin(legSwing * Mathf.Deg2Rad);
             // where every animal stands, all at once (a Burst job on the planet): the loop and the fight targets read it
-            spotsOk = world.SpotsAt(animals, ref animalSpots); spotsList = animals;
+            spotsOk = world.SpotsAt(animals, ref animalSpots); spotsList = animals; if (world.Planet) world.nests?.OnDecks(animals, spotsOk ? animalSpots : null);
             if (checkSpots && spotsOk) { checkSpots = false; spotCheck = CheckSpots(animals, cameraTarget); }
             EvoFrameProf.Lap(EvoFrameProf.C_SETUP, ref fp);
 
@@ -947,6 +951,7 @@ namespace EvolutionReplay
                 if (parallelPose && !watched && !hidden && !rest && holding == null && grasping == null && !playerEating)
                 {   // an ordinary animal: its parts are posed after the loop, on the worker threads (RunDeferred)
                     Defer(list, pose, ctx, spot, body, trunkScale, recol, ik, rec, fold, headInfo);
+                    DrawCarried(a, pose, tr, camD);
                     Lp(5, ref lt);
                     continue;
                 }
@@ -1052,20 +1057,7 @@ namespace EvolutionReplay
                     }
                     DrawEatenFruit(pose, ef);
                 }
-                else if (carrying.Count > 0 && pose.mouthOk && pose.act == 0 && camD < legHideDistance && world.nests != null && carrying.TryGetValue(a.id, out bool meat))
-                {   // carrying food home: in its jaws, along its head
-                    var dir = pose.mouthW - pose.neckW;
-                    if (dir.sqrMagnitude > 1e-8f)
-                    {
-                        var cUp = pose.mouthW.normalized;
-                        var fwd = dir.normalized;
-                        float sc = Mathf.Clamp(tr.S * 0.9f, 0.35f, 1.6f);
-                        var at = pose.mouthW + fwd * (0.05f * sc) - cUp * (0.04f * sc);
-                        // the haunch held across the jaws (its +X sideways), the bundle hanging under the chin
-                        var cRot = Quaternion.LookRotation(fwd, cUp);      // (the models' +X, along the haunch, lands sideways)
-                        world.nests.DrawCarry(meat, camD < 30f, Matrix4x4.TRS(meat ? at : at - cUp * (0.06f * sc), cRot, Vector3.one * sc));
-                    }
-                }
+                else DrawCarried(a, pose, tr, camD);
                 Lp(6, ref lt);
             }
             RunDeferred();
@@ -1253,6 +1245,22 @@ namespace EvolutionReplay
             d.flexOn = flexOn; d.fa = fa; d.fc = fc; d.fv = fv; d.fcx = fcx; d.finvL = finvL; d.fcy = fcy;
             d.bodyFlexA = bodyFlexA; d.bodyFlexB = bodyFlexB; d.jawFlexA = jawFlexA; d.jawFlexB = jawFlexB;
             d.outStart = dTotal; d.outCount = 0; dTotal += list.Count;
+        }
+
+        /// <summary>Food on its way home, in its jaws, along its head.</summary>
+        void DrawCarried(in AnimalState a, Pose pose, in Traits tr, float camD)
+        {
+            if (carrying.Count == 0 || !pose.mouthOk || pose.act != 0 || camD >= legHideDistance || world.nests == null || !carrying.TryGetValue(a.id, out bool meat)) return;
+            var dir = pose.mouthW - pose.neckW;
+            if (dir.sqrMagnitude <= 1e-8f) return;
+            var cUp = pose.mouthW.normalized;
+            var fwd = dir.normalized;
+            float sc = Mathf.Clamp(tr.S * 0.9f, 0.35f, 1.6f);
+            var at = pose.mouthW + fwd * (0.05f * sc) - cUp * (0.04f * sc);
+            // the haunch held across the jaws (its +X sideways), the bundle hanging under the chin
+            var cRot = Quaternion.LookRotation(fwd, cUp);      // (the models' +X, along the haunch, lands sideways)
+            if (carryFish.Contains(a.id)) world.nests.DrawFishCarried(Matrix4x4.TRS(at, cRot, Vector3.one * sc));
+            else world.nests.DrawCarry(meat, camD < 30f, Matrix4x4.TRS(meat ? at : at - cUp * (0.06f * sc), cRot, Vector3.one * sc));
         }
 
         void RunDeferred()
@@ -1642,7 +1650,7 @@ namespace EvolutionReplay
             {
                 // idle: this hind foot comes up to scratch at the flank, raking quickly once it's there
                 float sw = pose.scratchW, e = sw * sw * (3f - 2f * sw), r = a + b, osc = Mathf.Sin(pose.clock * 44f);
-                var at = pose.idle == IdDig ? pose.scratchLocal         // digging: the stroke is the motion (EvoCreatures.Idle)
+                var at = pose.idle == IdDig || pose.idle == IdWork ? pose.scratchLocal         // digging: the stroke is the motion (EvoCreatures.Idle)
                        : pose.scratchLocal + new Vector3(osc * 0.1f * r, Mathf.Abs(osc) * 0.05f * r, 0f) * Smooth(0.6f, 1f, sw);
                 footW = Vector3.Lerp(footW, body.MultiplyPoint3x4(at), e);
             }

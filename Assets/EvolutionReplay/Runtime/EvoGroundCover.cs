@@ -594,9 +594,11 @@ namespace EvolutionReplay
                 mb.Add(ball, Matrix4x4.TRS(new Vector3(0.32f, 0.05f, 0.08f), Quaternion.identity, new Vector3(0.07f, 0.05f, 0.09f)), bone, rng, 0.05f);
                 protos[(int)P.Bones] = mb.ToMesh("Evo Cover Bones");
             }
-            {   // a worn patch of trail: flattened bare earth
+            {   // a worn patch of trail: trodden chaff and crumbs of stem (the ground itself is worn by the ground shader)
                 var mb = MB();
-                mb.Add(cap, Matrix4x4.TRS(new Vector3(0, 0.004f, 0), Quaternion.identity, new Vector3(0.65f, 0.008f, 0.5f)), EvoPalette.Get(25), rng, 0.06f, 0.08f);
+                for (int q = 0; q < 11; q++)
+                    mb.Add(stalk, Matrix4x4.TRS(new Vector3((R() - 0.5f) * 1.1f, 0.006f, (R() - 0.5f) * 0.9f), Quaternion.Euler(88f, R() * 360f, 0), new Vector3(0.007f, 0.03f + 0.05f * R(), 0.007f)),
+                           Color.Lerp(EvoPalette.Get(4), EvoPalette.Get(24), R() * 0.8f), rng, 0.1f);
                 protos[(int)P.Trail] = mb.ToMesh("Evo Cover Trail");
             }
             {   // a burrow mound: heaped earth round a dark hole
@@ -1127,7 +1129,7 @@ namespace EvolutionReplay
                     P kind;
                     if (digs > 2f && U(h, 14) < 0.35f) kind = P.Mound;                     // where the diggers dig in
                     else if (U(h, 21) < nesty * 0.6f)                                         // where many nest: the ground shows it
-                        kind = w < 0.36f ? P.Bedding : w < 0.56f ? P.Stubble : w < 0.71f ? P.Eggshell : w < 0.83f ? P.Down : w < 0.93f ? P.Twigs : P.Trail;
+                        kind = w < 0.10f ? P.Trail : w < 0.56f ? P.Stubble : w < 0.71f ? P.Eggshell : w < 0.83f ? P.Down : w < 0.93f ? P.Twigs : P.Trail;
                     else if (U(h, 15) < trail * 0.55f) kind = w < 0.06f ? P.Sprout : P.Trail;   // a worn route (seeds dropped along it sprout)
                     else if (high > 0.3f && U(h, 16) < 0.06f * high) kind = U(h, 18) < 0.3f ? P.Ore : P.Crystals;   // crystals, and veins of gold ore
                     else if (sand > 0.5f && U(h, 17) < 0.12f) kind = P.Algae;              // the glowing waterline
@@ -1152,7 +1154,7 @@ namespace EvolutionReplay
                         kind = w < 0.05f ? P.Stone : w < 0.06f ? P.Log : w < 0.35f && sand < 0.5f && high < 0.5f ? P.Twigs : high > 0.5f && w < 0.6f ? P.Lichen : P.Pebbles;
                     else continue;
                     if (!Has(kind)) continue;                                              // a parts-only kind without its part
-                    if (bare.Count > 0 && !Tilts(kind) && Bare(p)) continue;                // a home or colony: nothing grows here
+                    if (bare.Count > 0 && (!Tilts(kind) || kind == P.Stone || kind == P.Pebbles && U(h, 23) < 0.75f) && Bare(p)) continue;   // a home or colony: nothing grows here, the bigger stones cleared off
                     if (woodBare.Count > 0 && Wood(kind) && WoodBare(p)) continue;          // the camp's wood cleared away
                     if (kind == P.Log) size = Mathf.Max(size, 0.8f) * (0.9f + 0.6f * U(h, 13));
                     if (CgGrass(kind))

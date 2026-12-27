@@ -199,7 +199,7 @@ namespace EvolutionReplay
         bool everLit;
         /// <summary>You've had a stick burning (fire is known: a hearth can be built at home). Known by the animal, not the
         /// line: an heir knows it only if it learned it (EvoTribes.fireKnowers: watching someone tend a flame).</summary>
-        public bool FireKnown => everLit;
+        public bool FireKnown => guest ? tribeFire : everLit || (acting != null && tribes.fireKnowers.Count > 0);
 
         /// <summary>Testing (editor: F9, or Tools > Evolution Replay > Test: fire + hearth kit): a home where you stand if
         /// you have none, fire known, and a burning twig in your hand. Then walk 7-10 m off, hold Q and pick the hearth.</summary>
@@ -216,15 +216,16 @@ namespace EvolutionReplay
                 held = cover.MakeItem(EvoGroundCover.TestTwig, at);
             }
             everLit = true; tribes.fireKnowers.Add(id);
+            TestCraftKit();                            // (every material on the craft table)
             if (Holding && !held.IsRock) { torchAll = torchLeft = BurnTime(held); }
-            notice = Holding ? "Test kit: home here, fire known, a burning twig in hand · walk 7-10 m off, hold Q and pick the hearth"
+            notice = Holding ? "Test kit: home here, fire known, a burning twig in hand, every craft material · walk 7-10 m off, hold Q and pick the hearth"
                              : "Test kit: home here, fire known (no ground cover for a twig) · walk 7-10 m off, hold Q and pick the hearth";
         }
 
         // ------------------------------------------------------------ the hearth
         // Once you know fire: pick it from the build menu (hold Q, EvoPossession.Build) within HearthRange of your home to build a hearth there (a ring of stones round a
         // fire bed). Built holding a burning stick, it's lit; else bring one to it. A lit hearth lights sticks held to it.
-        public const float HearthRange = 10f, HearthMinFromHome = 6.5f;   // the home's ring grows to ~5.6 m; the hearth reaches ~1.5 m toward it
+        public const float HearthRange = 14f, HearthMinFromHome = 6.5f;   // the home's ring grows to ~5.6 m; the hearth reaches ~1.5 m toward it
         public bool hearthOn, hearthLit;
         public Vector3 hearthAt;                     // world (Unity space), on the ground
         float hearthMadeAt = -1f, hearthT = -1f;
@@ -236,9 +237,11 @@ namespace EvolutionReplay
 
         void BuildHearth(SimRun run)
         {
-            hearthOn = true; hearthAt = hearthGatherAt; hearthMadeAt = Time.realtimeSinceStartup;
-            hearthLit = Lit;
+            bool burning = hearthOn && hearthLit;
+            hearthOn = true; hearthFace = Vector3.zero; hearthAt = hearthGatherAt; hearthMadeAt = Time.realtimeSinceStartup;
+            hearthLit = acting != null ? burning : Lit;
             journal.Done("hearth");
+            if (acting != null) { notice = "A hearth by your home: the host can light it with a burning stick"; return; }    // (guests hold nothing)
             notice = hearthLit ? $"A hearth by your home: you set your burning {held.Name} in it and it takes"
                                : "A hearth by your home: bring a burning stick to light it";
         }
@@ -337,6 +340,7 @@ namespace EvolutionReplay
             if (cover == null || cover.landings.Count == 0) return;
             foreach (var l in cover.landings)
             {
+                if (!l.lit && !l.spark && CatchInNest(run, l)) continue;   // thrown over the nest: the craft table takes it
                 var s = EvoPlanet.ToSim(l.at);
                 if (l.lit)
                 {

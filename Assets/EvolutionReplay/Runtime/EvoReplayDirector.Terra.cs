@@ -347,19 +347,24 @@ namespace EvolutionReplay
         }
 
         // ------------------------------------------------------------ the marks
+        /// <summary>The marks' drawer, made when first needed (the world tools, the village view).</summary>
+        bool EnsureOverlay()
+        {
+            if (overlay != null) return true;
+            if (overlayTried) return false;
+            overlayTried = true;
+            if (toolOverlayShader == null) toolOverlayShader = Shader.Find("Evolution/ToolOverlay");
+            if (toolOverlayShader == null) { Debug.LogWarning("[Evo] Evolution/ToolOverlay shader missing: the world tools draw no marks"); return false; }
+            overlay = new EvoToolOverlay(toolOverlayShader, world);
+            return true;
+        }
+
         void DrawToolMarks()
         {
             toolLabels.Clear();
             bool any = (ToolActive && pointerOk) || strikes.Count > 0 || (ToolActive && (fissureA.HasValue || riverPts.Count > 0));
             if (!any) return;
-            if (overlay == null)
-            {
-                if (overlayTried) return;
-                overlayTried = true;
-                if (toolOverlayShader == null) toolOverlayShader = Shader.Find("Evolution/ToolOverlay");
-                if (toolOverlayShader == null) { Debug.LogWarning("[Evo] Evolution/ToolOverlay shader missing: the world tools draw no marks"); return; }
-                overlay = new EvoToolOverlay(toolOverlayShader, world);
-            }
+            if (!EnsureOverlay()) return;
             var o = overlay;
             o.Begin(cam);
             float pulse = 0.75f + 0.25f * Mathf.Sin(Time.unscaledTime * 5f);
@@ -730,9 +735,13 @@ namespace EvolutionReplay
             EvoUI.Round(knob, EvoUI.Paper, 8f);
             EvoUI.Round(knob, EvoUI.Ink, 8f, 1.5f);
             GUI.Label(new Rect(track.xMax + 10, r.y, 56, r.height), shown, EvoUI.small);
+            return SliderPull(track, new Rect(track.x - 10, r.y, track.width + 20, r.height), v, lo, hi);
+        }
+        /// <summary>A slider's hold: v as the pointer has it, while it's held.</summary>
+        static float SliderPull(Rect track, Rect hit, float v, float lo, float hi)
+        {
             int id = GUIUtility.GetControlID(FocusType.Passive);
             var e = Event.current;
-            var hit = new Rect(track.x - 10, r.y, track.width + 20, r.height);
             switch (e.GetTypeForControl(id))
             {
                 case EventType.MouseDown:

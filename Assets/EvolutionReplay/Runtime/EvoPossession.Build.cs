@@ -7,7 +7,7 @@ namespace EvolutionReplay
     {
         // ------------------------------------------------------------ the build menu
         // Your first home is always a nest: hold Q (EvoPossession.RallyKey). Once you have one, holding Q opens a ring of
-        // things to build instead (EvoGameHud.BuildMenu): point at one and let go of Q (or click it, or press its key). What
+        // things to build instead (EvoGameHud.BuildMenu): click one, or press its key. What
         // can't go here shows greyed, with why. Chosen, it goes up on its own while you stand still (the centre ring fills
         // over HomeHoldSecs); moving off or pressing Q again stops it, and nothing is made.
         //   Nest:   move your home here (your kind settles round it; a building left far behind is abandoned).
@@ -52,7 +52,7 @@ namespace EvolutionReplay
         const float HearthSize = 1.6f, LarderSize = 1.2f;
 
         // The menu shows at most MenuMax discs: first the categories (only those with something you can build, and Locked
-        // if anything isn't known yet), then, picked (click, its key, or point at it a moment), that category's buildings
+        // if anything isn't known yet), then, picked (click or its key), that category's buildings
         // and Back. Locked holds what you haven't unlocked, hidden: a "?" each, pointed at it tells how to get it.
         public const int MenuMax = 5;
         public static readonly string[] CatNames = { "Home", "Stores", "Food", "Tribe", "Locked" };
@@ -63,7 +63,6 @@ namespace EvolutionReplay
             new[] { Build.Grove, Build.Pen, Build.Weir },
             new[] { Build.Workshop, Build.Marker, Build.Outpost } };
         const int LockedCat = 4;
-        const float DwellOpen = 0.45f;                       // pointing at a category this long opens it
         enum SlotKind { Cat, Item, Back, Hint, Act, Groups }
         /// <summary>The nest's page (the menu opened standing in the nest): its actions (NestActions) and Build (the groups).</summary>
         public const int NestPage = 5;
@@ -76,7 +75,6 @@ namespace EvolutionReplay
         public string[] menuNames = new string[0], menuAbout = new string[0], menuSlotLock = new string[0];
         /// <summary>Per building: how to unlock it (null: known). Kept apart from where it may go (menuLock).</summary>
         public readonly string[] menuNeed = new string[BuildCount];
-        int dwellSlot = -1; float dwellSince;
 
         bool menuOpen; float menuClosedAt = -100f;
         /// <summary>The option under the pointer (set by the HUD as it draws the menu), -1 none.</summary>
@@ -87,7 +85,7 @@ namespace EvolutionReplay
         public readonly string[] menuLock = new string[BuildCount];
         public bool BuildMenuOpen => menuOpen;
         /// <summary>The menu is up, or just closed (its click mustn't also send you walking: EvoCameraRig click-to-move).</summary>
-        public bool BuildMenuBlocksMouse => menuOpen || Time.realtimeSinceStartup - menuClosedAt < 0.4f || OrderBlocksMouse;
+        public bool BuildMenuBlocksMouse => menuOpen || Crafting || Time.realtimeSinceStartup - menuClosedAt < 0.4f || OrderBlocksMouse;
         /// <summary>A build from the menu goes up on its own (not held): see BuildStep.</summary>
         bool buildAuto;
         Build building;
@@ -142,12 +140,12 @@ namespace EvolutionReplay
                                  : campT >= 0f ? (int)building : -1;
 
         /// <summary>You've carried food home (a larder can be dug).</summary>
-        bool StoreKnown(in SimKernel k) => quests.IsDone("carryhome") || k.ctrlUse[SimKernel.CU_STORE] > 0.0;
+        bool StoreKnown(in SimKernel k) => storeKnown || quests.IsDone("carryhome") || k.ctrlUse[SimKernel.CU_STORE] > 0.0;
 
         void OpenMenu(SimRun run)
         {
             menuFromNest = NestHere(run);
-            menuOpen = true; menuHover = -1; menuClick = -1; menuPage = menuFromNest ? NestPage : -1; dwellSlot = -1;
+            menuOpen = true; menuHover = -1; menuClick = -1; menuPage = menuFromNest ? NestPage : -1;
             MenuLocks(run);
         }
 
@@ -157,8 +155,7 @@ namespace EvolutionReplay
         public static string BuildKey(int i) => i < 9 ? (i + 1).ToString() : "";
 
         /// <summary>Q held with the menu up: a number key or a click takes that disc at once (a category opens, a building
-        /// is built); pointing at a category a moment opens it; Backspace or a right click goes back; otherwise the
-        /// pointer's choice waits for Q's release.</summary>
+        /// is built); Backspace or a right click goes back. Pointing alone never picks, and letting go of Q only closes it.</summary>
         void MenuKeys(SimRun run, ReplayData data, UnityEngine.InputSystem.Keyboard kb)
         {
             MenuLocks(run);
@@ -172,46 +169,25 @@ namespace EvolutionReplay
             bool back = kb.backspaceKey.wasPressedThisFrame || (mouse != null && mouse.rightButton.wasPressedThisFrame);
             if (back && menuPage >= 0 && menuPage != NestPage) { Page(run, -1); return; }
             if (back && menuPage == -1 && menuFromNest) { Page(run, NestPage); return; }
-            // dwell: a category pointed at for a moment opens
-            int hv = menuHover >= 0 && menuHover < slots.Count && (slots[menuHover].kind == SlotKind.Cat || slots[menuHover].kind == SlotKind.Groups) ? menuHover : -1;
-            if (hv != dwellSlot) { dwellSlot = hv; dwellSince = Time.realtimeSinceStartup; }
-            else if (hv >= 0 && pick < 0 && Time.realtimeSinceStartup - dwellSince >= DwellOpen) pick = hv;
             if (pick < 0 || pick >= slots.Count) return;
-            Take(run, data, pick, false);
+            Take(run, data, pick);
         }
 
-        void Page(SimRun run, int page) { menuPage = page; menuHover = -1; dwellSlot = -1; MenuLocks(run); }
+        void Page(SimRun run, int page) { menuPage = page; menuHover = -1; MenuLocks(run); }
 
         /// <summary>Take disc i: open a category, go back, show a locked one's hint, or build (the menu closes).</summary>
-        void Take(SimRun run, ReplayData data, int i, bool released)
+        void Take(SimRun run, ReplayData data, int i)
         {
             var (kind, v) = slots[i];
             switch (kind)
             {
-                case SlotKind.Cat: if (released) notice = "Point at a building as you let go of Q"; else Page(run, v); break;
-                case SlotKind.Back: if (!released) Page(run, menuPage == -1 && menuFromNest ? NestPage : -1); break;
-                case SlotKind.Groups: if (released) notice = "Point at a group as you let go of Q"; else Page(run, -1); break;
+                case SlotKind.Cat: Page(run, v); break;
+                case SlotKind.Back: Page(run, menuPage == -1 && menuFromNest ? NestPage : -1); break;
+                case SlotKind.Groups: Page(run, -1); break;
                 case SlotKind.Act: CloseMenu(); qDone = true; NestAction(run, v); break;
                 case SlotKind.Hint: notice = "Not known yet: " + menuNeed[v]; break;
                 case SlotKind.Item: CloseMenu(); qDone = true; Choose(run, data, (Build)v); break;
             }
-        }
-
-        /// <summary>Q let go with the menu up: build what the pointer is on, or nothing.</summary>
-        void MenuRelease(SimRun run, ReplayData data)
-        {
-            int pick = menuHover;
-            if (pick >= 0 && pick < slots.Count)
-            {
-                var kind = slots[pick].kind;
-                if (kind == SlotKind.Item || kind == SlotKind.Act) { Take(run, data, pick, true); return; }
-                CloseMenu();
-                if (kind == SlotKind.Hint) notice = "Not known yet: " + menuNeed[slots[pick].v];
-                else notice = "Nothing built: open a group, then point at a building as you let go of Q";
-                return;
-            }
-            CloseMenu();
-            notice = "Nothing built: point at what to build as you let go of Q";
         }
 
         /// <summary>The discs for the page shown, from what's known (menuNeed) and what can go here (menuLock).</summary>
@@ -394,7 +370,7 @@ namespace EvolutionReplay
             MenuLocks(run);
             string no = IsWall(b) ? menuNeed[(int)b] : menuLock[(int)b];   // (a wall's posts are checked one by one)
             if (no != null) { notice = no; return; }
-            if (IsWall(b)) { StartWall((int)b - CampFirst); return; }
+            if (IsWall(b)) { OpenTown(run, b == Build.Pen ? TownTool.Pen : TownTool.Windbreak); return; }
             if (k.last_spd[slot] > 0.05) { notice = $"Stand still to build a {BuildNames[(int)b].ToLower()}"; return; }
             building = b; buildAuto = true;
             var body = EvoPlanet.ToUnity(new Vector3((float)k.pos[slot * 3], (float)k.pos[slot * 3 + 1], (float)k.pos[slot * 3 + 2]));
@@ -430,6 +406,12 @@ namespace EvolutionReplay
             }
             var b = building;
             StopBuild();
+            if (guest) AskHost(Ask.Build, (int)b); else Raise(run, data, b);
+        }
+
+        /// <summary>It goes up, where it was gathered for (or, a camp building or an outpost, where you stand).</summary>
+        void Raise(SimRun run, ReplayData data, Build b)
+        {
             if (b == Build.Nest) Rally(run, data, true);
             else if (b == Build.Hearth) { bool moved = hearthOn; BuildHearth(run); if (moved) notice = hearthLit ? "Your hearth is here now, and lit" : "Your hearth is here now: bring a burning stick to light it"; }
             else if (b == Build.Larder) BuildLarder(run);
@@ -446,7 +428,7 @@ namespace EvolutionReplay
             ref var k = ref run.k;
             double px = k.pos[slot * 3], py = k.pos[slot * 3 + 1], pz = k.pos[slot * 3 + 2];
             bool moved = larderOn;
-            larderOn = true; larderAt = larderGatherAt; larderMadeAt = Time.realtimeSinceStartup;
+            larderOn = true; larderFace = Vector3.zero; larderAt = larderGatherAt; larderMadeAt = Time.realtimeSinceStartup;
             k.larderOn = true; k.larderX = px; k.larderY = py; k.larderZ = pz;
             notice = moved ? "Your larder is here now: your kind will bring food to it"
                            : "A larder by your home: your kind brings food here, and it keeps 4x longer";
@@ -467,7 +449,7 @@ namespace EvolutionReplay
             ref var k = ref run.k;
             double px = k.pos[slot * 3], py = k.pos[slot * 3 + 1], pz = k.pos[slot * 3 + 2];
             bool moved = campOn[c];
-            campOn[c] = true; campAt[c] = campGatherAt; campMadeAt[c] = Time.realtimeSinceStartup;
+            campOn[c] = true; campFace[c] = Vector3.zero; campAt[c] = campGatherAt; campMadeAt[c] = Time.realtimeSinceStartup;
             k.campAt[c * 3] = px; k.campAt[c * 3 + 1] = py; k.campAt[c * 3 + 2] = pz;
             k.campMask |= 1 << c;
             int gi = slot * SimKernel.NG;
@@ -529,6 +511,7 @@ namespace EvolutionReplay
             WallsFollowHome(run);
             TorchesFollowHome(run, homeU);
             HutsFollowHome(run, homeU);
+            TownFollowsHome(homeU);
         }
     }
 }

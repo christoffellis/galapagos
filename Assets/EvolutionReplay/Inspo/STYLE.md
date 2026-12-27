@@ -316,3 +316,19 @@ Critic rounds on in-game renders (EvoCoverShots, `genomes=` file), scored agains
   - Jointed legs have the upper segment twice the lower, with the feet in at 0.28 L.
   - Stockings are one soft paint row per shin (edge 1.0, fading past the knee). Paint only colours skin, so hooves and claws keep theirs.
 - **Still open (optional):** the strider/biped knee knob (≥1.3x) and thigh:shin (≥1.8); the hulk's framing.
+
+## 13. The floor: close-up materials (2026-12-27)
+
+The planet's ground read as flat clay up close. It now has six tiling materials (soil, sand, thatch, leaf litter, rock, gravel) that carry **no colour**: only tone, height and slope. Colour stays the palette's and the biome's.
+- **Files:** `Resources/EvoGroundTex/*.bytes`, made by object-gen `models/evo/ground_textures.py <out folder>` (rename .png to .bytes); loaded by `EvoGroundTex`; drawn by `EvoGroundMat.hlsl`. `_EvoGroundTexOn` 0 gives the old look.
+- **Drawn, not photographed:** broad soft planes, a few clean shapes (cracks, whole stones), no fine grain. Grass ground and woodland floor are soft cushions only: **no strokes, stripes or drawn leaves** (both tried, both hated). Far grass keeps to broad patches, since fine noise turns to streaks on a slope seen flat. The rock is the reference; a first photo-like set was rejected as too realistic.
+- **Transitions** go by height: grass thatch fills the hollows first, stones stand out of the soil. No soft cross-fades.
+- **Far off** the country breaks into 2-5 m clumps, with the greens greyed, so hills don't look airbrushed.
+- **Moss** is olive, not lime, darker at the foot. Stones are neutral grey. Planet only: the tide pool keeps its own.
+- **Test:** `EvoTerraShots -evoGround <tag>` (8 places, near/mid/far at fixed cameras).
+
+### Sun rays (trial)
+
+`EvoSunRays` walks each line of sight through the sun's shadow map. Director fields `sunRays` and `sunRaysStrength`.
+- A beam shows only where dark air lies beside it: even haze over open land just bleaches the picture.
+- Keep it very slight: a hint of gold beside shade, no haze (`haze` 0). The first, thicker version was too much.

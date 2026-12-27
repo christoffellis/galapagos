@@ -262,6 +262,10 @@ namespace EvolutionReplay
             public Vector3 centre;
             public float size = 1f;                      // a typical canopy radius (mods scale with it)
             public float unit = 1f;                      // L-trees: Form units per planet unit (EvoPlants.LTreeUnit)
+            public bool broad;                             // L-trees: drawn leaf by leaf, not as crown pieces (large-leaved rosettes, agaves, palms)
+            public Habit habit;                            // L-trees: the local look it has where it stands
+            public Vector3 crownAt;                        // palms: the top of the trunk
+            public float weep;                             // L-trees: 0..1, down-bending branches hang their leaves in strands
             public float leafCard = 1f;                  // L-trees: leaf card size (its leaf genes: bigger, broader leaves)
             public float fluff;                          // L-trees: its fruit's seed fluff (the fruit cells' spikiness)
             public float luminous;                       // L-trees: how much its leaves glow at night (its leaf colour gene)
@@ -589,6 +593,14 @@ namespace EvolutionReplay
             var rng = new System.Random(1000 + (int)st * 31 + variant * 7);
             var form = given ?? FormOf(st, variant, state, lk);
             var leaf = Wilt(LeafColour(st, lk), state);
+            // the local looks' own cast over the plant's colour, what their cards are cut as, and the heather's flowers
+            var habit = form.habit;
+            if (state == 0 && habit == Habit.Needle) leaf = Color.Lerp(leaf, EvoPalette.Get(29), 0.3f);
+            else if (state == 0 && habit == Habit.Acacia) leaf = Color.Lerp(leaf, EvoPalette.Get(26), 0.4f);
+            else if (state == 0 && habit == Habit.Heath) leaf = Color.Lerp(leaf, EvoPalette.Get(30), 0.3f);
+            float cardKind = habit == Habit.Needle ? NeedleCard : habit == Habit.Acacia ? FeatherCard : habit == Habit.Heath ? HeathCard : 0f;
+            var bloom = Color.Lerp(EvoPalette.Get(51), EvoPalette.Get(14), variant % 3 == 0 ? 0.45f : 0.25f) * 0.82f;
+            float blooms = habit == Habit.Heath && state == 0 ? 0.3f : 0f;
             foreach (var p in form.pieces)
             {
                 if (far && p.nearOnly) continue;
@@ -601,7 +613,7 @@ namespace EvolutionReplay
                     case Tone.Pale: col = EvoPalette.BarkPale; break;
                     default: col = st == Style.Nut ? EvoPalette.Shadow : Bark; break;
                 }
-                mb.surface = p.tone == Tone.Bark || p.tone == Tone.Dead ? EvoWorld.MeshBuilder.SurfaceBark : (byte)0;   // bark detail (shader)
+                mb.surface = p.tone == Tone.Bark || p.tone == Tone.Dead ? (form.habit == Habit.Palm ? EvoWorld.MeshBuilder.SurfacePalm : EvoWorld.MeshBuilder.SurfaceBark) : (byte)0;   // bark detail (shader)
                 var prim = p.part != null ? Part(p.part, far, p.fallback) : p.fallback;
                 int shell = p.tone == Tone.Leaf && state != 2 ? LeafClusters(p.part) : 0;
                 if (shell > 0)
@@ -610,7 +622,8 @@ namespace EvolutionReplay
                     // through it make the soft ball and its feathery outline (fewer, bigger cards on the far copy)
                     var core = col * 0.7f; core.a = col.a;
                     int v0 = mb.v.Count, tq = mb.t.Count;
-                    mb.Add(prim, p.m * Matrix4x4.Scale(Vector3.one * 0.78f), core, rng, p.jitter, p.wobble);
+                    float weep = form.lsys && p.part != "Crown_Conifer" ? form.weep : 0f;
+                    mb.Add(prim, p.m * Matrix4x4.Scale(Vector3.one * (habit == Habit.Needle ? 0.66f : Mathf.Lerp(0.78f, 0.62f, weep))), core, rng, p.jitter, p.wobble);
                     mb.MarkUV(v0, new Vector4(0.3f, 0f, 0f, 0f));
                     TriStat(form, far, 1, mb.t.Count - tq); tq = mb.t.Count;
                     // an L-tree's leaf genes set the card size: big broad leaves make fewer, bigger cards
@@ -618,7 +631,10 @@ namespace EvolutionReplay
                     int cards = Mathf.Max(12, Mathf.RoundToInt((far ? shell / 2 : shell) / (lc * lc)));
                     float gl0 = mb.glow;
                     mb.glow = form.luminous * LTreeGlow;                                     // luminous leaves glow at night
-                    mb.AddLeafCards(p.m, col, rng, cards, (far ? 0.5f : 0.36f) * lc, LeafBright, p.part == "Crown_Conifer");
+                    // a weeping crown keeps a thinner dome of cards and hangs strands from it
+                    int strands = Mathf.RoundToInt(cards * 0.65f * weep);
+                    mb.AddLeafCards(p.m, col, rng, cards - Mathf.RoundToInt(cards * 0.4f * weep), (far ? 0.5f : 0.36f) * lc * (habit == Habit.Heath ? 1.2f : habit == Habit.Acacia ? 0.7f : 1f), LeafBright, p.part == "Crown_Conifer", cardKind, bloom, blooms, BloomCard);
+                    if (strands > 0) mb.AddStrands(p.m, col, rng, strands, LeafBright, weep);
                     TriStat(form, far, 0, mb.t.Count - tq);
                     mb.glow = gl0;
                     continue;
@@ -1247,13 +1263,13 @@ namespace EvolutionReplay
         sealed class LTree
         {
             public Trees.TreeBody body; public Form live, dead, liveFar, deadFar; public Look lk; public Style st; public Vector2 crown;
-            public float[] genes; public string group; public Trees.TreeGenome g;   // g: the genome it was grown from          // sharing: its shape genes (in mutation steps) and group
+            public float[] genes; public string group; public Trees.TreeGenome g; public Land land; public float variety;   // g: the genome it was grown from          // sharing: its shape genes (in mutation steps) and group
             public bool gone;                                   // evicted: whoever still points at it looks again
             public float heightU;                               // grown height (planet units): how long it takes to grow
             public float unit = 1f;                            // Form units per planet unit (see LTreeUnit)
             public readonly Mesh[] bodies = new Mesh[6];      // state * 2 + far
             public readonly Mesh[] fruit = new Mesh[10];      // level * 2 + close
-            public int used;
+            public int used; public float trunkR;               // (trunkR: its trunk's radius at the base, Form units)
             // built on worker threads (asyncBuilds): growing (body, unit, height), then each body's form and mesh data
             public System.Threading.Tasks.Task<LPrep> prep;
             public readonly System.Threading.Tasks.Task<(Form form, EvoWorld.BuiltArrays mesh)>[] bodyJobs = new System.Threading.Tasks.Task<(Form, EvoWorld.BuiltArrays)>[6];
@@ -1296,7 +1312,7 @@ namespace EvolutionReplay
 
         (Form, EvoWorld.BuiltArrays) BodyData(LTree t, int v, int state, bool far, Form given)
         {
-            var form = given ?? LTreeForm(t.g, t.body, state == 2, t.unit, t.crown.x, t.crown.y, LTreeLod && far);
+            var form = given ?? LTreeForm(t.g, t.body, state == 2, t.unit, t.crown.x, t.crown.y, LTreeLod && far, t.land, t.variety);
             return (form, BuildBody(t.st, v, state, t.lk, far, form).Snapshot());
         }
 
@@ -1448,6 +1464,32 @@ namespace EvolutionReplay
             float flat = sav * (lk.broad == 1 || lk.wet == 1 ? 0.35f : 1f) * (1f - narrow);
             return new Vector2(flat, narrow);
         }
+        /// <summary>The kinds of country that have leaves of their own (drawing only; 0: none, the plant's genes alone).</summary>
+        enum Land { Temperate, Tundra, Boreal, Savanna, Desert, Coast }
+
+        /// <summary>Which of them a spot is, by its mean temperature (latitude), rain and how near the water is; the borders
+        /// wander a little so no line shows. variety: a fixed 0..1 for the spot, for countries where only some plants are
+        /// the local kind.</summary>
+        Land LandAt(Vector3 pp, out float variety)
+        {
+            var u = pp.normalized;
+            float Hash(float k) => Mathf.Repeat(Mathf.Sin(Mathf.Round(u.x * 997f) * 12.9898f + Mathf.Round(u.y * 997f) * 78.233f + Mathf.Round(u.z * 997f) * 37.719f + k) * 43758.55f, 1f);
+            variety = Hash(1f);
+            float T = EvoPlanet.MeanTemperature(pp) + (Hash(2f) - 0.5f) * 0.05f;
+            if (T < 0.30f) return Land.Tundra;
+            if (T < 0.48f) return Land.Boreal;
+            float dry = EvoArid.Dry(pp, T), arid = EvoArid.Aridity(pp);
+            if (dry > 0.55f) return Land.Desert;
+            if (T > 0.62f && (dry > 0.08f || arid > 0.38f)) return Land.Savanna;
+            if (T > 0.72f) { world.GroundFields(pp, out _, out _, out float wd); if (wd > -16f) return Land.Coast; }
+            return Land.Temperate;
+        }
+
+        /// <summary>A plant's local look: what its leaf cards are cut as (the card's w, EvoVertexLit EvoCardMask) or the body it
+        /// is drawn with instead of crowns.</summary>
+        enum Habit { Own, Needle, Acacia, Heath, Agave, Palm }
+        const float NeedleCard = 6f, FeatherCard = 8f, HeathCard = 10f, BloomCard = 12f;
+
         /// <summary>Extra L-trees to draw (editor previews): a plant life (its genome in tree, its spot in p) and a yaw.</summary>
         public readonly List<(ReplayData.PlantLife life, float rot)> previewTrees = new List<(ReplayData.PlantLife, float)>();
         /// <summary>How grown the preview trees are drawn (their features grow in with it; the trees stand full size).</summary>
@@ -1517,7 +1559,8 @@ namespace EvolutionReplay
         /// <para>Foliage sits on the wood, never beside it: only branches that carry leaves are drawn; every leaf belongs
         /// to the drawn branch it grows from; each branch's leaves make one to three crown pieces, the outermost holding
         /// the branch's end and the others touching the branch. Drawing only: the genome and the sim are untouched.</para></summary>
-        Form LTreeForm(Trees.TreeGenome g, Trees.TreeBody b, bool dead, float unit, float flat = 0f, float narrow = 0f, bool lod = false)
+        Form LTreeForm(Trees.TreeGenome g, Trees.TreeBody b, bool dead, float unit, float flat = 0f, float narrow = 0f, bool lod = false,
+                       Land land = Land.Temperate, float variety = 0f)
         {
             var f = new Form { unit = unit, lsys = true };
             float S = (float)Trees.TreeForest.Scale * unit;
@@ -1527,6 +1570,20 @@ namespace EvolutionReplay
             for (int i = 0; i < nc; i++) topY = System.Math.Max(topY, b.end[i].y);
             bool IsWood(int i) => b.type[i] == Trees.Cell.T || b.type[i] == Trees.Cell.B;
             bool IsLeaf(int i) => b.type[i] == Trees.Cell.L || b.type[i] == Trees.Cell.F;
+
+            // ---- what it looks like where it stands: low large-leaved plants and weeping trees stay themselves anywhere
+            double highest = 0;
+            for (int q = 0; q < nc; q++) highest = System.Math.Max(highest, b.end[q].y);
+            bool low = highest < BroadMaxHeight, rosette = low && g.leafLen > BroadMinLeaf;
+            bool weeping = g.traits[(int)Trees.Cell.B].tropism < -0.2;
+            if (!dead && !rosette && !weeping)
+                f.habit = land == Land.Tundra ? (low ? Habit.Heath : Habit.Needle)
+                        : land == Land.Boreal ? Habit.Needle
+                        : land == Land.Savanna ? (variety < 0.8f ? Habit.Acacia : Habit.Own)
+                        : land == Land.Desert ? (low ? (variety < 0.7f ? Habit.Agave : Habit.Own) : Habit.Acacia)
+                        : land == Land.Coast && highest > 3.5 && highest < 15.0 && variety < 0.6f ? Habit.Palm : Habit.Own;
+            if (f.habit == Habit.Needle && !low) narrow = Mathf.Max(narrow, 0.7f);
+            if (f.habit == Habit.Acacia) { flat = 1f; narrow = 0f; }
 
             // ---- leaves beyond each cell (children always come after their parents)
             var leafSub = new int[nc]; int leaves = 0;
@@ -1576,10 +1633,16 @@ namespace EvolutionReplay
             }
             float dis = (float)g.traits[(int)Trees.Cell.T].discolour;
             int[] tones = { 5, 3, 22, 20 };
-            Color bark = dead ? EvoPalette.BarkDead : Color.Lerp(EvoPalette.Bark, EvoPalette.Get(tones[Mathf.Clamp((int)(dis * tones.Length), 0, tones.Length - 1)]), 0.45f);
+            Color brown = f.habit == Habit.Acacia ? Color.Lerp(Color.Lerp(EvoPalette.Get(3), EvoPalette.Get(4), 0.6f), EvoPalette.Get(21), 0.2f)
+                        : weeping ? Color.Lerp(EvoPalette.Get(24), EvoPalette.Get(4), 0.45f)
+                        : Color.Lerp(Color.Lerp(EvoPalette.Get(20), EvoPalette.Get(24), 0.35f), EvoPalette.Get(4), 0.3f);
+            brown = Color.Lerp(brown, EvoPalette.Get(5), 0.3f);             // (a quieter brown than the sum of the palette's)
+            Color bark = dead ? EvoPalette.BarkDead : Color.Lerp(brown, EvoPalette.Get(tones[Mathf.Clamp((int)(dis * tones.Length), 0, tones.Length - 1)]), 0.18f);
             Color branchBark = dead ? bark : Color.Lerp(bark, EvoPalette.BarkPale, 0.18f);
             float top = Mathf.Max(0.5f, (float)topY * S);
             var chainOf = new int[nc]; for (int i = 0; i < nc; i++) chainOf[i] = -1;
+            // drawn leaf by leaf, with no crown pieces: low large-leaved plants whatever bred them, agaves and palms
+            f.broad = !dead && (rosette || f.habit == Habit.Agave || f.habit == Habit.Palm);
             var chains = new List<List<Vector3>>();                       // each chain's centreline
             var rad = new List<float>();
             for (int i0 = 0; i0 < nc; i0++)
@@ -1595,13 +1658,14 @@ namespace EvolutionReplay
                     if (b.type[i] == Trees.Cell.T) f.trunkTop = Mathf.Max(f.trunkTop, P(b.end[i]).y);
                 }
                 chains.Add(line);
-                if (lod)
+                if (f.broad) { }
+                else if (lod)
                 {   // far: 5 sides (twigs 4), every other ring on longer chains (the ends kept)
                     var ln = new List<Vector3>(); var rd = new List<float>();
                     for (int q = 0; q < line.Count; q++) if (line.Count <= 3 || q == 0 || q == line.Count - 1 || q % 2 == 0) { ln.Add(line[q]); rd.Add(rad[q]); }
-                    f.Add(null, WoodTube(ln, rd, pa < 0 ? bark : branchBark, !dead && pa < 0, top, rad[0] < 0.15f ? 4 : 5), Vector3.zero, Quaternion.identity, Vector3.one, tone, 1f, 0.05f);
+                    f.Add(null, WoodTube(ln, rd, pa < 0 ? bark : branchBark, !dead && pa < 0, top, rad[0] < 0.15f ? 4 : 5, pa < 0), Vector3.zero, Quaternion.identity, Vector3.one, tone, 1f, 0.05f);
                 }
-                else f.Add(null, WoodTube(line, rad, pa < 0 ? bark : branchBark, !dead && pa < 0, top), Vector3.zero, Quaternion.identity, Vector3.one, tone, 1f, 0.05f);
+                else f.Add(null, WoodTube(line, rad, pa < 0 ? bark : branchBark, !dead && pa < 0, top, 7, pa < 0), Vector3.zero, Quaternion.identity, Vector3.one, tone, 1f, 0.05f);
             }
             if (nc > 0) f.trunkR = R(0);
             if (EvoFrameProf.on) { int wt = 0; foreach (var pc in f.pieces) if (pc.fallback != null && pc.part == null) wt += pc.fallback.t.Length / 3; System.Threading.Interlocked.Add(ref statFormTris[lod ? 1 : 0], wt); System.Threading.Interlocked.Increment(ref statFormTris[lod ? 5 : 4]); }
@@ -1758,6 +1822,53 @@ namespace EvolutionReplay
                     }
             }
             blobs.Sort((x, y) => (y.r.x * y.r.z).CompareTo(x.r.x * x.r.z));      // the biggest is the crown's heart
+            if (f.habit == Habit.Heath)
+                for (int q = 0; q < blobs.Count; q++)
+                {
+                    var bq = blobs[q]; float wd = Mathf.Max(bq.r.x, bq.r.z) * 1.15f;
+                    blobs[q] = (bq.c, Quaternion.identity, new Vector3(wd, Mathf.Min(bq.r.y, wd * 0.62f), wd), false, false);
+                }
+            if (f.habit == Habit.Acacia && blobs.Count > 0)
+            {   // at most three flat pads, the upper ones (bare limbs show under them), the highest the widest
+                float high = float.MinValue; foreach (var bq in blobs) high = Mathf.Max(high, bq.c.y);
+                if (!low) blobs.RemoveAll(bq => bq.c.y < high - top * 0.28f);
+                if (!low && blobs.Count > 3) blobs.RemoveRange(3, blobs.Count - 3);
+                for (int q = 0; q < blobs.Count; q++)
+                {
+                    var bq = blobs[q];
+                    float wd = Mathf.Max(bq.r.x, bq.r.z) * (bq.c.y >= high - 0.01f ? 1.55f : 1.2f);
+                    blobs[q] = (bq.c, Quaternion.identity, new Vector3(wd, wd * 0.34f, wd), true, false);
+                }
+            }
+            bool tiers = f.habit == Habit.Needle && !low && blobs.Count > 0 && chains.Count > 0;
+            if (tiers)
+            {   // a fir: four tiers up the trunk, each narrower than the one under it
+                float bottom = float.MaxValue, wide = 0f;
+                foreach (var bq in blobs)
+                {
+                    bottom = Mathf.Min(bottom, bq.c.y - bq.r.y * (bq.cone ? 0.4f : 0.8f));
+                    wide = Mathf.Max(wide, new Vector2(bq.c.x - axis.x, bq.c.z - axis.z).magnitude * 0.5f + Mathf.Max(bq.r.x, bq.r.z));
+                }
+                bottom = Mathf.Clamp(bottom, top * 0.15f, top * 0.45f);
+                wide = Mathf.Clamp(wide, top * 0.22f, top * 0.36f);
+                var trunk = chains[0];
+                Vector3 OnTrunk(float y)
+                {
+                    for (int i = 1; i < trunk.Count; i++)
+                        if (trunk[i].y >= y) return Vector3.Lerp(trunk[i - 1], trunk[i], Mathf.InverseLerp(trunk[i - 1].y, trunk[i].y, y));
+                    return new Vector3(trunk[trunk.Count - 1].x, y, trunk[trunk.Count - 1].z);
+                }
+                float step = (top * 1.08f - bottom) / 4.3f;
+                for (int q = 0; q < 4; q++)
+                {
+                    float rr = wide * (q == 0 ? 1f : q == 1 ? 0.78f : q == 2 ? 0.56f : 0.36f);
+                    var at = OnTrunk(bottom + step * q);
+                    var size = new Vector3(rr, step * (q == 3 ? 2.1f : 1.75f), rr);
+                    f.Mass(at + Vector3.up * size.y * 0.38f, new Vector3(rr * 0.72f, size.y * 0.48f, rr * 0.72f));
+                    f.Add("Crown_Conifer", Spire, at, Quaternion.Euler(0, q * 37f, 0), size, Tone.Leaf, 0.86f + 0.07f * q, 0.1f, 0.05f);
+                }
+                blobs.Clear();
+            }
             for (int q = 0; q < blobs.Count; q++)
             {
                 var (c, rot, r, isFlat, cone) = blobs[q];
@@ -1765,7 +1876,7 @@ namespace EvolutionReplay
                 {
                     var at = c - Vector3.up * r.y * 0.4f;                         // an upright cone, base at its origin
                     f.Mass(at + Vector3.up * r.y * 0.38f, new Vector3(r.x * 0.72f, r.y * 0.48f, r.z * 0.72f));
-                    if (!dead) f.Add("Crown_Conifer", Spire, at, Quaternion.Euler(0, q * 37f, 0), r, Tone.Leaf, 0.92f + 0.05f * (q % 3), 0.12f, 0.06f);
+                    if (!dead && !f.broad) f.Add("Crown_Conifer", Spire, at, Quaternion.Euler(0, q * 37f, 0), r, Tone.Leaf, 0.92f + 0.05f * (q % 3), 0.12f, 0.06f);
                     continue;
                 }
                 var m3 = Matrix4x4.Rotate(rot);
@@ -1774,14 +1885,14 @@ namespace EvolutionReplay
                     Mathf.Sqrt(Sq(m3.m10 * r.x) + Sq(m3.m11 * r.y) + Sq(m3.m12 * r.z)),
                     Mathf.Sqrt(Sq(m3.m20 * r.x) + Sq(m3.m21 * r.y) + Sq(m3.m22 * r.z)));
                 f.Mass(c, box);
-                if (dead) continue;
+                if (dead || f.broad) continue;
                 string part = isFlat ? "Crown_Flat" : q == 0 ? "Crown_Round" : "Crown_Lobe";
                 f.Add(part, Blob, c, rot, r, Tone.Leaf, 0.9f + 0.18f * ((q * 0.37f) % 1f), 0.1f, 0.1f);
             }
             // a strongly narrow crown ends in a spire, seated on its highest crown piece (over the trunk's top when that
             // is within the piece): never floating above the crown
             float spire = Mathf.InverseLerp(0.6f, 1f, narrow);
-            if (spire > 0f && !dead && blobs.Count > 0)
+            if (spire > 0f && !dead && !f.broad && !tiers && blobs.Count > 0)
             {
                 int hiQ = 0; float hiTop = float.MinValue;
                 for (int q = 0; q < blobs.Count; q++)
@@ -1799,6 +1910,12 @@ namespace EvolutionReplay
                     if (new Vector2(tl.x - hb.c.x, tl.z - hb.c.z).magnitude < Mathf.Max(hb.r.x, hb.r.z) * 0.5f) { at.x = tl.x; at.z = tl.z; }
                 }
                 f.Add("Crown_Conifer", Spire, at, Quaternion.identity, new Vector3(rt, ht, rt), Tone.Leaf, 1.02f, 0.12f, 0.05f);
+            }
+            if (f.habit == Habit.Palm || f.habit == Habit.Agave)
+            {   // its one canopy is where its own leaves are (fruit and flowers sit on it)
+                f.canopy.Clear();
+                if (f.habit == Habit.Palm) { f.Mass(f.crownAt - Vector3.up * top * 0.04f, new Vector3(top * 0.09f, top * 0.07f, top * 0.09f)); f.trunkTop = f.crownAt.y; }
+                else f.Mass(Vector3.up * top * 0.35f, new Vector3(top * 0.3f, top * 0.25f, top * 0.3f));
             }
             f.Done();
             return f;
@@ -1830,7 +1947,13 @@ namespace EvolutionReplay
             // leaves: blade length x breadth, from a small narrow leaf (0.85x cards) to a big broad one (1.45x)
             float blade = (float)(g.leafLen * (0.4 + 0.6 * g.leafAspect));
             f.leafCard = Mathf.Lerp(0.85f, 1.45f, Mathf.Clamp01(blade));
+            // weeping: the branch cells' tropism gene (below 0 the growth bends them down; TreeGenome.Willow)
+            f.weep = Ramp(-0.05f, -0.5f, (float)g.traits[(int)Trees.Cell.B].tropism);
             f.fluff = Mathf.Clamp01((float)g.traits[(int)Trees.Cell.F].spikiness);
+            // a low large-leaved plant is a rosette of its leaves (BroadLeaves): no wood, roots or thorns to show
+            if (f.habit == Habit.Palm) { PalmTree(f, b, top, bark, lod); return; }
+            if (f.habit == Habit.Agave) { AgaveLeaves(f, b, S, top, lod); return; }
+            if (f.broad) { BroadLeaves(f, g, b, S, top, lod); return; }
             // luminous leaves: the leaf cells' discolour gene (inherited and mutated, but no cost or use in the sim). The
             // base plants sit at 0.43-0.98, so no founder glows; a lineage that drifts low enough lights up at night
             f.luminous = Ramp(LTreeGlowFrom, LTreeGlowFull, (float)g.traits[(int)Trees.Cell.L].discolour);
@@ -1930,6 +2053,257 @@ namespace EvolutionReplay
             }
         }
 
+        /// <summary>Plants under this height (metres) whose leaf-length gene is over BroadMinLeaf are drawn leaf by leaf.</summary>
+        const double BroadMaxHeight = 3.2, BroadMinLeaf = 0.65;
+
+        /// <summary>A low large-leaved plant: a rosette of leaves on stalks from its base, as many as its leaf cells (within limits),
+        /// as far out as the grown plant reaches, shaped by its leaf genes:
+        /// narrow and lobed, a frond of leaflets (ferns); broad and lobed, cut into fingers (monsteras); else a smooth paddle.
+        /// Real two-sided geometry that takes the plant's leaf colour (tint), arching out from the plant and unfurling as it
+        /// grows.</summary>
+        void BroadLeaves(Form f, Trees.TreeGenome g, Trees.TreeBody b, float S, float top, bool lod)
+        {
+            int cells = 0; float high = 0f, reach = 0f;
+            for (int i = 0; i < b.count; i++)
+            {
+                if (b.type[i] == Trees.Cell.L) cells++;
+                var e = new Vector3((float)b.end[i].x, (float)b.end[i].y, (float)b.end[i].z) * S;
+                high = Mathf.Max(high, e.y); reach = Mathf.Max(reach, Mathf.Sqrt(e.x * e.x + e.z * e.z));
+            }
+            if (cells == 0) return;
+            bool lobed = g.leafLobes >= 0.45, fern = lobed && g.leafAspect <= 0.35;
+            int count = Mathf.Min(Mathf.Clamp(cells, 7, fern ? 16 : 10), lod ? 8 : 16);
+            float spread = Mathf.Max(reach, high * 0.75f);
+            float len = spread * (fern ? 1.25f : lobed ? 1.15f : 1.2f) * (0.75f + 0.25f * (float)g.leafLen);
+            float wide = len * (fern ? 0.26f : lobed ? 0.22f + 0.3f * (float)g.leafAspect : 0.1f + 0.2f * (float)g.leafAspect);
+            var m = new Blades();
+            var rng = new System.Random(b.count * 17 + 3);
+            float Rnd() => (float)rng.NextDouble();
+            void Tri(Vector3 p0, Vector3 p1, Vector3 p2, float s0, float s1, float s2) => m.Tri(p0, p1, p2, s0, s1, s2);
+            void Quad(Vector3 a, Vector3 c, Vector3 d, Vector3 e, float sa, float sc, float sd, float se) => m.Quad(a, c, d, e, sa, sc, sd, se);
+
+            for (int q = 0; q < count; q++)
+            {
+                float ang = q * 2.39996f + (Rnd() - 0.5f) * 0.5f, age = (q * 0.618f) % 1f;    // age 0: old, low and spread; 1: young, upright
+                var d = new Vector3(Mathf.Cos(ang), 0f, Mathf.Sin(ang));
+                var sd = new Vector3(-d.z, 0f, d.x);
+                var from = d * (spread * 0.03f);
+                // a fern's fronds arch from the crown itself; the others stand their blades out on long stalks
+                var at = fern ? d * (spread * 0.08f) + Vector3.up * (high * (0.1f + 0.25f * age))
+                              : d * (spread * (0.3f - 0.18f * age)) + Vector3.up * (high * (0.25f + 0.7f * age));
+                float L = len * (0.8f + 0.35f * Rnd()) * (1f - 0.25f * age), W = wide * L / len;
+                float rise = fern ? 0.7f + 0.8f * age : 0.25f + 0.45f * age, fall = fern ? 0.85f : 0.55f;
+                m.grow = new Vector4(from.x, from.y, from.z, 0.1f + 0.35f * Rnd());           // unfurls from the base as the plant grows
+                Vector3 Rib(float u) => at + d * (L * u * 0.9f) + Vector3.up * (L * (rise * u - fall * u * u));
+                Vector3 Edge(float u, float side, float w) => Rib(u) + sd * (side * w) + Vector3.up * (w * 0.28f);
+                // its stalk, from the plant's base, bowed out a little
+                var st = sd * Mathf.Max(0.015f, spread * 0.022f);
+                var bow = Vector3.Lerp(from, at, 0.5f) + Vector3.up * (at.y * 0.18f) - d * (spread * 0.03f);
+                Quad(from - st, from + st, bow + st * 0.8f, bow - st * 0.8f, 0.55f, 0.55f, 0.65f, 0.65f);
+                Quad(bow - st * 0.8f, bow + st * 0.8f, at + st * 0.55f, at - st * 0.55f, 0.65f, 0.65f, 0.75f, 0.75f);
+                if (fern) { Frond(m, Rib, sd, st, W, lod ? 5 : 9, lod ? 0.6f : 0.55f, 0.18f); continue; }
+                float Profile(float u) => lobed ? Mathf.Sin(Mathf.PI * Mathf.Pow(Mathf.Min(1f, 0.16f + 0.84f * u), 0.8f)) * (1f - 0.15f * u)
+                                                 : Mathf.Sin(Mathf.PI * Mathf.Pow(Mathf.Min(1f, 0.04f + 0.96f * u), 0.9f));
+                int segs = lod ? 3 : 6;
+                float inner = lobed && !lod ? 0.64f : 1f;
+                for (int side = -1; side <= 1; side += 2)
+                {
+                    for (int k = 0; k < segs; k++)
+                    {
+                        float u0 = k / (float)segs, u1 = (k + 1f) / segs;
+                        Quad(Rib(u0), Rib(u1), Edge(u1, side, W * Profile(u1) * inner), Edge(u0, side, W * Profile(u0) * inner), 1.18f, 1.18f, 0.92f, 0.92f);
+                    }
+                    if (inner >= 1f) continue;
+                    const int slits = 3;
+                    for (int k = 0; k < slits; k++)
+                    {
+                        float step = 0.94f / slits, u0 = k * step, u1 = u0 + step, gap = step * 0.12f, lean = step * 0.45f;
+                        float o0 = Mathf.Min(u0 + gap + lean, 0.99f), o1 = Mathf.Min(u1 - gap + lean, 1f), mid = (o0 + o1) * 0.5f;
+                        Vector3 i0 = Edge(u0, side, W * Profile(u0) * inner), i1 = Edge(u1, side, W * Profile(u1) * inner);
+                        Vector3 c0 = Edge(o0, side, W * Profile(o0) * 0.92f), c1 = Edge(o1, side, W * Profile(o1) * 0.92f);
+                        Quad(i0, i1, c1, c0, 0.92f, 0.92f, 1f, 1f);
+                        Tri(c0, c1, Edge(mid, side, W * Profile(mid) * 1.08f), 1f, 1f, 1.05f);
+                    }
+                }
+            }
+            f.Own(m.Tinted(top), Tone.Leaf);
+        }
+
+        /// <summary>Leaves built triangle by triangle, two-sided: each vertex has a shade (of the plant's leaf colour, or of
+        /// its own colour) and grows out of the point in grow.</summary>
+        sealed class Blades
+        {
+            readonly List<Vector3> v = new List<Vector3>(), nr = new List<Vector3>(); readonly List<int> t = new List<int>();
+            readonly List<float> shade = new List<float>(); readonly List<Vector4> em = new List<Vector4>(); readonly List<Color> cs = new List<Color>();
+            public Vector4 grow; public Color colour = Color.white; public float k = 1f, under = 0.72f;
+
+            public void Tri(Vector3 p0, Vector3 p1, Vector3 p2, float s0, float s1, float s2)
+            {
+                var n = Vector3.Cross(p1 - p0, p2 - p0).normalized;
+                if (n.y < 0f) { n = -n; (p1, p2) = (p2, p1); (s1, s2) = (s2, s1); }
+                for (int side = 0; side < 2; side++)                        // the upper face, then the darker underside
+                {
+                    int i0 = v.Count; float k = (side == 0 ? 1f : under) * this.k;
+                    v.Add(p0); v.Add(side == 0 ? p1 : p2); v.Add(side == 0 ? p2 : p1);
+                    shade.Add(s0 * k); shade.Add((side == 0 ? s1 : s2) * k); shade.Add((side == 0 ? s2 : s1) * k);
+                    for (int q = 0; q < 3; q++) { nr.Add(side == 0 ? n : -n); em.Add(grow); cs.Add(colour); }
+                    t.Add(i0); t.Add(i0 + 1); t.Add(i0 + 2);
+                }
+            }
+            public void Quad(Vector3 a, Vector3 c, Vector3 d, Vector3 e, float sa, float sc, float sd, float se) { Tri(a, c, d, sa, sc, sd); Tri(a, d, e, sa, sd, se); }
+            /// <summary>Colour the vertices added since from by where they are (a leaf's gradient and tip).</summary>
+            public void Paint(int from, System.Func<Vector3, Color> at) { for (int i = from; i < v.Count; i++) cs[i] = at(v[i]); }
+            public int Count => v.Count;
+
+            /// <summary>Tinted with the plant's leaf colour.</summary>
+            public Prim Tinted(float top)
+            {
+                var p = OwnPrim(v, nr, t, cs, em, top, null, null);
+                for (int i = 0; i < p.tint.Length; i++) p.tint[i] = shade[i];
+                return p;
+            }
+
+            /// <summary>In its own colours, shaded.</summary>
+            public Prim Coloured(float top)
+            {
+                for (int i = 0; i < cs.Count; i++) cs[i] = cs[i] * shade[i];
+                return OwnPrim(v, nr, t, cs, em, top, null, null);
+            }
+            public bool Empty => v.Count == 0;
+        }
+
+        /// <summary>A feather-shaped leaf along rib (0 its base .. 1 its tip): a midrib and pairs of leaflets (ferns, palms).</summary>
+        static void Frond(Blades m, System.Func<float, Vector3> rib, Vector3 sd, Vector3 st, float W, int pairs, float fill, float droop, bool broad = false)
+        {
+            m.Quad(rib(0f) - st * 0.5f, rib(0f) + st * 0.5f, rib(0.5f) + st * 0.35f, rib(0.5f) - st * 0.35f, 0.75f, 0.75f, 0.85f, 0.85f);
+            m.Quad(rib(0.5f) - st * 0.35f, rib(0.5f) + st * 0.35f, rib(1f), rib(1f), 0.85f, 0.85f, 1f, 1f);
+            for (int k = 0; k < pairs; k++)
+            {
+                float u = 0.08f + 0.86f * k / (pairs - 1f), half = 0.9f / pairs * fill;
+                float w = W * Mathf.Sin(Mathf.PI * (0.14f + 0.8f * u));
+                for (int side = -1; side <= 1; side += 2)
+                {
+                    var tip = rib(Mathf.Min(1.08f, u + 0.09f)) + sd * (side * w) + Vector3.down * (w * droop);
+                    if (!broad) m.Tri(rib(u - half), tip, rib(u + half), 0.85f, 1.12f, 0.95f);
+                    else
+                    {   // a full leaflet: a shoulder out toward its front before the point, lapping over the next
+                        var mid = Vector3.Lerp(rib(u + half), tip, 0.62f) + (rib(u + half) - rib(u)) * 0.45f;
+                        m.Quad(rib(u - half), Vector3.Lerp(rib(u - half), tip, 0.6f), tip, mid, 0.85f, 1f, 1.14f, 1.05f);
+                        m.Tri(rib(u - half), mid, rib(u + half), 0.85f, 1.05f, 0.92f);
+                    }
+                }
+            }
+            m.Tri(rib(0.94f) - sd * (W * 0.09f), rib(1.12f), rib(0.94f) + sd * (W * 0.09f), 1f, 1.15f, 1f);
+        }
+
+        /// <summary>A palm: one leaning, ringed trunk as high as the plant it grew as, a tuft of long fronds on top.</summary>
+        void PalmTree(Form f, Trees.TreeBody b, float top, Color bark, bool lod)
+        {
+            var rng = new System.Random(b.count * 29 + 5);
+            float Rnd() => (float)rng.NextDouble();
+            float yaw = Rnd() * 6.2832f, lean = top * (0.08f + 0.14f * Rnd()), high = top * 0.84f, r0 = Mathf.Max(0.14f, top * 0.05f);
+            var bend = new Vector3(Mathf.Cos(yaw), 0f, Mathf.Sin(yaw));
+            int segs = lod ? 4 : 12;
+            var line = new List<Vector3>(); var rad = new List<float>();
+            for (int q = 0; q <= segs; q++)
+            {
+                float u = q / (float)segs;
+                line.Add(Vector3.up * (high * u) + bend * (lean * u * u));
+                rad.Add(r0 * Mathf.Lerp(1.3f, 0.55f, u) * (q % 2 == 1 ? 1.28f : 0.95f));     // (the old fronds' rings)
+            }
+            var tube = WoodTube(line, rad, Color.Lerp(Color.Lerp(EvoPalette.Get(20), EvoPalette.Get(4), 0.55f), EvoPalette.Get(5), 0.25f) * 0.92f, false, top, lod ? 5 : 7);
+            if (tube.mat != null) for (int k = 0; k < tube.mat.Length; k++) tube.mat[k] = EvoWorld.MeshBuilder.SurfacePalm;   // (ringed bark)
+            f.Add(null, tube, Vector3.zero, Quaternion.identity, Vector3.one, Tone.Bark, 1f, 0.05f);
+            f.trunkR = r0;
+            var crown = f.crownAt = line[segs];
+            var m = new Blades();
+            int count = lod ? 7 : 9;
+            for (int q = 0; q < count; q++)
+            {   // the lower ring hangs, darker; the upper one stands up in the light
+                bool upper = q % 2 == 1;
+                float a = q * 6.2832f / count + yaw + (Rnd() - 0.5f) * 0.4f;
+                var d = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a)); var sd = new Vector3(-d.z, 0f, d.x);
+                float L = top * (upper ? 0.5f : 0.56f) * (0.93f + 0.14f * Rnd()), rise = upper ? 1.05f : 0.65f, fall = upper ? 0.85f : 0.82f;
+                m.grow = new Vector4(crown.x, crown.y, crown.z, 0.15f + 0.35f * Rnd());
+                m.k = upper ? 1.12f : 0.9f; m.under = 0.92f;
+                Vector3 Rib(float u) => crown + d * (L * u * 0.88f) + Vector3.up * (L * (rise * u - fall * u * u));
+                Frond(m, Rib, sd, sd * (top * 0.016f), L * 0.2f, lod ? 4 : 6, 1.15f, 0.22f, true);
+            }
+            for (int q = 0; q < 3; q++)
+            {   // the young fronds standing in the middle close the top
+                float a = q * 2.0944f + yaw + 0.5f;
+                var d = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a)); var sd = new Vector3(-d.z, 0f, d.x);
+                float L = top * 0.36f;
+                m.k = 1.18f;
+                Vector3 Rib(float u) => crown + d * (L * u * 0.5f) + Vector3.up * (L * (1.55f * u - 0.6f * u * u));
+                Frond(m, Rib, sd, sd * (top * 0.012f), L * 0.22f, lod ? 3 : 4, 1.15f, 0.15f, true);
+            }
+            f.Own(m.Tinted(top), Tone.Leaf);
+        }
+
+        /// <summary>An agave: a rosette of thick pointed blue-green blades with dark tips, some with a flower spike.</summary>
+        void AgaveLeaves(Form f, Trees.TreeBody b, float S, float top, bool lod)
+        {
+            float reach = 0f;
+            for (int i = 0; i < b.count; i++) reach = Mathf.Max(reach, Mathf.Sqrt((float)(b.end[i].x * b.end[i].x + b.end[i].z * b.end[i].z)) * S);
+            float len = Mathf.Max(reach, top * 0.6f) * 1.1f;
+            var rng = new System.Random(b.count * 23 + 11);
+            float Rnd() => (float)rng.NextDouble();
+            var m = new Blades();
+            var deep = Color.Lerp(EvoPalette.Get(29), EvoPalette.Get(40), 0.5f);
+            var pale = Rnd() < 0.3f ? EvoPalette.Get(37) : Color.Lerp(EvoPalette.Get(31), EvoPalette.Get(41), 0.5f);
+            var tipC = EvoPalette.Get(20);
+            int count = lod ? 9 : 16;
+            m.under = 0.9f;
+            for (int q = 0; q < count; q++)
+            {
+                float a = q * 2.39996f, age = q / (count - 1f);                    // the first low and spread, the last upright
+                var d = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a)); var sd = new Vector3(-d.z, 0f, d.x);
+                float L = len * (0.86f - 0.12f * age) * (0.9f + 0.2f * Rnd()), W = L * Mathf.Lerp(0.22f, 0.16f, age), up = Mathf.Lerp(0.22f, 1.3f, age);
+                var axis = d * Mathf.Cos(up) + Vector3.up * Mathf.Sin(up);
+                var from = d * (len * 0.04f) + Vector3.up * (len * 0.04f);
+                m.grow = new Vector4(0f, 0f, 0f, 0.1f + 0.4f * Rnd());
+                // along the leaf: narrow at the foot, widest a third up, curving upward to the point
+                Vector3 Mid(float u) => from + axis * (L * u) + Vector3.up * (L * 0.22f * u * u);
+                float Half(float u) => u < 0.35f ? Mathf.Lerp(0.55f, 1f, u / 0.35f) * W : W * Mathf.Sqrt(Mathf.Max(0f, (1f - u) / 0.65f));
+                Vector3 Edge(float u, float side) => Mid(u) + sd * (side * Half(u)) + Vector3.up * (Half(u) * 0.35f);
+                int v0 = m.Count;
+                float[] us = { 0f, 0.35f, 0.66f, 0.9f, 1f };
+                for (int k = 0; k + 1 < us.Length; k++)
+                    for (int side = -1; side <= 1; side += 2)
+                    {
+                        float u0 = us[k], u1 = us[k + 1], s0 = side < 0 ? 1f : 1.1f;
+                        if (k + 2 < us.Length) m.Quad(Mid(u0), Mid(u1), Edge(u1, side), Edge(u0, side), s0, s0, s0, s0);
+                        else m.Tri(Mid(u0), Mid(u1), Edge(u0, side), s0, s0, s0);      // (the point)
+                    }
+                var point = Mid(1f);                                              // (only the point itself is rust: it fades in)
+                m.Paint(v0, x => (x - point).sqrMagnitude < L * L * 0.002f ? tipC : Color.Lerp(deep, pale, Mathf.Clamp01((x - from).magnitude / L)));
+            }
+            if (Rnd() < 0.18f)
+            {   // the flower spike
+                float h = len * (2f + Rnd());
+                m.grow = new Vector4(0f, 0f, 0f, 0.55f);
+                var side = new Vector3(len * 0.035f, 0f, 0f);
+                m.colour = EvoPalette.Get(26);
+                m.Quad(-side, side, Vector3.up * h + side * 0.5f, Vector3.up * h - side * 0.5f, 0.8f, 0.8f, 1f, 1f);
+                m.colour = EvoPalette.Get(18);
+                for (int k = 0; k < 6; k++)
+                {
+                    float a = k * 2.39996f; var d = new Vector3(Mathf.Cos(a), 0f, Mathf.Sin(a));
+                    var at = Vector3.up * (h * (0.72f + 0.055f * k));
+                    var c = at + d * (len * (0.3f - 0.03f * k)) + Vector3.up * (len * 0.14f);
+                    var w = new Vector3(-d.z, 0f, d.x) * (len * 0.015f);
+                    m.Tri(at - w, c, at + w, 0.8f, 1f, 0.8f);                      // its arm, and a tuft of flowers at the end
+                    for (int j = 0; j < 3; j++)
+                    {
+                        var o = new Vector3(Mathf.Cos(j * 2.094f), 0f, Mathf.Sin(j * 2.094f)) * (len * 0.06f);
+                        m.Tri(c - o * 0.4f, c + o + Vector3.up * (len * 0.07f), c + o * 0.4f + Vector3.up * (len * 0.1f), 0.9f, 1.1f, 1.05f);
+                    }
+                }
+            }
+            f.Own(m.Coloured(top), Tone.Leaf);
+        }
+
         /// <summary>A soft prim that carries its own colours (never the builder's), growth data, and optionally a surface
         /// kind with its grain.</summary>
         static Prim OwnPrim(List<Vector3> v, List<Vector3> n, List<int> t, List<Color> c, List<Vector4> em, float top, List<Vector3> ax, byte? kind)
@@ -2022,8 +2396,16 @@ namespace EvolutionReplay
         /// it (parallel transport, so it doesn't twist), a rounded cap at the tip. It carries its own colours (as an
         /// authored part does): bark shaded from a dark root collar up to the sunlit top (over the tree's height, top),
         /// fluted ridges round it, and on a trunk (moss) a mossy side low down.</summary>
-        static Prim WoodTube(List<Vector3> pts0, List<float> rad, Color bark, bool moss, float top, int sides = 7)
+        static Prim WoodTube(List<Vector3> pts0, List<float> rad, Color bark, bool moss, float top, int sides = 7, bool rooted = false)
         {
+            // (moss marks an upright living trunk) its foot spreads: one more ring where the flare ends
+            float flare = moss && pts0.Count > 1 ? Mathf.Max(0.07f * top, rad[0] * 2f) : 0f;
+            if (flare > 0f && pts0[1].y - pts0[0].y > flare * 1.2f)
+            {
+                float u0 = flare / (pts0[1].y - pts0[0].y);
+                pts0 = new List<Vector3>(pts0); rad = new List<float>(rad);
+                pts0.Insert(1, Vector3.Lerp(pts0[0], pts0[1], u0)); rad.Insert(1, Mathf.Lerp(rad[0], rad[1], u0));
+            }
             int n = pts0.Count;
             var pts = new Vector3[n];
             for (int i = 0; i < n; i++)
@@ -2038,22 +2420,16 @@ namespace EvolutionReplay
                 Vector3 w = Vector3.Cross(u, tan);
                 for (int k = 0; k < sides; k++)
                 {
-                    float a = k * Mathf.PI * 2f / sides;
+                    float a = k * Mathf.PI * 2f / sides + (moss ? i * 0.06f : 0f);       // (the flutes spiral)
                     var d = u * Mathf.Cos(a) + w * Mathf.Sin(a);
-                    var p = pts[i] + d * rad[i];
+                    float rr = rad[i] * (moss ? (k % 2 == 0 ? 1.1f : 0.9f) : 1f);
+                    if (flare > 0f) { float low = Mathf.Clamp01(1f - (pts[i].y - pts[0].y) / flare); rr *= 1f + (k % 2 == 0 ? 0.65f : 0.25f) * low * low; }
+                    var p = pts[i] + d * rr;
                     v.Add(p); nr.Add(d); axl.Add(tan);
                     float h01 = Mathf.Clamp01(p.y / top);
-                    float shade = (0.72f + 0.36f * h01) * (k % 2 == 0 ? 1.05f : 0.93f);      // root collar to top; ridges
+                    float shade = (0.75f + 0.35f * h01) * (0.9f + 0.2f * Mathf.Repeat(k * 0.618f, 1f));   // root collar to top; sides
                     if (p.y < 0.04f * top) shade *= 0.85f;
                     var col = bark * shade;
-                    if (moss)
-                    {
-                        // moss: round most of the lower trunk (thickest on one side), in patches, thinning out with height
-                        float side = Vector3.Dot(new Vector3(d.x, 0f, d.z), new Vector3(0.6f, 0f, 0.8f));
-                        float patch = 0.65f + 0.35f * Mathf.Sin(i * 1.7f + k * 2.3f);
-                        float m = Mathf.Clamp01((side + 0.35f) * 1.5f) * Mathf.Clamp01(1f - h01 / 0.55f) * patch;
-                        col = Color.Lerp(col, Color.Lerp(EvoPalette.Moss, EvoPalette.MossLight, 0.6f), 0.9f * m);
-                    }
                     col.a = 0f; cs.Add(col);
                 }
             }
@@ -2064,6 +2440,12 @@ namespace EvolutionReplay
                     t.Add(a0); t.Add(b0); t.Add(a1);
                     t.Add(a1); t.Add(b0); t.Add(b1);
                 }
+            if (rooted)
+            {   // its foot goes on down into the ground, spreading as it was: on a slope the low side still meets it
+                int b0 = v.Count; var mid = pts[0]; float foot = 0f, low = mid.y; for (int k = 0; k < sides; k++) { foot = Mathf.Max(foot, (v[k] - mid).magnitude); low = Mathf.Min(low, v[k].y); } low -= foot * 1.1f + 0.01f * top;
+                for (int k = 0; k < sides; k++) { var q = mid + (v[k] - mid) * 1.12f; q.y = low; v.Add(q); nr.Add(nr[k]); axl.Add(axl[k]); cs.Add(cs[k]); }
+                for (int k = 0; k < sides; k++) { int a0 = b0 + k, a1 = b0 + (k + 1) % sides, c0 = k, c1 = (k + 1) % sides; t.Add(a0); t.Add(c0); t.Add(a1); t.Add(a1); t.Add(c0); t.Add(c1); }
+            }
             // tip: a short dome
             Vector3 tipTan = (pts[n - 1] - pts[n - 2]).normalized;
             int tip = v.Count; v.Add(pts[n - 1] + tipTan * rad[n - 1] * 1.4f); nr.Add(tipTan); axl.Add(tipTan);
@@ -2113,6 +2495,19 @@ namespace EvolutionReplay
             return c;
         }
 
+        readonly Dictionary<int, (int ground, Vector3 p, float r, float by)> sunk = new Dictionary<int, (int, Vector3, float, float)>();
+        /// <summary>How far down a tree stands on steep ground, so the low side of its foot (WoodTube's, about twice its trunk's
+        /// radius r, and going down as far again) is in the ground too. Kept till it's grown or the ground has changed.</summary>
+        float Sunk(int b, Vector3 pp, float g, float r)
+        {
+            if (r < 0.02f || !world.Planet) return 0f;
+            if (sunk.TryGetValue(b, out var s) && s.ground == world.groundVersion && Mathf.Abs(s.r - r) < 0.03f * r && (s.p - pp).sqrMagnitude < 1e-4f) return s.by;
+            EvoPlanet.Frame(pp, out var e, out var n, out _); float low = g, wide = 2.3f * r;
+            for (int i = 0; i < 8; i++) { float a = i * 0.7854f; low = Mathf.Min(low, world.HeightP(pp + (e * Mathf.Cos(a) + n * Mathf.Sin(a)) * wide)); }
+            float by = Mathf.Max(0f, g - low - 1.9f * r); sunk[b] = (world.groundVersion, pp, r, by); return by;
+        }
+        /// <summary>Set by a check: every tree drawn, to see how it meets the ground.</summary>
+        public static List<(Mesh mesh, Matrix4x4 m)> footing;
         bool DrawLTree(int b, in ReplayData.PlantLife life, Style st, Vector3 pp, Vector3 camPos, bool isDead, float vig, float full, float grown, float rot, float g, bool far, float tick = 0f)
         {
             long key = ((long)b << 32) | (uint)life.tick;
@@ -2130,11 +2525,12 @@ namespace EvolutionReplay
                 if (!inView) { Prov(3); return true; }            // (a tree on its way: work it out again next frame)
                 var lk = LookOf(life, st);
                 var crown = CrownMix(lk, pp);
+                var land = LandAt(pp, out float variety);
                 string gk = null; float[] gv = null;
                 if (LTreeShare > 0f)
                 {
                     var cq = new Vector2(Mathf.Round(crown.x * 5f) / 5f, Mathf.Round(crown.y * 5f) / 5f);
-                    gk = GroupKey(life.tree, st, lk, cq); gv = ShapeGenes(life.tree);
+                    gk = GroupKey(life.tree, st, lk, cq) + (int)land + (variety < 0.6f ? 'a' : variety < 0.7f ? 'b' : variety < 0.8f ? 'c' : 'd'); gv = ShapeGenes(life.tree);
                     if (share && ltreeGroups.TryGetValue(gk, out var grp)) t = Nearest(grp, gv);
                     if (share) crown = cq;                        // a tree built for afar is one of its group's
                 }
@@ -2150,7 +2546,7 @@ namespace EvolutionReplay
                     if (!async) lBuilds++;
                     statGrow++;
                     if (28f * Mathf.Max(0.05f, grown) / Mathf.Max(0.1f, (pp - camPos).magnitude) * pxPerUnit < 4f) statTinyGrow++;
-                    t = new LTree { g = life.tree, lk = lk, st = st, crown = crown, genes = gv, group = gk };
+                    t = new LTree { g = life.tree, lk = lk, st = st, crown = crown, genes = gv, group = gk, land = land, variety = variety };
                     if (async)
                     {
                         var g0 = life.tree;
@@ -2214,7 +2610,7 @@ namespace EvolutionReplay
                 if (t.heightU * Mathf.Max(0.05f, grown) / Mathf.Max(0.1f, (pp - camPos).magnitude) * pxPerUnit < 4f) statTinyBody++;
                 Form form;
                 long bt0 = BT;
-                form = FormSlot(t, state, far) ??= LTreeForm(t.g, t.body, state == 2, t.unit, t.crown.x, t.crown.y, LTreeLod && far);
+                form = FormSlot(t, state, far) ??= LTreeForm(t.g, t.body, state == 2, t.unit, t.crown.x, t.crown.y, LTreeLod && far, t.land, t.variety);
                 long bt1 = BT; statTForm += bt1 - bt0;
                 var mb = BuildBody(t.st, v, state, t.lk, far, form);
                 long bt2 = BT; statTBuild += bt2 - bt1;
@@ -2227,8 +2623,11 @@ namespace EvolutionReplay
             var up = pp.normalized;
             var lean = isDead ? Quaternion.Euler(10f + (b % 7) * 2.5f, 0, 0) : Quaternion.identity;
             float sc = Mathf.Max(0.05f, grown) / t.unit;
+            if (t.trunkR <= 0f) t.trunkR = (t.live ?? t.liveFar ?? t.dead ?? t.deadFar)?.trunkR ?? 0f;
+            g -= Sunk(b, pp, g, t.trunkR * sc);
             var root = up * (world.BaseR + g);
             var m = Matrix4x4.TRS(root, EvoPlanet.FrameRotation(pp) * Quaternion.Euler(0, rot, 0) * lean, Vector3.one * sc);
+            footing?.Add((mesh, m));
             AddGrow(mesh, m, far, b < 0 ? previewGrow : grown);
             if (EvoFrameProf.on && inView)
             {   // (profiling) L-trees in view by distance, and their tris

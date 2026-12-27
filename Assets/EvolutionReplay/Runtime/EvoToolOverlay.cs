@@ -212,7 +212,8 @@ namespace EvolutionReplay
             Quad(b0, b0 + 1, b0 + 2, b0 + 3);
         }
 
-        public void Draw()
+        /// <summary>Build the marks and draw them; `now` false leaves the drawing to someone else (DrawTo: over the paper).</summary>
+        public void Draw(bool now = true)
         {
             mesh.Clear();
             if (v.Count == 0) return;
@@ -221,8 +222,10 @@ namespace EvolutionReplay
             mesh.SetUVs(0, uv);
             mesh.SetTriangles(t, 0, false);
             mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 1e5f);
-            Graphics.RenderMesh(rp, mesh, 0, Matrix4x4.identity);
+            if (now) Graphics.RenderMesh(rp, mesh, 0, Matrix4x4.identity);
         }
+
+        public void DrawTo(RasterCommandBuffer cmd) { if (mesh != null && mat != null && mesh.vertexCount > 0) cmd.DrawMesh(mesh, Matrix4x4.identity, mat, 0, 0); }
 
         public void Dispose()
         {

@@ -18,7 +18,7 @@ namespace EvolutionReplay
     /// lead it with orders (EvoPossession.Orders: follow me, gather here, guard home, free), and what it knows lives in
     /// its people: fire is known by those who learned it (lit a stick, or watched someone near a lit fire long enough).
     /// When the last who knows it dies, it's lost: the hearth goes cold and has to be lit again from a wild fire.</summary>
-    public sealed class EvoTribes
+    public sealed partial class EvoTribes
     {
         // ------------------------------------------------------------------------------------------ tuning
         public const int MindEvery = 50;              // ticks between a tribe's decisions (5 s of play at 10 ticks/s)
@@ -26,6 +26,15 @@ namespace EvolutionReplay
         public const double JoinR = 15.0, HomeR = 8.0, ForageR = 25.0, MigrateR = 70.0, RivalR = 220.0, SeedMinR = 80.0;
         public const long MinModeTicks = 300, MigrateGiveUp = 2500, FoundEvery = 4000, SplitAge = 3000, MigrateRest = 3000;
         public const double MutRate = 0.3, MutSigma = 0.15;
+        // war: a raid is a party's (SimKernel.WarParty), lasts at most RaidMax ticks, and ends sooner once it has brought home
+        // RaidEnough food for each who set out or lost RaidLosses of those who set out. Then the tribe rests RaidRest ticks before the next.
+        // Peace wears thin: the raid score gains TensionYear for each year without a war (to TensionMax), so a quiet mind
+        // fights now and then and a warlike one often; which kind lasts is up to selection.
+        public const long RaidMax = 900, RaidRest = 5000; public const int RaidParty = 4;      // (RaidParty: fewest fit to set out)
+        public const double RaidEnough = 2.5, RaidLosses = 0.35;
+        public const float TensionYear = 1.2f, TensionMax = 4f, Grudge = 3f;      // (Grudge: added to its raid score when you've just raided it, fading over a year)
+        public const double GrudgeR = 450.0;
+        public const double PatchR = 20.0;           // how wide a patch the scouts judge (PlantFood)
         // the player's tribe
         public const int TribePop = 8;                 // living at home to become a tribe (with a hearth and a larder)
         public const float LearnSecs = 12f, LearnR = 6f;
@@ -110,6 +119,8 @@ namespace EvolutionReplay
             public double fed, food, stolen, raidedBy;
             public int raidsOnYou;                       // times it has raided your stores (how the HUD shows its stance)
             public int rival = -1;                       // tribe slot it last raided (-2: you)
+            // its wars: when the last raid ended, how many set out, what this one has cost and won
+            public long peaceAt; public int party, lost, wars, warDead; public double loot; public long grudgeAt; public long march;      // (march: what the way there and back adds to RaidMax; grudgeAt: when you last raided it, 0 never or avenged)
             public Color Colour => new Color((float)r, (float)g, (float)b);
             public string ModeWord => mode == SimKernel.TRIBE_FORAGE ? "foraging" : mode == SimKernel.TRIBE_STORE ? "storing food"
                                     : mode == SimKernel.TRIBE_GUARD ? "guarding home" : mode == SimKernel.TRIBE_RAID ? (rival == -2 ? "raiding you!" : "raiding")
@@ -130,9 +141,9 @@ namespace EvolutionReplay
         public float playerTribeAt = -1f;            // real time it became a tribe (-1: not yet)
         public long playerTribeTick;
         public int order;                            // SimKernel.ORDER_*
-        public static readonly string[] OrderNames = { "Free", "Follow me", "Gather here", "Guard home" };
+        public static readonly string[] OrderNames = { "Free", "Follow me", "Gather here", "Guard home", "Raid" };
         public static readonly string[] OrderAbout = { "they go about their lives near home", "they come with you",
-                                                       "they gather where you stand", "they stay close round home" };
+                                                       "they gather where you stand", "they stay close round home", "" };      // (Raid's says whom: EvoPossession.OrderKey)
         /// <summary>Your people who know fire (animal ids); and how long each has watched it (seconds).</summary>
         public readonly HashSet<long> fireKnowers = new HashSet<long>();
         readonly Dictionary<long, float> watched = new Dictionary<long, float>();
@@ -151,9 +162,12 @@ namespace EvolutionReplay
         }
         string DaughterName(string parent, System.Random r)
         {
-            string tail = Syl[r.Next(Syl.Length)];
             string root = parent.Length > 4 ? parent.Substring(0, 4) : parent;
-            return root + tail;
+            for (int q = 0; ; q++)
+            {   // not a name a living tribe has
+                string name = root + Syl[r.Next(Syl.Length)] + (q >= 20 ? Syl[r.Next(Syl.Length)] : "");
+                if (q >= 60 || !tribes.Exists(t => t.name == name)) return name;
+            }
         }
 
         void EnsureRng(SimRun run) { if (rng == null) rng = new System.Random(run.cfg.seed * 7919 + 17); }
@@ -174,7 +188,12 @@ namespace EvolutionReplay
         {
             EnsureRng(run);
             if (nextMind < 0) { nextMind = run.tick; nextFound = run.tick + FoundEvery; }
-            if (run.tick < nextMind) return;
+            if (run.tick >= nextMind) Minds(run, you);
+            Villages(run);
+        }
+
+        void Minds(SimRun run, int you)
+        {
             nextMind = run.tick + MindEvery;
             ref var k = ref run.k;
             Census(ref k, you);
@@ -266,7 +285,7 @@ namespace EvolutionReplay
                 {
                     slot = slot, name = NewName(rng), gen = 0, lineage = ++lineages, born = tick,
                     r = k.genes[bg + 12], g = k.genes[bg + 13], b = k.genes[bg + 14],
-                    hx = k.pos[best * 3], hy = k.pos[best * 3 + 1], hz = k.pos[best * 3 + 2], mind = Mind.Random(rng), modeAt = tick, splitAt = tick,
+                    hx = k.pos[best * 3], hy = k.pos[best * 3 + 1], hz = k.pos[best * 3 + 2], mind = Mind.Random(rng), modeAt = tick, splitAt = tick, peaceAt = tick,
                 };
                 t.gx = t.hx; t.gy = t.hy; t.gz = t.hz;
                 tribes.Add(t); founded++;
@@ -302,13 +321,13 @@ namespace EvolutionReplay
         {
             int s = t.slot;
             k.tribeMode[s] = t.mode;
+            k.tribeMode[SimKernel.FOE_AT + s] = t.mode != SimKernel.TRIBE_RAID ? 0 : t.rival == -2 ? SimKernel.FOE_PLAYER : t.rival + 1;
             k.tribeHome[s * 3] = t.hx; k.tribeHome[s * 3 + 1] = t.hy; k.tribeHome[s * 3 + 2] = t.hz;
-            k.tribeGoal[s * 3] = t.gx; k.tribeGoal[s * 3 + 1] = t.gy; k.tribeGoal[s * 3 + 2] = t.gz;
         }
 
         // ------------------------------------------------------------------------------------------ census and decisions
         readonly int[] slotOf = new int[SimKernel.NTRIBE];
-        double yourPop, yourFood;
+        double yourPop, yourFood; int yourLost;           // (yourLost: your people killed in the raid on you)
 
         void Census(ref SimKernel k, int you)
         {
@@ -317,8 +336,11 @@ namespace EvolutionReplay
             {
                 var t = tribes[i]; slotOf[t.slot] = i;
                 t.pop = t.young = t.carrying = 0; t.fed = 0;
-                t.stolen = k.tribeStolen[t.slot]; k.tribeStolen[t.slot] = 0.0;
+                t.stolen = k.tribeStolen[t.slot]; k.tribeStolen[t.slot] = 0.0; t.loot += t.stolen;
+                int fell = (int)k.tribeStolen[SimKernel.WAR_DEAD_AT + t.slot]; k.tribeStolen[SimKernel.WAR_DEAD_AT + t.slot] = 0.0;
+                t.lost += fell; t.warDead += fell;
             }
+            yourLost += (int)k.tribeStolen[SimKernel.WAR_DEAD_AT + SimKernel.NTRIBE]; k.tribeStolen[SimKernel.WAR_DEAD_AT + SimKernel.NTRIBE] = 0.0;
             yourPop = 0;
             for (int j = 0; j < SimKernel.MAXN; j++)
             {
@@ -337,11 +359,12 @@ namespace EvolutionReplay
             foreach (var t in tribes)
             {
                 if (t.pop > 0) t.fed /= t.pop;
-                t.food = StoresNear(k, t.hx, t.hy, t.hz, HomeR, t.r, t.g, t.b);
+                if (!Larder(k, t.slot, out double lx, out double ly, out double lz)) { lx = t.hx; ly = t.hy; lz = t.hz; }
+                t.food = StoresNear(k, lx, ly, lz, HomeR, -1, 0, 0);      // whatever their colours: the tribe shares it
             }
             yourFood = k.homeOn ? StoresNear(k, k.larderOn ? k.larderX : k.homeX, k.larderOn ? k.larderY : k.homeY, k.larderOn ? k.larderZ : k.homeZ, HomeR, -1, 0, 0) : 0;
             // recruits: unattached kin near each home
-            foreach (var t in tribes) if (t.pop > 0 && t.pop < MaxPop) Recruit(ref k, t, JoinR, MaxPop);
+            foreach (var t in tribes) if (t.pop > 0 && t.pop < MaxPop && Fed(k, t.slot) > 0.4) Recruit(ref k, t, JoinR, MaxPop);
         }
 
         static double StoresNear(in SimKernel k, double x, double y, double z, double r, double cr, double cg, double cb)
@@ -365,18 +388,19 @@ namespace EvolutionReplay
 
         void Decide(ref SimKernel k, Tribe t, long tick)
         {
-            // the nearest rival: another tribe, or you
-            int rival = -1; double rd = double.MaxValue, rPop = 0, rFood = 0, rx = 0, ry = 0, rz = 0;
+            // the nearest rival: another tribe, or you; you wherever you are (within GrudgeR), for a year after you raided it
+            bool sore = false; int rival = -1; double rd = double.MaxValue, rPop = 0, rFood = 0, rx = 0, ry = 0, rz = 0;
             foreach (var o in tribes)
             {
                 if (o == t || o.pop == 0) continue;
                 double d = SimPlanet.Dist3(t.hx, t.hy, t.hz, o.hx, o.hy, o.hz);
-                if (d < rd) { rd = d; rival = o.slot; rPop = o.pop; rFood = o.food; rx = o.hx; ry = o.hy; rz = o.hz; }
+                if (d < rd) { rd = d; rival = o.slot; rPop = o.pop; rFood = o.food; if (!Larder(k, o.slot, out rx, out ry, out rz)) { rx = o.hx; ry = o.hy; rz = o.hz; } }
             }
             if (k.homeOn)
             {
                 double d = SimPlanet.Dist3(t.hx, t.hy, t.hz, k.homeX, k.homeY, k.homeZ);
-                if (d < rd)
+                sore = t.grudgeAt > 0 && tick - t.grudgeAt < SimPlanet.YEAR && d < GrudgeR;
+                if (d < rd || sore)
                 {
                     rd = d; rival = -2; rPop = yourPop; rFood = yourFood;
                     // your marker: a tribe whose home is in sight of it counts you MarkerWorth stronger (its mind weighs that)
@@ -415,11 +439,30 @@ namespace EvolutionReplay
             int want = 0; float bestV = float.MinValue;
             for (int m = 0; m < 5; m++)
             {
-                if (m + 1 == SimKernel.TRIBE_RAID && (rival == -1 || rd > RivalR)) continue;
+                if (m + 1 == SimKernel.TRIBE_RAID)
+                {
+                    if (rival == -1 || (t == raidFoe && t.mode != SimKernel.TRIBE_RAID) || rd > (sore ? GrudgeR : RivalR) || (t.mode != SimKernel.TRIBE_RAID && PartyOf(k, t) < RaidParty) || (t.mode != SimKernel.TRIBE_RAID && tick - t.peaceAt < (sore ? RaidRest / 3 : RaidRest))) continue;
+                    t.y[m] += Mathf.Min(TensionMax, TensionYear * (tick - t.peaceAt) / SimPlanet.YEAR);
+                    if (sore) t.y[m] += Grudge * (1f - (tick - t.grudgeAt) / (float)SimPlanet.YEAR);
+                }
                 if (m + 1 == SimKernel.TRIBE_MIGRATE && tick - t.settledAt < MigrateRest) continue;     // a new home is kept a while
                 if (t.y[m] > bestV) { bestV = t.y[m]; want = m + 1; }
             }
             bool migrating = t.mode == SimKernel.TRIBE_MIGRATE;
+            if (t.mode == SimKernel.TRIBE_RAID)
+            {   // the raid ends: long enough, enough brought home, or too many lost
+                bool enough = t.loot >= RaidEnough * t.party, broken = t.lost > System.Math.Max(1.0, RaidLosses * t.party);
+                if (tick - t.modeAt > MusterTicks + RaidMax + t.march || enough || broken || rival == -1)
+                {
+                    string who = t.rival == -2 ? "you" : "the " + (NameOf(t.rival) ?? "others");
+                    int theirs = t.rival == -2 ? yourLost : FoeLost(t.rival);
+                    news.Add($"The {t.name} {(broken ? "were beaten back by" : enough ? "came home rich from raiding" : t.loot >= 5.0 ? "came home from raiding" : "gave up their raid on")} {who}: {t.loot:0} food, {t.lost} of theirs and {theirs} of {(t.rival == -2 ? "yours" : "the others")} dead");
+                    if (t.rival == -2) yourLost = 0;
+                    t.mode = SimKernel.TRIBE_FORAGE; t.modeAt = tick; t.peaceAt = tick;
+                    want = t.mode;
+                }
+                else want = t.mode;                      // under way: it goes on
+            }
             if (migrating)
             {   // under way: there when most have arrived (or it gives up), and home moves with them
                 int there = 0;
@@ -437,8 +480,9 @@ namespace EvolutionReplay
                 t.mode = want; t.modeAt = tick;
                 if (want == SimKernel.TRIBE_RAID)
                 {
-                    t.rival = rival;
-                    if (rival == -2) { t.raidsOnYou++; news.Add($"The {t.name} are coming to raid your stores!"); }
+                    t.rival = rival; t.march = (long)(6.0 * rd); t.wars++; t.loot = 0; t.lost = 0; t.party = PartyOf(k, t);
+                    if (rival == -2) yourLost = 0; else foreach (var o in tribes) if (o.slot == rival) { o.lost = 0; break; }
+                    if (rival == -2) { t.raidsOnYou++; t.grudgeAt = 0; news.Add($"The {t.name} are coming to raid your stores!"); }
                     else foreach (var o in tribes) if (o.slot == rival) { o.raidedBy += 3; break; }
                 }
                 if (want == SimKernel.TRIBE_MIGRATE)
@@ -453,42 +497,80 @@ namespace EvolutionReplay
             switch (t.mode)
             {
                 case SimKernel.TRIBE_FORAGE:
-                    Offset(t.hx, t.hy, t.hz, t.y[5], t.y[6], ForageR, out t.gx, out t.gy, out t.gz);
-                    break;
                 case SimKernel.TRIBE_STORE:
                 case SimKernel.TRIBE_GUARD:
                     t.gx = t.hx; t.gy = t.hy; t.gz = t.hz;
                     break;
                 case SimKernel.TRIBE_RAID:
+                    // the same foe to the end, wherever another has come nearer (a foe that's gone: whoever is nearest now)
                     if (rival == -1) { t.mode = SimKernel.TRIBE_FORAGE; break; }
-                    t.rival = rival; t.gx = rx; t.gy = ry; t.gz = rz;
+                    if (t.rival != rival && !Where(k, t.rival, ref rx, ref ry, ref rz)) t.rival = rival;
+                    t.gx = rx; t.gy = ry; t.gz = rz;
                     break;
             }
             Push(ref k, t);
         }
 
-        /// <summary>A point `dist` from home along the tangent direction (dx, dy) (normalised; the frame: SimPlanet's east/north).</summary>
-        static void Offset(double x, double y, double z, double dx, double dy, double dist, out double ox, out double oy, out double oz)
+        /// <summary>Where a village keeps its food (false: not a village yet).</summary>
+        static bool Larder(in SimKernel k, int v, out double x, out double y, out double z)
         {
-            double l = System.Math.Sqrt(dx * dx + dy * dy);
-            if (l < 1e-6) { ox = x; oy = y; oz = z; return; }
-            SimPlanet.OffsetPoint(x, y, z, dx / l * dist, dy / l * dist, out ox, out oy, out oz);
+            int a = At(v, SimKernel.V_LARDER); x = k.tribeHome[a]; y = k.tribeHome[a + 1]; z = k.tribeHome[a + 2];
+            return k.tribeHome[At(v, SimKernel.V_ON)] != 0.0;
         }
 
-        /// <summary>Dry ground about `dist` from home, the mind's way first, then round the compass.</summary>
+        string NameOf(int slot) { foreach (var o in tribes) if (o.slot == slot) return o.name; return null; }
+        int FoeLost(int slot) { foreach (var o in tribes) if (o.slot == slot) return o.lost; return 0; }
+
+        /// <summary>Where a rival's stores or home are (-2: yours). False if there's no such rival any more.</summary>
+        bool Where(in SimKernel k, int slot, ref double x, ref double y, ref double z)
+        {
+            if (slot == -2 && k.homeOn)
+            {
+                if (k.larderOn) { x = k.larderX; y = k.larderY; z = k.larderZ; } else { x = k.homeX; y = k.homeY; z = k.homeZ; }
+                return true;
+            }
+            foreach (var o in tribes) if (o.slot == slot && o.pop > 0) { if (!Larder(k, slot, out x, out y, out z)) { x = o.hx; y = o.hy; z = o.hz; } return true; }
+            return false;
+        }
+
+        static int PartyOf(in SimKernel k, Tribe t)
+        {
+            int n = 0;
+            for (int j = 0; j < SimKernel.MAXN; j++)
+                if (k.alive[j] && k.tribeOf[j] == t.slot + 1 && k.WarParty(j) && k.energy[j] > SimKernel.WAR_FIT * k.stats[j * SimKernel.NS + 3]) n++;
+            return n;
+        }
+
+        /// <summary>The fruit and leaves standing within r of a place.</summary>
+        static double PlantFood(in SimKernel k, double x, double y, double z, double r)
+        {
+            double sum = 0;
+            for (int b = 0; b < k.berries.Length; b++)
+            {
+                if (k.bvig[b] <= 0.0 || System.Math.Abs(k.bpos[b * 3] - x) > r || System.Math.Abs(k.bpos[b * 3 + 1] - y) > r) continue;
+                if (SimPlanet.Dist3(k.bpos[b * 3], k.bpos[b * 3 + 1], k.bpos[b * 3 + 2], x, y, z) < r) sum += k.berries[b] + 0.5 * k.bleaf[b * 3];
+            }
+            return sum;
+        }
+
+        const long ScoutEvery = 300;                 // ticks between looks at where the foragers go (Patches)
+
+        /// <summary>Dry ground about `dist` from home for a new one: the way with most food standing, the mind's way counting
+        /// up to twice as much as the way opposite.</summary>
         bool DryAhead(ref SimKernel k, Tribe t, double dist, out double x, out double y, out double z)
         {
-            double a0 = System.Math.Atan2(t.y[6], t.y[5]);
+            double a0 = System.Math.Atan2(t.y[6], t.y[5]), best = -1.0, bx = 0, by = 0, bz = 0;
             for (int q = 0; q < 12; q++)
             {
-                double a = a0 + (q % 2 == 0 ? 1 : -1) * (q / 2) * 0.5;
+                double a = a0 + q * System.Math.PI / 6;
                 SimPlanet.OffsetPoint(t.hx, t.hy, t.hz, System.Math.Cos(a) * dist, System.Math.Sin(a) * dist, out x, out y, out z);
                 int wc = SimPlanet.CellOf(x, y, z, SimKernel.NWW);
                 if (k.wsd[wc] > -1.0f) continue;
                 if (!FarFromAll(k, x, y, z, 40.0)) continue;
-                return true;
+                double f = PlantFood(k, x, y, z, ForageR) * (1.0 + 0.33 * System.Math.Cos(a - a0));
+                if (f > best) { best = f; bx = x; by = y; bz = z; }
             }
-            x = y = z = 0; return false;
+            x = bx; y = by; z = bz; return best >= 0.0;
         }
 
         /// <summary>A tribe too big splits: the members on the side its mind points take a mutated copy of its mind to a new home.</summary>
@@ -501,7 +583,7 @@ namespace EvolutionReplay
             {
                 slot = slot, name = DaughterName(p.name, rng), gen = p.gen + 1, lineage = p.lineage, born = tick,
                 r = p.r, g = p.g, b = p.b, hx = nx, hy = ny, hz = nz, gx = nx, gy = ny, gz = nz,
-                mind = p.mind.Child(rng), modeAt = tick, mode = SimKernel.TRIBE_MIGRATE, migrateAt = tick, splitAt = tick,
+                mind = p.mind.Child(rng), modeAt = tick, mode = SimKernel.TRIBE_MIGRATE, migrateAt = tick, splitAt = tick, peaceAt = tick,
             };
             // half go: those nearest the new home
             var who = new List<(double d, int j)>();
@@ -510,6 +592,16 @@ namespace EvolutionReplay
                     who.Add((SimPlanet.Dist3(k.pos[j * 3], k.pos[j * 3 + 1], k.pos[j * 3 + 2], nx, ny, nz), j));
             who.Sort((a, b2) => a.d.CompareTo(b2.d));
             for (int q = 0; q < who.Count / 2; q++) k.tribeOf[who[q].j] = slot + 1;
+            if (Larder(k, p.slot, out double sx, out double sy, out double sz))
+            {   // with their share of the stores on their backs
+                double have = StoresNear(k, sx, sy, sz, HomeR, -1, 0, 0) / who.Count;
+                for (int q = 0; q < who.Count / 2; q++)
+                {
+                    int j = who[q].j; double load = System.Math.Min(have, 6.0 - k.carry[j]);
+                    if (load > 0.0 && k.age[j] >= SimKernel.CHILD) { Eat(ref k, sx, sy, sz, load); k.carry[j] += load; }
+                }
+            }
+            k.tribeHome[At(slot, SimKernel.V_ON)] = 0.0;
             p.splitAt = tick;
             tribes.Add(d); splits++;
             Push(ref k, d);
@@ -519,7 +611,7 @@ namespace EvolutionReplay
         void Fall(ref SimKernel k, Tribe t, long tick)
         {
             tribes.Remove(t);
-            k.tribeMode[t.slot] = SimKernel.TRIBE_NONE;
+            k.tribeMode[t.slot] = SimKernel.TRIBE_NONE; k.tribeHome[At(t.slot, SimKernel.V_ON)] = 0.0;
             for (int j = 0; j < SimKernel.MAXN; j++) if (k.tribeOf[j] == t.slot + 1) k.tribeOf[j] = 0;
             fallen.Add((t.name, t.gen, tick - t.born));
             news.Add($"The {t.name} are gone");

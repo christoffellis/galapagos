@@ -14,33 +14,71 @@ namespace EvolutionReplay
         bool orderOpen; float orderClosedAt = -100f, vHeld = -1f;
         public int orderHover = -1, orderClick = -1;
         public bool OrderMenuOpen => orderOpen;
-        public static readonly EvoIcons.Icon[] OrderIcons = { EvoIcons.Icon.OrderFree, EvoIcons.Icon.OrderFollow, EvoIcons.Icon.OrderGather, EvoIcons.Icon.OrderGuard };
-        public readonly string[] orderLock = new string[4];
+        public static readonly EvoIcons.Icon[] OrderIcons = { EvoIcons.Icon.OrderFree, EvoIcons.Icon.OrderFollow, EvoIcons.Icon.OrderGather, EvoIcons.Icon.OrderGuard, EvoIcons.Icon.OrderRaid };
+        public readonly string[] orderLock = new string[5];
+        EvoTribes.Tribe raidPick;                    // whom the Raid order would go for just now
         bool OrderBlocksMouse => orderOpen || Time.realtimeSinceStartup - orderClosedAt < 0.4f;
 
         void OrderKey(SimRun run, Keyboard kb)
         {
             if (kb.vKey.wasPressedThisFrame)
             {
-                if (!tribes.PlayerTribe) { notice = "Your kind isn't a tribe yet: " + (EvoTribes.TribeReady(this, run, Living) ?? "almost"); return; }
+                if (!tribes.PlayerTribe) { notice = "Your kind isn't a tribe yet: " + ((guest ? TribeNeeds : EvoTribes.TribeReady(this, run, Living)) ?? "almost"); return; }
                 vHeld = 0f; orderOpen = true; orderHover = -1; orderClick = -1;
             }
             if (!orderOpen) return;
+            RaidChoice(run);
             int pick = orderClick; orderClick = -1;
             if (kb.digit1Key.wasPressedThisFrame || kb.numpad1Key.wasPressedThisFrame) pick = 0;
             else if (kb.digit2Key.wasPressedThisFrame || kb.numpad2Key.wasPressedThisFrame) pick = 1;
             else if (kb.digit3Key.wasPressedThisFrame || kb.numpad3Key.wasPressedThisFrame) pick = 2;
             else if (kb.digit4Key.wasPressedThisFrame || kb.numpad4Key.wasPressedThisFrame) pick = 3;
+            else if (kb.digit5Key.wasPressedThisFrame || kb.numpad5Key.wasPressedThisFrame) pick = 4;
             if (!kb.vKey.isPressed && pick < 0) pick = orderHover;
             if (pick < 0 && kb.vKey.isPressed) return;
             orderOpen = false; orderClosedAt = Time.realtimeSinceStartup;
             if (pick < 0) { notice = "No order given"; return; }
+            if (orderLock[pick] != null) { notice = orderLock[pick]; return; }
             GiveOrder(run, pick);
+        }
+
+        /// <summary>Whom a raid would go for: the camp you're looking at, or the nearest; and why it can't be ordered.</summary>
+        void RaidChoice(SimRun run)
+        {
+            ref var k = ref run.k; raidPick = null;
+            var me = EvoPlanet.ToUnity(new Vector3((float)k.pos[slot * 3], (float)k.pos[slot * 3 + 1], (float)k.pos[slot * 3 + 2])); var up = me.normalized;
+            var cam = Camera.main; var look = cam != null ? Vector3.ProjectOnPlane(cam.transform.forward, up) : Vector3.zero;
+            double best = double.MaxValue, far = 0; int fit;
+            lock (tribes.sync)
+            {
+                foreach (var t in tribes.tribes)
+                {
+                    if (t.pop == 0) continue;
+                    double d = SimPlanet.Dist3(k.pos[slot * 3], k.pos[slot * 3 + 1], k.pos[slot * 3 + 2], t.hx, t.hy, t.hz);
+                    if (d > EvoTribes.GrudgeR) continue;
+                    var to = Vector3.ProjectOnPlane(EvoPlanet.ToUnity(new Vector3((float)t.hx, (float)t.hy, (float)t.hz)) - me, up);
+                    float ang = look.sqrMagnitude > 1e-4f ? Vector3.Angle(look, to) : 180f;
+                    double score = ang < 25f ? ang : 1000.0 + d;            // one in view before any other
+                    if (score < best) { best = score; raidPick = t; far = d; }
+                }
+                fit = EvoTribes.YourParty(k, out _, out _, out _);
+            }
+            EvoTribes.OrderAbout[SimKernel.ORDER_RAID] = raidPick != null ? $"the {raidPick.name}, {raidPick.pop} people, {far:0} m  ·  {fit} go" : "";
+            orderLock[SimKernel.ORDER_RAID] = raidPick == null ? "No neighbours near enough" : fit < EvoTribes.RaidFewest ? $"Too few fit to fight: {fit} of {EvoTribes.RaidFewest}" : null;
         }
 
         void GiveOrder(SimRun run, int o)
         {
-            ref var k = ref run.k;
+            if (guest) { AskHost(Ask.Order, o, o == SimKernel.ORDER_RAID && raidPick != null ? raidPick.slot : 0); return; }
+            ref var k = ref run.k; orderBy = acting;
+            if (o == SimKernel.ORDER_RAID)
+            {
+                if (raidPick == null) return;
+                tribes.StartRaid(ref k, raidPick, run.tick);
+                quests.Done("order", levels);
+                notice = $"Raid on the {raidPick.name}: your fighters gather at the fire. Lead the way, or they go without you";
+                return;
+            }
             tribes.SetOrder(ref k, o, k.pos[slot * 3], k.pos[slot * 3 + 1], k.pos[slot * 3 + 2]);
             quests.Done("order", levels);
             int n = 0;
@@ -112,6 +150,7 @@ namespace EvolutionReplay
             ref var k = ref run.k;
             if (!k.homeOn) Rally(run, data, true);
             everLit = true; tribes.fireKnowers.Add(id);
+            TestCraftKit();                            // (the four throwable materials on the craft table)
             var home = EvoPlanet.ToUnity(new Vector3((float)k.homeX, (float)k.homeY, (float)k.homeZ));
             EvoPlanet.Frame(home, out var east, out var north, out _);
             if (!hearthOn) { hearthOn = true; hearthLit = true; hearthAt = home + east * 8f; hearthMadeAt = Time.realtimeSinceStartup; }

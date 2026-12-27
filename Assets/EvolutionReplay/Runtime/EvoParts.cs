@@ -46,6 +46,9 @@ namespace EvolutionReplay
             "Mud" or "Daub" => EvoWorld.MeshBuilder.SurfaceDaub,
             "Thatch" => EvoWorld.MeshBuilder.SurfaceThatch,
             "Leafthatch" => EvoWorld.MeshBuilder.SurfaceLeafThatch,
+            "Wicker" => EvoWorld.MeshBuilder.SurfaceWicker,
+            "Pole" => EvoWorld.MeshBuilder.SurfacePole,
+            "Hide" => EvoWorld.MeshBuilder.SurfaceHide,
             _ => 0,
         };
 
@@ -68,7 +71,25 @@ namespace EvolutionReplay
         public static EvoParts Load()
         {
             var lib = new EvoParts();
-            foreach (var go in Resources.LoadAll<GameObject>("EvoModels"))
+            foreach (var go in Resources.LoadAll<GameObject>("EvoModels")) lib.AddFrom(go);
+            return lib;
+        }
+
+        /// <summary>Only these model files (Resources/EvoModels/name), e.g. "EvoCraft" for the standalone craft table.</summary>
+        public static EvoParts Load(params string[] files)
+        {
+            var lib = new EvoParts();
+            foreach (var f in files)
+            {
+                var go = Resources.Load<GameObject>("EvoModels/" + f);
+                if (go != null) lib.AddFrom(go); else Debug.LogWarning($"EvoParts: no model EvoModels/{f}");
+            }
+            return lib;
+        }
+
+        void AddFrom(GameObject go)
+        {
+            var lib = this;
             {
                 var root = go.transform;
                 foreach (var mf in go.GetComponentsInChildren<MeshFilter>(true))
@@ -80,7 +101,6 @@ namespace EvolutionReplay
                     if (p != null) lib.parts[mesh.name] = p;
                 }
             }
-            return lib;
         }
 
         static Prim Convert(Mesh mesh, Material[] mats, Matrix4x4 node)

@@ -23,6 +23,7 @@ namespace EvolutionReplay
         public static Material Ground(Shader vertexLit)
         {
             var m = new Material(vertexLit) { name = "Evo Ground" };
+            EvoGroundTex.Load();                                // its close-up materials (EvoGroundMat.hlsl)
             m.SetFloat("_Smoothness", 0.05f); m.SetFloat("_Rim", 0.06f); m.SetFloat("_Wrap", 0.22f);
             return m;
         }

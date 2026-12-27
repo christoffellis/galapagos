@@ -17,6 +17,8 @@ This page is an index. Read only the doc for the area you're working on.
 | Palette, authored models, colours | [docs/art.md](docs/art.md), then [Inspo/STYLE.md](Inspo/STYLE.md) (the look) and [Resources/EvoModels/README.md](Resources/EvoModels/README.md) (the object-gen models) | `EvoPalette.cs`, `EvoParts.cs`, `EvoMaterials.cs` |
 | Playing: controls, possession, bloodline, homes, pillars, quests, build menu | [docs/game.md](docs/game.md) | `EvoPossession*.cs`, `EvoLineage.cs`, `EvoJournal.cs`, `EvoQuests.cs`, `EvoGameHud.cs` |
 | The tribal stage: tribes with evolved minds, orders, knowledge, lean season | [TRIBAL.md](TRIBAL.md) | `Runtime/Tribal/EvoTribes.cs`, `EvoPossession.Tribe.cs`, `Editor/TribeLab.cs` |
+| Playing together: host/join, the network, the mirrored sim | [Runtime/Net/README.md](Runtime/Net/README.md) | `Runtime/Net/EvoNet.cs`, `EvoReplayDirector.Net.cs`, `Sim/SimRun.Mirror.cs` |
+| Saved worlds: the file, what's in it and what isn't | the top of `Sim/SaveCodec.cs` and `Sim/SimRun.Save.cs` | `Sim/SimRun.Save.cs`, `ReplayData.Save.cs`, `EvoPossession.Save.cs`, `EvoReplayDirector.Save.cs`, `Editor/SaveCheck.cs` |
 | The tide pool (water first step) | [Pond/README.md](Pond/README.md) | `Pond/Runtime/` |
 | CI builds, releases, itch.io, shader stripping | [docs/builds.md](docs/builds.md) | `.github/workflows/build.yml`, `Editor/EvoShaderStripping.cs` |
 | "Which file does X?" | [docs/files.md](docs/files.md) | |
@@ -34,6 +36,11 @@ Each doc opens with a contents list of its section and paragraph labels. Search 
   Anything that renders needs graphics (no `-nographics`).
 - **Headless runs must stay bit-identical** unless the change means to alter the sim. Live-play-only features (the
   player's home, larder, tribes) are off by default, so headless results don't change.
+
+- **Adding state that a saved world must keep:** managed fields are saved on their own, by name (name one in
+  `SaveRules.Skip` if it's scratch or timed by the real clock). A new array in `SimKernel` must be named in
+  `SimRun.Save.cs`: `Kernel` to save it, `KernelDerived` if it's worked out again. Then run `SaveCheck.Sim` and
+  `SaveCheck.World` (batch). A change to how planets are generated makes older saves unopenable (they say so).
 
 ## Setup
 

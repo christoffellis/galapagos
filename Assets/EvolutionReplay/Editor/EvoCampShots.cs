@@ -3,6 +3,8 @@
 // Takes over an animal, lays out the tribe kit's camp round its home (EvoPossession.TestTribeKit, F10 in play), a weir in
 // the nearest water, carcasses by the rack and food in the larder, then checks the sim's side (the rack's meat store,
 // the weir's trap, the pen's catch, tended fruit) and shoots the camp from a few sides.
+// -evoReview 1: only the looks (Review, for judging the models): a home in the temperate belt in mid-morning light with the
+// trees over the camp felled and the stores full, a portrait of every building from its home side; no sim checks.
 using System;
 using System.IO;
 using System.Reflection;
@@ -30,6 +32,20 @@ namespace EvolutionReplay.Editor
             int code = 0;
             try { Shots(); }
             catch (Exception e) { Debug.LogException(e); code = 1; }
+            if (code == 0 && queue.Count > 0) { UnityEditor.EditorApplication.update += NextStill; return; }
+            EvoReplayDirector.shotScreen = null;
+            if (Application.isBatchMode) UnityEditor.EditorApplication.Exit(code);
+        }
+
+        // the review's stills, one an editor update: within one update the frame never advances, and what one still draws
+        // would show in the next as a ghost
+        static readonly System.Collections.Generic.Queue<Action> queue = new System.Collections.Generic.Queue<Action>();
+        static void NextStill()
+        {
+            int code = 0;
+            try { if (queue.Count > 0) { queue.Dequeue()(); if (queue.Count > 0) return; } Debug.Log("[CS] DONE"); }
+            catch (Exception e) { Debug.LogException(e); code = 1; }
+            UnityEditor.EditorApplication.update -= NextStill;
             EvoReplayDirector.shotScreen = null;
             if (Application.isBatchMode) UnityEditor.EditorApplication.Exit(code);
         }
@@ -46,7 +62,8 @@ namespace EvolutionReplay.Editor
             d.overlapTicks = false;
             if (!d.Init()) throw new Exception("live start failed");
             run = (SimRun)Get("liveRun");
-            while (run.tick < 1500) run.Tick();
+            bool review = EvoReplaySetup.Arg("-evoReview") == "1";
+            while (run.tick < (review ? 330 : 1500)) run.Tick();
             var possess = (EvoPossession)Get("possess");
             ref var k = ref run.k;
 
@@ -57,7 +74,7 @@ namespace EvolutionReplay.Editor
                 if (!k.alive[i] || k.age[i] < 300) continue;
                 int wc = SimPlanet.CellOf(k.pos[i * 3], k.pos[i * 3 + 1], k.pos[i * 3 + 2], PlanetWater.NW);
                 if (k.wsd[wc] > -3f) continue;
-                double e = k.energy[i] / k.stats[i * SimKernel.NS + 3];
+                double e = review ? ReviewSpot(i) : k.energy[i] / k.stats[i * SimKernel.NS + 3];
                 if (e > be) { be = e; best = i; }
             }
             if (best < 0) throw new Exception("no animal to take over");
@@ -197,6 +214,7 @@ namespace EvolutionReplay.Editor
                     Debug.Log($"[CS] weir on a river {bd:F0} m from home: facing downstream {Vector3.Dot(down, rd):F2} (1 = along the river)");
                 }
             }
+            if (review) { Review(possess, home); return; }
             T.GetMethod("HomeVisuals", NP).Invoke(d, null);        // the camp's clearings into the sim (SetClearings)
             long t0 = run.tick;
             for (int i = 0; i < 800; i++) run.Tick();
@@ -360,6 +378,140 @@ namespace EvolutionReplay.Editor
 
         static EvoWorld world => d.world;
 
+        /// <summary>How good a home animal i's place would make for the review: temperate, mid-morning, water not far.</summary>
+        static double ReviewSpot(int i)
+        {
+            ref var k = ref run.k;
+            double x = k.pos[i * 3], y = k.pos[i * 3 + 1], z = k.pos[i * 3 + 2];
+            var p = EvoPlanet.ToUnity(new Vector3((float)x, (float)y, (float)z));
+            SimPlanet.SunDir(run.tick, out double sx, out double sy, out _);
+            double hour = SimKernel.LocalHour(x, y, sx, sy);
+            float T0 = d.data.planet.Temperature(p, run.tick, d.data.ElevationAt(p));
+            int trees = 0;
+            for (int b = 0; b < k.nb; b++)
+                if (k.bfallow[b] == 0 && SimPlanet.Dist3(k.bpos[b * 3], k.bpos[b * 3 + 1], k.bpos[b * 3 + 2], x, y, z) < 30.0) trees++;
+            EvoPlanet.Frame(p, out var east, out var north, out _);
+            int wet = 0; float g0 = world.HeightP(p), rough = 0f;
+            foreach (var (deg, r) in new[] { (120f, 5.5f), (60f, 9f), (230f, 14f), (300f, 17f), (300f, 23f), (150f, 9.5f), (20f, 24f), (205f, 9f), (0f, 12f), (90f, 13f), (180f, 13f), (270f, 13f) })
+            {
+                var q = EvoPlanet.ToSim(p + (east * Mathf.Cos(deg * Mathf.Deg2Rad) + north * Mathf.Sin(deg * Mathf.Deg2Rad)) * r);
+                if (k.wsd[SimPlanet.CellOf(q.x, q.y, q.z, PlanetWater.NW)] > -1.5f) wet++;
+                rough = Mathf.Max(rough, Mathf.Abs(world.HeightP(EvoPlanet.ToUnity(q)) - g0));
+            }
+            return 10.0 - 1.5 * wet - 2.0 * rough - 8.0 * Math.Abs(T0 - 0.55) - 0.9 * Math.Abs(hour - 9.6) - 0.02 * Math.Abs(trees - 25);
+        }
+
+        /// <summary>The looks alone (-evoReview).</summary>
+        static void Review(EvoPossession possess, Vector3 home)
+        {
+            ref var k = ref run.k;
+            // the camp's own ground felled (as a tribe would): the big plants stand round it, not over it
+            for (int b = 0; b < k.nb; b++)
+            {
+                double x = k.bpos[b * 3], y = k.bpos[b * 3 + 1], z = k.bpos[b * 3 + 2];
+                bool over = SimPlanet.Dist3(x, y, z, k.homeX, k.homeY, k.homeZ) < 19.0;
+                for (int c = 0; c < SimKernel.NCAMP && !over; c++) over = possess.campOn[c] && k.CampDist(c, x, y, z) < 12.0;
+                if (over) { k.bfallow[b] = 1; if (k.bkind[b] != SimTables.K_KELP) possess.felled.Add(EvoPlanet.ToUnity(new Vector3((float)x, (float)y, (float)z))); }
+            }
+            // full stores: meat on the rack, the larder heaped, a catch in the weir
+            void Store(double x, double y, double z, double f, int meat)
+            {
+                ref var kk = ref run.k; int gi = possess.Slot * SimKernel.NG;
+                for (int q = 0; q < SimKernel.NSTORE; q++)
+                    if (kk.storeFood[q] <= 0.0)
+                    {
+                        kk.storePos[q * 3] = x; kk.storePos[q * 3 + 1] = y; kk.storePos[q * 3 + 2] = z;
+                        kk.storeFood[q] = f; kk.storeMeat[q] = (byte)meat; kk.storeEaten[q] = 0;
+                        for (int cc = 0; cc < 3; cc++) kk.storeCol[q * 3 + cc] = kk.genes[gi + 12 + cc];
+                        if (q >= kk.glob[5]) kk.glob[5] = q + 1;
+                        break;
+                    }
+            }
+            Store(k.campAt[SimKernel.CAMP_RACK * 3], k.campAt[SimKernel.CAMP_RACK * 3 + 1], k.campAt[SimKernel.CAMP_RACK * 3 + 2], 60.0, 1);
+            Store(k.larderX, k.larderY, k.larderZ, 200.0, 0);
+            Set("weather", null);                       // (no rain across the lens)
+            T.GetMethod("HomeVisuals", NP).Invoke(d, null);
+            for (int j = 0, nb = 0; j < SimKernel.MAXN && nb < 14; j++)      // a tribe for the huts
+                if (k.alive[j] && !k.homeBound[j]) { k.homeBound[j] = true; nb++; }
+            var PT = typeof(EvoPossession);
+            var vt = PT.GetMethod("VillageTick", NP);
+            for (int i = 0; i < 12; i++) { PT.GetField("hutNextAt", NP).SetValue(possess, 0f); vt.Invoke(possess, new object[] { run }); }
+            T.GetField("middenFood", NP).SetValue(d, 90f);
+            for (int i = 0; i < 4; i++) run.Tick();
+            d.data.PullLive(run);
+            d.tick = Mathf.Max(d.data.FirstTick, d.data.LastTick - d.data.every);
+            cam = Camera.main;
+            rt = new RenderTexture(W, H, 24, RenderTextureFormat.ARGB32) { antiAliasing = 4 };
+            cam.targetTexture = rt; cam.aspect = W / (float)H;
+            d.showUI = false; d.playing = false;
+            d.SetTiltShift(false); d.lighting.depthOfField = false;
+            EvoReplayDirector.shotScreen = new Vector2(W, H);
+            world.plants.previewClear = (home, 25f * 25f);       // (their stumps not drawn)
+            Debug.Log($"[CS] review: temperature {d.data.planet.Temperature(home, d.tick, d.data.ElevationAt(home)):F2}, huts {possess.huts.Count}, weir {possess.campOn[SimKernel.CAMP_WEIR]}");
+
+            // from the home's side of a thing, turned `swing` degrees round it, further round where a hut would stand in the way
+            void From(string name, Vector3 p, float dist, float pitch, float swing, bool night = false) => queue.Enqueue(() =>
+            {
+                d.lighting.fullSun = night; d.lighting.forceNight = night;
+                var up = p.normalized;
+                var look = Vector3.ProjectOnPlane(p - home, up);
+                if (look.sqrMagnitude < 0.01f) look = Vector3.ProjectOnPlane(Vector3.forward, up);
+                look.Normalize();
+                float best = swing, bestGap = -1f;
+                foreach (var turn in new[] { 0f, 25f, -25f, 50f, -50f, 80f, -80f, 110f, -110f, 150f })
+                {
+                    var dir = Quaternion.AngleAxis(swing + turn, up) * look;
+                    float gap = 9f;
+                    foreach (var h in possess.huts)
+                    {
+                        if ((h - p).magnitude < 1.5f || dist > 12f) continue;
+                        float t = Mathf.Clamp(Vector3.Dot(h - p, -dir), 0.5f, dist * 1.1f);
+                        gap = Mathf.Min(gap, (h - (p - dir * t)).magnitude);
+                    }
+                    if (gap > 2.3f) { best = swing + turn; break; }
+                    if (gap > bestGap) { bestGap = gap; best = swing + turn; }
+                }
+                d.rig.LookAt(p, dist); d.rig.pitch = pitch; d.rig.yaw = 0f;
+                for (int i = 0; i < 3; i++) d.Step(1f / 60f, 0f, true, false);
+                Close(name, p, dist, pitch, Vector3.SignedAngle(Vector3.ProjectOnPlane(cam.transform.forward, up), look, up) + best);
+            });
+            Vector3 At(int c) => possess.campAt[c];
+            EvoNests.nearPerFrame = 1000; UnityEditor.ShaderUtil.allowAsyncCompilation = false;    // (a still must not go out before its shaders are ready)
+            string only = EvoReplaySetup.Arg("-evoOnly");          // peoples: the same camp as other peoples would build it; all: yours, then those
+            void Peoples()
+            {
+                var ps = EvoHutShots.Peoples();
+                for (int q = 0; q < ps.Count; q++)
+                {
+                    var c = ps[q].c; string nm = "people" + q + "_" + ps[q].name.Replace(' ', '_'); queue.Enqueue(() => { EvoReplayDirector.shotCulture = c; Debug.Log("[CS] " + nm + ": " + c.why); });
+                    From(nm, home, 23f, 24f, 20f + 140f * (q % 2)); From(nm + "_hut", possess.huts[q % possess.huts.Count], 6.5f, 14f, 25f);
+                    if (q == 4) { From(nm + "_nest", home, 7f, 32f, 0f); From(nm + "_rack", At(SimKernel.CAMP_RACK), 4.4f, 16f, 30f); }
+                }
+            }
+            if (only == "town") { EvoTownShots.Queue(d, run, possess, cam, rt, outDir, queue); return; }     // editing the village from above
+            if (only == "peoples") { Peoples(); return; }
+            From("_warm", home, 27f, 34f, 20f); From("village", home, 27f, 34f, 20f); From("village_b", home, 24f, 20f, 150f); From("village_c", home, 17f, 15f, 265f);
+            From("windbreak", At(SimKernel.CAMP_WINDBREAK), 6.5f, 20f, 25f); From("windbreak_out", At(SimKernel.CAMP_WINDBREAK), 6.5f, 24f, 200f);
+            From("rack", At(SimKernel.CAMP_RACK), 4.4f, 16f, 30f);
+            From("grove", At(SimKernel.CAMP_GROVE), 5.2f, 28f, 25f);
+            From("pen", At(SimKernel.CAMP_PEN), 14f, 24f, 15f);
+            { var w = possess.walls[SimKernel.CAMP_PEN]; From("pen_close", (w[w.Count - 1] + w[0]) * 0.5f, 5f, 16f, 20f); }
+            if (possess.campOn[SimKernel.CAMP_WEIR]) From("weir", At(SimKernel.CAMP_WEIR), 5.5f, 30f, 40f);
+            From("workshop", At(SimKernel.CAMP_WORKSHOP), 4.2f, 22f, 15f);
+            From("marker", At(SimKernel.CAMP_MARKER), 5f, 10f, 200f);
+            From("granary", At(SimKernel.CAMP_GRANARY), 5f, 14f, 25f);
+            From("larder", possess.larderAt, 4.2f, 34f, 20f);
+            From("hearth", possess.hearthAt, 4.6f, 26f, 15f);
+            From("nest", home, 7f, 32f, 0f);
+            for (int q = 0; q < Mathf.Min(2, possess.huts.Count); q++) { From("hut" + q, possess.huts[q], 5.6f, 14f, 25f); From("hut" + q + "_back", possess.huts[q], 5.6f, 24f, 160f); }
+            possess.torchColor.Clear(); foreach (var _ in possess.torches) possess.torchColor.Add(0);
+            if (possess.torches.Count > 0) From("torch", possess.torches[0], 3.4f, 10f, 20f);
+            if (world.nests.woodN > 0) From("woodpile", world.nests.woodP, 3.4f, 20f, 40f);
+            if (world.nests.middenOn) From("midden", world.nests.middenP, 4f, 30f, 20f);
+            From("night", possess.hearthAt, 13f, 20f, 200f, true); From("night_low", home, 14f, 14f, 60f, true);
+            if (only == "all") Peoples();
+        }
+
         /// <summary>Your kind's food in the stores within reach of the nest.</summary>
         static double KinFood(ref SimKernel k, int gi)
         {
@@ -387,14 +539,14 @@ namespace EvolutionReplay.Editor
             d.rig.followId = -1; d.rig.cinematic = false;
             d.SetCloudFade(0.2f);
             d.rig.LookAt(p, dist); d.rig.pitch = pitch; d.rig.yaw = yaw;
-            for (int i = 0; i < 40; i++) d.Step(1f / 60f, 0f, true, true);
+            for (int i = 0; i < 40; i++) d.Step(1f / 60f, 0f, true, i == 39);     // (every drawn step would land in this one still)
             var req = new RenderPipeline.StandardRequest { destination = rt };
             if (RenderPipeline.SupportsRenderRequest(cam, req)) RenderPipeline.SubmitRenderRequest(cam, req); else cam.Render();
             var tex = new Texture2D(W, H, TextureFormat.RGBA32, false);
             var prev = RenderTexture.active; RenderTexture.active = rt;
             tex.ReadPixels(new Rect(0, 0, W, H), 0, 0, false); tex.Apply();
             RenderTexture.active = prev;
-            File.WriteAllBytes(Path.Combine(outDir, name + ".png"), tex.EncodeToPNG());
+            File.WriteAllBytes(Path.Combine(outDir, name + ".png"), tex.EncodeToPNG()); Debug.Log($"[CS] {name}: footprints {Shader.GetGlobalFloat("_EvoSoftN")}");
             UnityEngine.Object.DestroyImmediate(tex);
             Debug.Log($"[CS] shot {name} terrN {Shader.GetGlobalFloat("_EvoTerrN")} live {T.GetField("liveView", NP).GetValue(d)} active {((EvoPossession)T.GetField("possess", NP).GetValue(d)).Active}");
         }

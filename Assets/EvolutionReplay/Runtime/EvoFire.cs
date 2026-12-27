@@ -34,8 +34,12 @@ namespace EvolutionReplay
         public int drawn;
         /// <summary>The player's hearth (EvoNests draws its stones): where, and how strongly it burns (0: cold / none).</summary>
         public Vector3 hearthP; public float hearthLit;
+        /// <summary>The neighbouring tribes' fires (EvoNests draws their stones), all lit.</summary>
+        public readonly List<Vector3> campFires = new List<Vector3>();
         /// <summary>The flame tips of your torches (EvoNests.TorchTips: on the ground position, up 1.62 m), each burning.</summary>
         public readonly List<Vector3> torchTips = new List<Vector3>();
+        /// <summary>The huts' doorways: a low fire's light on the ground before each.</summary>
+        public readonly List<Vector3> doorGlow = new List<Vector3>();
         /// <summary>Each torch's flame colour (a = 0: an ordinary flame), as torchTips.</summary>
         public readonly List<Color> torchTints = new List<Color>();
         /// <summary>Each torch's flame size (1 a standing torch; the pen's small ones less), as torchTips.</summary>
@@ -259,7 +263,7 @@ namespace EvolutionReplay
         // the volcanoes' plumes (Evolution/Plume): a volume marched through a box over each vent
         Material plumeMat; RenderParams rpPlume; MaterialPropertyBlock plumeProps;
         float[] eruptK = new float[0]; float plumeTick = float.NegativeInfinity;                   // each volcano's eruption, eased in and out (0 steam .. 1 a full column)
-        static readonly int EruptId = Shader.PropertyToID("_Erupt"), WindId = Shader.PropertyToID("_Wind"),
+        static readonly int EruptId = Shader.PropertyToID("_Erupt"), SunDirId = Shader.PropertyToID("_EvoSunDir"), DensityId = Shader.PropertyToID("_Density"), WindId = Shader.PropertyToID("_Wind"),
                             VentsId = Shader.PropertyToID("_EvoVents"), VentNId = Shader.PropertyToID("_EvoVentN");
         public const int MaxVents = 8;
         readonly Vector4[] ventsGpu = new Vector4[MaxVents];
@@ -289,6 +293,21 @@ namespace EvolutionReplay
                 return true;
             }
             return false;
+        }
+
+        /// <summary>A lit hearth (n: which, for its own flicker): flame, a thin column of smoke, light on what's round it.</summary>
+        void Hearth(Vector3 at, float lit, int n, Vector3 camPos, EvoCreatures creatures)
+        {
+            float d2 = (at - camPos).sqrMagnitude;
+            if (d2 > 260f * 260f && n > 0) return;
+            var hu = at.normalized; var g = hu * (world.BaseR + world.HeightP(at));     // on the ground as it's drawn (the camp's is levelled), where its logs lie
+            if (d2 < 260f * 260f)
+            {   // the smoke: you can see it from across the land, leaning off with its drift
+                if (plumeMat != null) Wisp(g + hu * 0.75f, hu, 4171 + n * 97, 2.1f, 9f);   // (from the flame's tip, thin)
+                else Smoke(at + hu * 0.4f, hu, 4171 + n * 97, Time.time * 0.8f, 5, 11f, 0.8f, d2 < 40f * 40f);
+            }
+            if (d2 < maxDist * maxDist) Torch(g + hu * 0.08f, hu, 1.45f, lit, creatures, 17.3f + n * 3.7f);
+            creatures?.AddGlow(g + hu * 1.3f, 11f, FlameLight * (1.15f * lit), 0.4f);       // (its light reaches the huts round it)
         }
 
         /// <summary>A flame on the end of a held stick: tip is where it burns (world), up the way it rises, size its height;
@@ -479,14 +498,10 @@ namespace EvolutionReplay
             Shader.SetGlobalVectorArray(VentsId, ventsGpu);
             Shader.SetGlobalFloat(VentNId, nv);
 
-            if (hearthLit > 0f && (hearthP - camPos).sqrMagnitude < 260f * 260f)
-            {   // the hearth's smoke: a thin column you can see from across the land, leaning off with its drift
-                var hu = hearthP.normalized;
-                if (plumeMat != null) Wisp(hearthP + hu * 0.3f, hu, 4171, 3.6f, 10f);
-                else Smoke(hearthP + hu * 0.4f, hu, 4171, time * 0.8f, 5, 11f, 0.8f, (hearthP - camPos).sqrMagnitude < 40f * 40f);
-            }
-            if (hearthLit > 0f && (hearthP - camPos).sqrMagnitude < maxDist * maxDist)
-                Torch(hearthP + hearthP.normalized * 0.05f, hearthP.normalized, 1.0f, hearthLit, creatures, 17.3f);
+            if (hearthLit > 0f) Hearth(hearthP, hearthLit, 0, camPos, creatures);
+            for (int q = 0; q < campFires.Count; q++) Hearth(campFires[q], 1f, 1 + q, camPos, creatures);
+            Vector3 sun = doorGlow.Count > 0 ? (Vector3)Shader.GetGlobalVector(SunDirId) : Vector3.zero;
+            for (int q = 0; q < doorGlow.Count; q++) if ((doorGlow[q] - camPos).sqrMagnitude < 60f * 60f) creatures?.AddGlow(doorGlow[q], 3f, new Color(2.9f, 1.5f, 0.62f) * ((0.08f + 0.92f * Mathf.Clamp01(0.4f - 3f * Vector3.Dot(doorGlow[q].normalized, sun))) * (4.2f + 0.2f * Mathf.Sin(time * 2.3f + q * 1.7f))), 0.8f);
             for (int q = 0; q < torchTips.Count; q++)
                 if ((torchTips[q] - camPos).sqrMagnitude < maxDist * maxDist) Torch(torchTips[q], torchTips[q].normalized, 0.42f * (q < torchSizes.Count ? torchSizes[q] : 1f), 1f, creatures, 31.7f + q * 5.3f, q < torchTints.Count ? torchTints[q] : default);
             Flush(fx, rpFx);
@@ -516,7 +531,7 @@ namespace EvolutionReplay
             if (flameQuad == null) return;
             float w = Mathf.Lerp(14f, 64f, k), h = Mathf.Lerp(22f, 62f, k);    // under the cloud deck (64 m: EvoReplayDirector.BuildClouds)
             float a = H(v, 8) * Mathf.PI * 2f;
-            plumeProps.SetFloat(EruptId, k);
+            plumeProps.SetFloat(EruptId, k); plumeProps.SetFloat(DensityId, 9f);
             plumeProps.SetFloat(SeedId, H(v, 3) * 37f);
             plumeProps.SetVector(WindId, new Vector4(Mathf.Cos(a), 0f, Mathf.Sin(a), 0f));
             var rp = rpPlume; rp.matProps = plumeProps;
@@ -529,7 +544,7 @@ namespace EvolutionReplay
         {
             if (flameQuad == null) return;
             float a = H(seed, 8) * Mathf.PI * 2f;
-            plumeProps.SetFloat(EruptId, 0.3f);                // (a little ash in it: wood smoke, greyer than steam)
+            plumeProps.SetFloat(EruptId, 0.42f); plumeProps.SetFloat(DensityId, 1.1f);     // (a little ash in it: wood smoke, greyer than steam, and you see through it)
             plumeProps.SetFloat(SeedId, H(seed, 3) * 37f);
             plumeProps.SetVector(WindId, new Vector4(Mathf.Cos(a), 0f, Mathf.Sin(a), 0f));
             var rp = rpPlume; rp.matProps = plumeProps;

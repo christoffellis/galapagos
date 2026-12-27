@@ -14,23 +14,24 @@ namespace EvolutionReplay
         readonly List<TribeCard> tribeCards = new List<TribeCard>();     // a copy for OnGUI (the tribes change on the sim's thread)
         GUIStyle tribeBarStyle, tribeCardTitle, tribeCardLine;
 
-        /// <summary>Each frame (live, controlling): the neighbours' camps for EvoNests to draw.</summary>
+        /// <summary>Each frame (live; their cards only while you play an animal): the neighbours' camps for EvoNests to draw.</summary>
         void TribeVisuals()
         {
             if (world?.nests == null) return;
             tribeSites.Clear(); tribeCards.Clear(); tribeCamps.Clear();
-            if (liveView && possess.Active && liveRun != null)
+            if (liveView && liveRun != null)
                 lock (possess.tribes.sync)
                     foreach (var t in possess.tribes.tribes)
                     {
                         if (t.pop == 0) continue;
-                        int st = t.pop < 8 ? 0 : t.pop < 14 ? 1 : t.pop < 22 ? 2 : 3;
+                        int st = EvoTribes.CampStage(t.pop);
                         var hU = EvoPlanet.ToUnity(new Vector3((float)t.hx, (float)t.hy, (float)t.hz));
                         tribeSites.Add((hU, st));
                         tribeCamps.Add(TribeCampOf(t, hU, st, liveRun.tick));
-                        tribeCards.Add(new TribeCard { home = hU, name = t.name, gen = t.gen, colour = t.Colour, line = $"{t.pop} people  ·  {t.ModeWord}",
+                        if (possess.Active) tribeCards.Add(new TribeCard { home = hU, name = t.name, gen = t.gen, colour = t.Colour, line = $"{t.pop} people  ·  {t.ModeWord}",
                                                        hostile = t.mode == SimKernel.TRIBE_RAID && t.rival == -2, radius = Mathf.Min(28f, 12f + 0.6f * t.pop) });
                     }
+            if (world.fire != null) { world.fire.campFires.Clear(); foreach (var c in tribeCamps) if (c.lit) world.fire.campFires.Add(c.fire); }
             world.nests.tribeSites = tribeSites; world.nests.tribeCamps = tribeCamps;
         }
 
@@ -61,19 +62,19 @@ namespace EvolutionReplay
                 }
             }
 
-            // the bar, top middle: your tribe (or what it still needs), and the season at home
+            // the bar, top middle, under the live strip: your tribe (or what it still needs), and the season at home
             if (k.homeOn)
             {
                 string line;
                 if (tr.PlayerTribe)
                 {
-                    int n = 0; for (int j = 0; j < SimKernel.MAXN; j++) if (k.alive[j] && k.homeBound[j]) n++;
-                    int know = tr.KnowersAlive(k);
-                    line = $"TRIBE  ·  {n} people  ·  fire: {(know == 0 ? "no one knows it" : know == 1 ? "1 knows it" : know + " know it")}  ·  {EvoTribes.OrderNames[tr.order]}";
+                    int n = 0, fish = 0; for (int j = 0; j < SimKernel.MAXN; j++) if (k.alive[j] && k.homeBound[j]) { n++; if (k.VillagerDoing(j, out _) is SimKernel.VK_FISH or SimKernel.VK_LAND) fish++; }
+                    int know = Guest ? possess.FireKnowers : tr.KnowersAlive(k);
+                    line = $"TRIBE  ·  {n} people  ·  {(tr.fishRest && tr.fishing?.Count > 0 ? "fish scarce  ·  " : fish > 0 ? fish + " fishing  ·  " : "")}fire: {(know == 0 ? "no one knows it" : know == 1 ? "1 knows it" : know + " know it")}  ·  {(tr.order == SimKernel.ORDER_RAID ? (Guest ? possess.RaidNow : tr.RaidLine) : EvoTribes.OrderNames[tr.order])}";
                 }
                 else
                 {
-                    string need = EvoTribes.TribeReady(possess, liveRun, possess.journal.current != null ? possess.journal.current.living : 0);
+                    string need = Guest ? possess.TribeNeeds : EvoTribes.TribeReady(possess, liveRun, possess.journal.current != null ? possess.journal.current.living : 0);
                     line = need == null ? "A TRIBE" : "To become a tribe: " + need;
                 }
                 string season = !possess.seasonal ? "no lean season here"
@@ -81,7 +82,7 @@ namespace EvolutionReplay
                               : $"plenty  ·  lean season in {Days(possess.seasonDays)}";
                 var size1 = tribeBarStyle.CalcSize(new GUIContent(line)); var size2 = tribeBarStyle.CalcSize(new GUIContent(season));
                 float w = Mathf.Max(size1.x, size2.x) + 36f;
-                var r = new Rect((Screen.width - w) / 2f, 12f, w, 48f);
+                var r = new Rect((Screen.width - w) / 2f, 48f, w, 48f);   // (under the live strip, GameStrip)
                 EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.55f), 12f);
                 GUI.Label(new Rect(r.x, r.y + 3, r.width, 22), line, tribeBarStyle);
                 var oc = GUI.color;

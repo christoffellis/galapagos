@@ -8,14 +8,14 @@ namespace EvolutionReplay
     public sealed partial class EvoPossession
     {
         // ------------------------------------------------------------ walls: the pen's fence and the windbreak, laid post by post
-        // Picked from the build menu, a wall opens the wall view (EvoReplayDirector.Walls: the camera looks straight down,
+        // Picked from the build menu, a wall opens the village view (EvoReplayDirector.Town: the camera looks straight down,
         // WASD pans it, the wheel zooms): click the ground to set posts, the wall runs between them; click the first post again
         // to close a pen (its last stretch is the gate). Backspace or a right click takes the last post back, Esc gives up,
         // Enter or the Complete button builds it. The pen's posts go to the sim (SimKernel.wallAt): wild plant eaters can't
         // cross it, and the gate lets them in but not out. The windbreak shelters round its middle as before.
 
         // The same view lays your own paths (PlanPath: a line of points, smoothed into a curve, CustomPaths) and places
-        // torches (PlanTorch: each click one torch, all lit on Complete), from the nest's pop-up (EvoGameHud / NestKeys).
+        // torches (PlanTorch: each click one torch, all lit on Complete), from the village view (EvoPossession.Town).
         public const int PlanPath = 100, PlanTorch = 101, PlanTrees = 102;
         /// <summary>Felling trees (PlanTrees): the plant slot of each tree picked (wallDraft holds where it stands), and
         /// where trees were felled (kept clear: SimRun.SetClearings, via EvoReplayDirector.CampClearings).</summary>
@@ -81,17 +81,17 @@ namespace EvolutionReplay
         {
             if (!Walling) return "";
             if (wallKind == PlanTrees) return TreeWhyNot(run, p);
-            if (wallDraftClosed) return "The pen is closed: Complete it, or take a post back";
-            if (wallDraft.Count >= SimKernel.NWALL) return $"{SimKernel.NWALL} posts at most";
+            if (wallDraftClosed) return "The pen is closed";
+            if (wallDraft.Count >= SimKernel.NWALL) return $"Max {SimKernel.NWALL} posts";
             ref var k = ref run.k;
             var home = EvoPlanet.ToUnity(new Vector3((float)k.homeX, (float)k.homeY, (float)k.homeZ));
             float dh = (p - home).magnitude;
-            if (dh > WallReach(wallKind)) return $"Only within {WallReach(wallKind):0} m of your home";
+            if (dh > WallReach(wallKind)) return "Too far from home";
             if (dh < 2.5f && wallKind != PlanPath) return "Too close to the nest";
-            if (wet) return "Not in the water";
+            if (wet) return wallKind == PlanTorch ? "Too deep" : "Not in the water";
             if (wallKind == PlanTorch)
             {
-                if (wallDraft.Count >= MaxTorches) return $"All {MaxTorches} torches are placed";
+                if (wallDraft.Count >= MaxTorches) return $"Max {MaxTorches} torches";
                 foreach (var t in wallDraft) if ((t - p).magnitude < 2f) return "Too close to another torch";
                 string near = Crowded(p, TorchSize, -1, true);   // (your torches are all in the draft)
                 return near != null ? "Too close to " + near : null;
@@ -100,9 +100,10 @@ namespace EvolutionReplay
             {
                 float seg = (p - wallDraft[wallDraft.Count - 1]).magnitude;
                 if (WallClosing(p)) return null;
-                if (seg < WallSegMin) return "Too close to the last post";
-                if (seg > WallSegMax) return $"Too far from the last post ({WallSegMax:0} m at most)";
-                if (WallDraftLength + seg > WallTotalMax(wallKind)) return $"That's all the wall there is ({WallTotalMax(wallKind):0} m)";
+                if (seg < WallSegMin) return wallKind == PlanPath ? "Too close to the last point" : "Too close to the last post";
+                if (seg > WallSegMax) return wallKind == PlanPath ? "Too far from the last point" : "Too far from the last post";
+                if (wallKind == PlanPath && PathThrough(run, wallDraft[wallDraft.Count - 1], p) is string on) return on;
+                if (WallDraftLength + seg > WallTotalMax(wallKind)) return $"Max {WallTotalMax(wallKind):0} m";
             }
             return null;
         }
@@ -115,7 +116,7 @@ namespace EvolutionReplay
             if (wallKind == PlanTrees) { TreeClick(run, p); return; }
             string no = WallWhyNot(run, p, wet);
             if (no != null) { notice = no; return; }
-            if (WallClosing(p)) { wallDraftClosed = true; notice = "The pen is closed: Complete it"; return; }
+            if (WallClosing(p)) { wallDraftClosed = true; return; }
             wallDraft.Add(p);
             if (wallKind == PlanTorch) wallDraftColor.Add(torchColorPick);
         }
@@ -129,7 +130,7 @@ namespace EvolutionReplay
         public void WallCancel()
         {
             if (!Walling) return;
-            notice = $"No {BuildNames[wallKind + CampFirst].ToLower()} built";
+            notice = wallKind >= SimKernel.NCAMP ? "Left as it was" : $"No {BuildNames[wallKind + CampFirst].ToLower()} built";
             wallKind = -1; wallDraft.Clear(); wallDraftClosed = false;
         }
 
@@ -142,9 +143,9 @@ namespace EvolutionReplay
             ref var k = ref run.k;
             var home = EvoPlanet.ToUnity(new Vector3((float)k.homeX, (float)k.homeY, (float)k.homeZ));
             float dh = (p - home).magnitude;
-            if (dh > WallReach(wallKind)) return $"Only within {WallReach(wallKind):0} m of your home";
+            if (dh > WallReach(wallKind)) return "Too far from home";
             if (dh < 2.5f && wallKind != PlanPath) return "Too close to the nest";
-            return wet ? "Not in the water" : null;
+            return wet ? wallKind == PlanTorch ? "Too deep" : "Not in the water" : null;
         }
 
         /// <summary>Torch view: give torch q the colour picked.</summary>
@@ -167,23 +168,13 @@ namespace EvolutionReplay
 
         public void WallComplete(SimRun run)
         {
-            if (!WallCanComplete) { notice = wallKind == PlanTorch ? "Place a torch first" : "Set at least two points"; return; }
+            if (!WallCanComplete) { notice = wallKind == PlanTorch ? "Place a torch first" : "Needs 2 points"; return; }
             ref var k = ref run.k;
             int c = wallKind;
             if (c == PlanTrees)
             {   // fell the picked trees (still standing where they were picked), and clear the fallen wood round the camp
-                int felledN = 0;
-                for (int q = 0; q < treePick.Count; q++)
-                {
-                    int b = treePick[q];
-                    if (b < 0 || b >= k.nb || k.bfallow[b] != 0) continue;
-                    k.bvig[b] = 0.0; k.berries[b] = 0.0; k.bfallow[b] = 1;
-                    felled.Add(wallDraft[q]); felledN++;
-                }
+                if (guest) AskFell(run); else Fell(run, treePick, wallDraft);
                 wallKind = -1; wallDraft.Clear(); treePick.Clear();
-                ClearWood(run);
-                wallVersion++;
-                notice = felledN > 0 ? $"You fell {felledN} {(felledN == 1 ? "tree" : "trees")} and clear the fallen wood" : "You clear the fallen wood from round the camp";
                 return;
             }
             if (c == PlanTorch || c == PlanPath)
@@ -218,6 +209,21 @@ namespace EvolutionReplay
             notice = c == SimKernel.CAMP_PEN
                 ? (wallClosed[c] ? "A pen: plant eaters that come in by the gate stay in" : "A fence: plant eaters can't get past it")
                 : (moved ? "Your windbreak is here now" : CampMade[c]);
+        }
+
+        void Fell(SimRun run, List<int> trees, List<Vector3> at)
+        {
+            ref var k = ref run.k; int n = 0;
+            for (int q = 0; q < trees.Count; q++)
+            {
+                int b = trees[q];
+                if (b < 0 || b >= k.nb || k.bfallow[b] != 0) continue;
+                k.bvig[b] = 0.0; k.berries[b] = 0.0; k.bfallow[b] = 1;
+                felled.Add(at[q]); n++;
+            }
+            ClearWood(run);
+            wallVersion++;
+            notice = n > 0 ? $"{n} {(n == 1 ? "tree" : "trees")} felled" : "Fallen wood cleared";
         }
 
         void PenToSim(ref SimKernel k)
@@ -270,9 +276,9 @@ namespace EvolutionReplay
             if (!k.homeOn) return;
             var home = EvoPlanet.ToUnity(new Vector3((float)k.homeX, (float)k.homeY, (float)k.homeZ));
             float r = 16f + 3f * HomeStageNow;
-            foreach (var w in woodCleared) if ((w.p - home).magnitude < 1f && w.r >= r) { notice = "The camp is clear of wood already"; return; }
+            foreach (var w in woodCleared) if ((w.p - home).magnitude < 1f && w.r >= r) { notice = "No fallen wood"; return; }
             woodCleared.Add((home, r)); wallVersion++;
-            notice = "You clear the fallen wood from round the camp";
+            notice = "Fallen wood cleared";
         }
 
         /// <summary>Your home's stage now (0..3), as the journal keeps it.</summary>
@@ -282,21 +288,22 @@ namespace EvolutionReplay
         public const float NestAt = 3f;
         public bool AtNest(SimRun run)
         {
-            if (run == null || slot < 0 || Walling || menuOpen) return false;
+            if (run == null || slot < 0 || Planning || Walling || menuOpen) return false;
             ref var k = ref run.k;
             return k.homeOn && SimPlanet.Dist3(k.pos[slot * 3], k.pos[slot * 3 + 1], k.pos[slot * 3 + 2], k.homeX, k.homeY, k.homeZ) < NestAt;
         }
-        /// <summary>The nest's pop-up actions: 0 lay paths, 1 clear wood, 2 place torches (needs fire); null when it's open.</summary>
-        public static readonly string[] NestActions = { "Lay paths", "Fell trees", "Place torches" };
-        public bool NestActionOk(int a) => a != 2 || FireKnown || unlockAll;
+        /// <summary>The nest's pop-up actions: 0 edit the village from above (EvoPossession.Town: move and turn buildings, paths,
+        /// torches, pen, windbreak, felling), 1 the craft table (needs the tribe to have fire).</summary>
+        public static readonly string[] NestActions = { "Edit village", "Crafting" };
+        public const int NestEdit = 0, NestCraft = 1;
+        public bool NestActionOk(int a) => a != NestCraft || TribeFire;
 
         public void NestAction(SimRun run, int a)
         {
             if (!AtNest(run)) return;
             if (!NestActionOk(a)) { notice = "Learn fire first: hold a stick to flames"; return; }
-            if (a == 0) StartWall(PlanPath);
-            else if (a == 1) StartWall(PlanTrees);
-            else StartWall(PlanTorch);
+            if (a == NestCraft) StartCraft(run);
+            else OpenTown(run);
         }
 
         /// <summary>The land plant nearest p (Unity space) within TreeGrab: its slot and where it stands; false if none.</summary>
@@ -334,7 +341,8 @@ namespace EvolutionReplay
             if (had >= 0) { WallRemoveAt(had); return; }
             var at = EvoPlanet.ToUnity(new Vector3((float)k.bpos[b * 3], (float)k.bpos[b * 3 + 1], (float)k.bpos[b * 3 + 2]));
             var home = EvoPlanet.ToUnity(new Vector3((float)k.homeX, (float)k.homeY, (float)k.homeZ));
-            if ((at - home).magnitude > TreeReach) { notice = $"Only within {TreeReach:0} m of your home"; return; }
+            if ((at - home).magnitude > TreeReach) { notice = "Too far from home"; return; }
+            if (townLand != null && !townLand(at)) { notice = "Outside your land"; return; }
             treePick.Add(b); wallDraft.Add(at);
         }
 

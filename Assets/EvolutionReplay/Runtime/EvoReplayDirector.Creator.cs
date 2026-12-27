@@ -139,7 +139,7 @@ namespace EvolutionReplay
             studio.SetBase(d.baseRow, SpeciesSeed(), d.baseShape);
             limbsBase = EvoStudio.Limbs(studio.shapeBase);
             creatorDirty = true;
-            creatorWasPlaying = playing; playing = false;
+            creatorWasPlaying = playing; if (!Together) playing = false;
             if (journalOpen) ToggleJournal();
             studioPhase = StudioPhase.WipeIn; studioT = 0f;
             // the camera closes in; full daylight, no tilt-shift blur (the paper wants light and crisp edges)
@@ -156,7 +156,7 @@ namespace EvolutionReplay
             lastPointerMove = Time.realtimeSinceStartup; waveOut = 0.6f;
             possess.showShape = draftShape;
             limbsNow.Clear(); limbsVersion = -1; shapeStale = true;
-            if (paper != null) { paper.enabled = true; paper.wave = 0f; }
+            if (paper != null) { paper.enabled = true; paper.wave = 0f; paper.land = false; paper.amount = 1f; townPaper = 0f; }
             grabKind = Node.None; grabChain = trayDrag = hoverChain = -1; hoverKind = Node.None; orbiting = false; trayArmed = false;
             CheckMirrors();
         }
@@ -209,7 +209,7 @@ namespace EvolutionReplay
         void StudioOff()
         {
             studioPhase = StudioPhase.Off;
-            playing = creatorWasPlaying;
+            playing = creatorWasPlaying || Together;
             if (paper != null) paper.enabled = false;
             possess.showAs = null; possess.showShape = null;
             if (creatures != null)

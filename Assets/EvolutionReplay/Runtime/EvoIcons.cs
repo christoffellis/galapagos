@@ -6,16 +6,20 @@ using Unity.VectorGraphics;
 namespace EvolutionReplay
 {
     /// <summary>The game's icons: water, food, the three journal pillars (Social, Hands, Range), and breeding (a heart:
-    /// ready; a little one: expecting), and the lifespan (an hourglass, once it is getting old), and the build menu's three (a nest, a hearth, a larder: EvoPossession.Build), and the tribe's four orders (EvoPossession.Tribe). Each is a thick rounded line in one colour on a white disc (StreamingAssets/EvolutionReplay/Icons), so it reads on any ground or sky. They're parsed and
+    /// ready; a little one: expecting), and the lifespan (an hourglass, once it is getting old), and the build menu's three (a nest, a hearth, a larder: EvoPossession.Build), and the tribe's orders (EvoPossession.Tribe). Each is a thick rounded line in one colour on a white disc (StreamingAssets/EvolutionReplay/Icons), so it reads on any ground or sky. They're parsed and
     /// tessellated with Unity's vector graphics module and filled on the CPU (4x supersampled, mipmapped) into a texture
     /// once, the first time each is drawn: no importer settings or vector shaders involved, so the .svg files are the
     /// source to edit.</summary>
     public static class EvoIcons
     {
-        public enum Icon { Water, Food, Social, Hands, Range, Breed, Child, Age, BuildNest, BuildHearth, BuildLarder, OrderFree, OrderFollow, OrderGather, OrderGuard,
-                           BuildWindbreak, BuildRack, BuildGrove, BuildPen, BuildWeir, BuildWorkshop, BuildMarker, BuildGranary, BuildLocked, BuildUnknown, BuildBack, BuildTorch, BuildOutpost, BuildPath, BuildAxe, BuildHammer }
-        static readonly string[] Files = { "water", "food", "social", "hands", "range", "breed", "child", "age", "build_nest", "build_hearth", "build_larder", "order_free", "order_follow", "order_gather", "order_guard",
-            "build_windbreak", "build_rack", "build_grove", "build_pen", "build_weir", "build_workshop", "build_marker", "build_granary", "build_locked", "build_unknown", "build_back", "build_torch", "build_outpost", "build_path", "build_axe", "build_hammer" };
+        public enum Icon { Water, Food, Social, Hands, Range, Breed, Child, Age, BuildNest, BuildHearth, BuildLarder, OrderFree, OrderFollow, OrderGather, OrderGuard, OrderRaid,
+                           BuildWindbreak, BuildRack, BuildGrove, BuildPen, BuildWeir, BuildWorkshop, BuildMarker, BuildGranary, BuildLocked, BuildUnknown, BuildBack, BuildTorch, BuildOutpost, BuildPath, BuildAxe, BuildHammer,
+                           TownArrange, TownHut, TownMidden, TownWood, TownEdit, TurnRight, TurnLeft, Undo, Redo, Sun, Trash, Tick, More, UiMove, UiPath, UiTorch, UiPen, UiWindbreak, UiAxe, StyleLocal, StyleGrass, StyleReed, StyleLeaf, StyleHide, StyleBark, StyleStone, StyleMud,
+                           ShapeBox, ShapeRound, ShapePosts, ShapeDome, ShapeCone, ShapePyramid, ShapeGable, ShapeArch, ShapeSlope, UiDoor, UiWindow, UiCopy }
+        static readonly string[] Files = { "water", "food", "social", "hands", "range", "breed", "child", "age", "build_nest", "build_hearth", "build_larder", "order_free", "order_follow", "order_gather", "order_guard", "order_raid",
+            "build_windbreak", "build_rack", "build_grove", "build_pen", "build_weir", "build_workshop", "build_marker", "build_granary", "build_locked", "build_unknown", "build_back", "build_torch", "build_outpost", "build_path", "build_axe", "build_hammer",
+            "town_arrange", "town_hut", "town_midden", "town_wood", "town_edit", "ui_turn_right", "ui_turn_left", "ui_undo", "ui_redo", "ui_sun", "ui_trash", "ui_tick", "ui_more", "ui_move", "ui_path", "ui_torch", "ui_pen", "ui_windbreak", "ui_axe", "style_local", "style_grass", "style_reed", "style_leaf", "style_hide", "style_bark", "style_stone", "style_mud",
+            "ui_shape_box", "ui_shape_round", "ui_shape_posts", "ui_shape_dome", "ui_shape_cone", "ui_shape_pyramid", "ui_shape_gable", "ui_shape_arch", "ui_shape_slope", "ui_door", "ui_window", "ui_copy" };
         static readonly Texture2D[] tex = new Texture2D[Files.Length];
         static readonly bool[] tried = new bool[Files.Length];
         /// <summary>Texture size (pixels); the HUD draws them smaller, through the mipmaps.</summary>
@@ -49,6 +53,13 @@ namespace EvolutionReplay
             if (Event.current == null || Event.current.type == EventType.Repaint)
                 GUI.DrawTexture(r, t, ScaleMode.ScaleToFit, true, 0f, new Color(1f, 1f, 1f, alpha), 0f, 0f);
             return true;
+        }
+
+        /// <summary>A white glyph (the ui_ icons) tinted `c`.</summary>
+        public static void Glyph(Rect r, Icon i, Color c)
+        {
+            var t = Get(i);
+            if (t != null && Event.current.type == EventType.Repaint) GUI.DrawTexture(r, t, ScaleMode.ScaleToFit, true, 0f, c, 0f, 0f);
         }
 
         static Texture2D Load(string name)

@@ -110,6 +110,9 @@ namespace EvolutionReplay
         EvoStars stars;
         [Tooltip("Miniature look: blur above and below the band the camera looks at (T toggles).")]
         public bool tiltShift = true;
+        [Tooltip("Trial: shafts of sunlight between the trees and a little haze in the air (planet runs). Can be changed while playing.")]
+        public bool sunRays = true;
+        [Range(0f, 3f)] public float sunRaysStrength = 1f;
         [Tooltip("Wait for the banks to be rebuilt when the streams move (for stills); otherwise it happens in the background.")]
         public bool syncWorld = false;
         [Tooltip("Live: draw each species as up to 4 bodies, one per body plan its members really have (EvoMorphs), instead of one average body")]
@@ -142,6 +145,7 @@ namespace EvolutionReplay
         public EvoLighting lighting;
         public EvoCameraRig rig;
         public EvoTiltShift tilt;
+        public EvoSunRays rays;
         public Shader paperShader;       // the den studio's paper world (EvoPaper)
         public EvoStory story;
         public float tick;
@@ -206,15 +210,18 @@ namespace EvolutionReplay
 
         System.Collections.IEnumerator Start()
         {
-            if (ShowMenu)                                    // the main menu: a seed and a kind to play (EvoReplayDirector.Menu)
+            if (ShowMenu && !GuestSession && openWorld == null)   // (opening a saved world from inside another: straight on into it)
+                                                             // (joining a host from inside a world: straight on into theirs)  the main menu: a seed and a kind to play (EvoReplayDirector.Menu)
             {
                 OpenMenu();
                 while (menuOpen) yield return null;
             }
             var steps = InitSteps();
             while (StepTimed(steps)) yield return null;      // a frame between steps: the loader stays alive
+            if (!ready && openedWorld && ShowMenu) { openFarewell = loadError; Restart(); yield break; }     // back to the menu, which says why
             playing = playOnStart && ready;
-            if (ready) EnterAsCreature();                    // the world is populated: into a body of the chosen kind
+            if (ready && openedWorld) EnterOpened();                   // a saved world: back to where you were (EvoReplayDirector.Save)
+            else if (ready && !Guest) EnterAsCreature();                    // the world is populated: into a body of the chosen kind
         }
 
         /// <summary>Load or start the run all at once (the editor's setup uses this; play mode goes step by step).</summary>
@@ -322,6 +329,7 @@ namespace EvolutionReplay
             lighting = new EvoLighting(cam);
             if (tiltShiftShader == null) tiltShiftShader = Shader.Find("Hidden/Evolution/TiltShift");
             tilt = new EvoTiltShift(tiltShiftShader, cam);
+            rays = new EvoSunRays(cam);
             if (paperShader == null) paperShader = Shader.Find("Hidden/Evolution/Paper");
             paper = new EvoPaper(paperShader, cam);
             SetTiltShift(tiltShift);
@@ -360,10 +368,13 @@ namespace EvolutionReplay
         void OnDestroy()
         {
             try { simWorker?.Dispose(); simWorker = null; } catch (System.Exception e) { Debug.LogException(e); }
+            SaveFinish();
+            try { if (EvolutionReplay.Net.EvoNet.Current?.host == true) EvolutionReplay.Net.EvoNet.Stop(); } catch (System.Exception e) { Debug.LogException(e); }   // the world goes, and with it the game others are in
             try { online?.Dispose(); } catch (System.Exception e) { Debug.LogException(e); }
             try { DisposeTerra(); } catch (System.Exception e) { Debug.LogException(e); }
+            try { DisposeCraft(); } catch (System.Exception e) { Debug.LogException(e); }
             try { brg?.Dispose(); brg = null; } catch (System.Exception e) { Debug.LogException(e); }
-            try { world?.plants?.DisposePool(); soundscape?.Dispose(); soundscape = null; weather?.Dispose(); weather = null; creatures?.Dispose(); tilt?.Dispose(); paper?.Dispose(); proto?.Dispose(); proto = null; }
+            try { world?.plants?.DisposePool(); soundscape?.Dispose(); soundscape = null; weather?.Dispose(); weather = null; creatures?.Dispose(); tilt?.Dispose(); rays?.Dispose(); paper?.Dispose(); proto?.Dispose(); proto = null; }
             catch (System.Exception e) { Debug.LogException(e); }
             finally
             {
@@ -420,6 +431,8 @@ namespace EvolutionReplay
             cfg.scavengers = liveScavengers;
             cfg.custom = StartFounder();                  // the menu's starting species, in place of one founding pocket
             if (liveTwoKinds) cfg.swimmers = 0;
+            bool joining = GuestConfig(cfg);              // a guest: the host's planet, whatever the menu said
+            bool opening = !joining && OpenConfig(cfg);   // a saved world: its planet
             // the planet is built on a worker thread, so the loader keeps drawing; its few Burst jobs come back here to
             // run (PlanetWater.OnMain), one at a time between frames
             var jobs = new System.Collections.Concurrent.ConcurrentQueue<(System.Action work, System.Threading.ManualResetEventSlim done, System.Exception[] error)>();
@@ -488,7 +501,7 @@ namespace EvolutionReplay
                 var sow = System.Threading.Tasks.Task.Run(() => SimRun.FromWorld(cfg, world.rng, world.water));
                 for (var e = Pump(sow); e.MoveNext();) yield return e.Current;
                 liveRun = sow.Result;
-                ApplyStartShapes();
+                if (!joining && !opening) ApplyStartShapes();
             }
             finally
             {
@@ -521,8 +534,10 @@ namespace EvolutionReplay
             liveRun.writeReplay = false;          // not saved for replay: from here on, history is kept in memory (a window of it)
             d.BeginLive();
             d.PullLive(liveRun);
-            lastRefresh = liveRun.tick;
             runFolder = dir;
+            if (joining) for (var e = GuestJoinSteps(d); e.MoveNext();) yield return e.Current;
+            if (opening) for (var e = LoadSteps(d); e.MoveNext();) yield return e.Current;
+            lastRefresh = liveRun.tick;
             Debug.Log($"[EvolutionReplay] live sim started: seed {liveSeed}, working in {dir}");
             data = d;
         }
@@ -576,12 +591,12 @@ namespace EvolutionReplay
             if (liveView)
             {
                 long need = (long)Mathf.Floor(tick) + 1;
-                while (!liveRun.Done && liveRun.tick < need && sw.Elapsed.TotalMilliseconds < budget) { possess.BeforeTick(liveRun); liveRun.Tick(); possess.OnTicked(liveRun); }
+                while (!liveRun.Done && liveRun.tick < need && sw.Elapsed.TotalMilliseconds < budget) { if (!TickWaits) break; possess.BeforeTick(liveRun); if (!SimTick()) break; possess.OnTicked(liveRun); }
             }
             else
             {
                 long cap = flat && stopAtTick >= 0 ? stopAtTick : long.MaxValue;     // no graphics: never past the stop tick
-                while (!liveRun.Done && liveRun.tick < cap && (flat || liveRun.tick < tick + lead) && sw.Elapsed.TotalMilliseconds < budget) liveRun.Tick();
+                while (!liveRun.Done && liveRun.tick < cap && (flat || Guest || liveRun.tick < tick + lead) && sw.Elapsed.TotalMilliseconds < budget) if (!SimTick()) break;
             }
             EvoFrameProf.Lap(EvoFrameProf.L_TICKS, ref lp);
             // how fast the sim is going (ticks per real second, over the last second or so)
@@ -600,14 +615,14 @@ namespace EvolutionReplay
             EvoFrameProf.Lap(EvoFrameProf.L_PULL, ref lp);
             if (liveRefresh != null && liveRefresh.IsCompleted)
             {
-                if (liveRefresh.Status == System.Threading.Tasks.TaskStatus.RanToCompletion) { data.ApplySpecies(liveRefresh.Result); BuildTimelineTexture(); }
+                if (liveRefresh.Status == System.Threading.Tasks.TaskStatus.RanToCompletion) { data.ApplySpecies(liveRefresh.Result); BuildTimelineTexture(); NetSpecies(); }
                 else Debug.LogException(liveRefresh.Exception);
                 liveRefresh = null;
                 // wait twice as long as it took before the next, so it never holds a core more than a third of the time
                 // (it reads only what is new, so it stays quick). Only the species display waits; the sim doesn't use it.
                 refreshAllowedAt = Time.realtimeSinceStartup + 2f * (Time.realtimeSinceStartup - refreshStarted);
             }
-            if (liveRefresh == null && liveRun.tick - lastRefresh >= liveRefreshTicks && Time.realtimeSinceStartup >= refreshAllowedAt)
+            if (liveRefresh == null && !Guest && liveRun.tick - lastRefresh >= liveRefreshTicks && Time.realtimeSinceStartup >= refreshAllowedAt)
             {
                 refreshStarted = Time.realtimeSinceStartup;
                 liveRun.Flush(out long lineageBytes, out byte[] alive);
@@ -702,7 +717,7 @@ namespace EvolutionReplay
         /// (simThread) they run whole until SettleLive takes the sim back; the old way only one tick's jobs overlap.</summary>
         void ReleaseLive(float dt, int site)
         {
-            if (!overlapTicks || data == null || !ready || liveRun == null || liveRun.Done || liveRun.InFlight || NoGraphicsNow || !playing) return;
+            if (Guest || !overlapTicks || data == null || !ready || liveRun == null || liveRun.Done || liveRun.InFlight || NoGraphicsNow || !playing) return;
             if (simWorker != null && simWorker.Busy) return;
             long target; bool ctl = liveView;
             if (liveView)
@@ -740,6 +755,8 @@ namespace EvolutionReplay
         {
             SettleLive();                               // the sim is this thread's again (its thread ran on while the last frame was drawn)
             EvoDisplay.Tick();                          // F11: fullscreen / window
+            SaveFrame();                                // a world being saved (EvoReplayDirector.Save)
+            NetFrame();                                 // playing together: messages in and out (EvoReplayDirector.Net)
             online?.Tick();                             // the library's creature pictures (drawn into textures, so not in OnGUI)
             if (proto != null)
             {
@@ -757,16 +774,18 @@ namespace EvolutionReplay
             bool ctl = possess.Active;
             rig.toolMouse = false;                      // (the world tools take the left button again below, while one is in use)
             rig.possessed = ctl;                        // set before the keys, so the Esc that lets go doesn't also stop following
-            WallFrame();                                // laying a wall: the camera looks down, the clicks set posts (EvoReplayDirector.Walls)
+            TownFrame();                                // editing the village: the camera looks down, the pointer picks things up (EvoReplayDirector.Town)
+            CraftFrame();                               // the craft table: zoom into the nest, then its own scene (EvoReplayDirector.Craft)
             OnlineFrame();
             if (kb != null && !(stopFieldFocused && NoGraphicsNow) && !OnlineOpen && !IntroKeys(kb))
             {
                 // taken over, Space bites and the arrows steer (EvoPossession); P pauses; C / V would take the camera away
-                if (!ctl && kb.spaceKey.wasPressedThisFrame) playing = !playing;
-                bool choosing = ctl && (possess.choosing || possess.Walling);   // (the wall view has Enter and Esc)
-                bool creatorKey = ctl && !choosing && !(journalOpen && nameEditing) && liveRun != null && CreatorKeys(kb);
-                if (ctl && !choosing && !creatorOpen && !(journalOpen && nameEditing) && kb.pKey.wasPressedThisFrame) playing = !playing;
-                if (ctl)
+                if (!ctl && !Guest && kb.spaceKey.wasPressedThisFrame) playing = !playing;
+                bool choosing = ctl && (possess.choosing || possess.Planning || possess.Crafting);   // (the village view has Enter and Esc)
+                bool creatorKey = ctl && !choosing && !(journalOpen && nameEditing) && liveRun != null && !Guest && CreatorKeys(kb);
+                if (ctl && !Guest && !choosing && !creatorOpen && !(journalOpen && nameEditing) && kb.pKey.wasPressedThisFrame) playing = !playing;
+                if (Guest) { }                                           // (the pace is the host's)
+                else if (ctl)
                 {
                     if (kb.leftBracketKey.wasPressedThisFrame) controlSpeedIndex = Mathf.Max(0, controlSpeedIndex - 1);
                     if (kb.rightBracketKey.wasPressedThisFrame) controlSpeedIndex = Mathf.Min(CtlSpeeds.Length - 1, controlSpeedIndex + 1);
@@ -788,11 +807,11 @@ namespace EvolutionReplay
                 if (gameOverText != null && (kb.enterKey.wasPressedThisFrame || kb.escapeKey.wasPressedThisFrame)) gameOverText = null;
                 if (kb.escapeKey.wasPressedThisFrame) story.Stop();
                 if (!ctl && kb.fKey.wasPressedThisFrame) { lighting.depthOfField = !lighting.depthOfField; if (lighting.depthOfField) SetTiltShift(false); }
-                if (kb.tKey.wasPressedThisFrame) SetTiltShift(!tiltShift);
+                if (!townView && kb.tKey.wasPressedThisFrame) SetTiltShift(!tiltShift);
                 if (!ctl && kb.gKey.wasPressedThisFrame) globe = !globe;           // (controlling: G picks things up)
-                if (kb.lKey.wasPressedThisFrame) lighting.fullSun = !lighting.fullSun;
+                if (!townView && kb.lKey.wasPressedThisFrame) lighting.fullSun = !lighting.fullSun;
                 if (kb.hKey.wasPressedThisFrame) showUI = !showUI;
-                if (kb.nKey.wasPressedThisFrame && liveRun != null) noGraphics = !noGraphics;
+                if (kb.nKey.wasPressedThisFrame && liveRun != null && !Together) noGraphics = !noGraphics;
             }
             CheckPossession();
             // no graphics (live): nothing is drawn, the sim runs flat out and the playhead stays at its newest tick
@@ -831,35 +850,41 @@ namespace EvolutionReplay
                 creatures.heldLit = possess.Lit ? possess.TorchStrength : 0f;
                 if (possess.Holding) world.cover?.RenderIcons();             // the held thing's picture for the slot
                 if (!journalOpen && !creatorOpen && !OnlineOpen) possess.ApplyInput(liveRun, data, dt);
+                else if (Together) possess.Idle(liveRun);                    // (the world goes on meanwhile)
+                if (Guest) GuestHands();
                 controlSpeedIndex = Mathf.Clamp(controlSpeedIndex, 0, CtlSpeeds.Length - 1);
-                if (playing) tick += CtlSpeeds[controlSpeedIndex] * dt;
+                if (Guest) tick += GuestRate(GuestAhead) * dt;
+                else if (playing) tick += CtlSpeeds[controlSpeedIndex] * dt;
                 LiveStep();
                 tick = Mathf.Clamp(tick, liveRun.tick - 1, liveRun.tick);      // can't draw past the sim (if it falls behind, wait)
                 possess.AfterTick(liveRun, data, tick);
-                if (possess.choosing && !wasChoosing) { if (journalOpen) ToggleJournal(); playing = false; }
-                else if (!possess.choosing && wasChoosing) playing = true;
+                if (possess.choosing && !wasChoosing) { if (journalOpen) ToggleJournal(); if (!Together) playing = false; }
+                else if (!possess.choosing && wasChoosing && !Together) playing = true;
                 wasChoosing = possess.choosing;
                 creatures.heldId = possess.Holding ? possess.id : -1;      // what you hold, drawn in your grasping hand
                 creatures.heldItem = possess.held;
                 creatures.throwId = possess.ThrowT >= 0f ? possess.id : -1; creatures.throwT = possess.ThrowT;
                 creatures.heldChain = (possess.Holding || possess.ThrowT >= 0f) && possess.Slot >= 0 ?   // (the arm follows through a throw)
                      EvoPossession.GraspLimb(liveRun.k, possess.Slot) : -1;
-                if (possess.Active) rig.followId = possess.FocusId;       // you (an heir, a swap), or the one you're looking at while choosing
+                if (possess.Active && !townView) rig.followId = possess.FocusId;       // you (an heir, a swap), or the one you're looking at while choosing
                 else if (possess.gameOver != null)
                 {
-                    gameOverText = possess.gameOver; gameOverUntil = Time.realtimeSinceStartup + 20f; possess.gameOver = null;
+                    if (Guest) GuestNeedsBody(); else { gameOverText = possess.gameOver; gameOverUntil = Time.realtimeSinceStartup + 20f; }
+                    possess.gameOver = null;
                     if (journalOpen) ToggleJournal();
                 }
-                foreach (var n in possess.notices) Notify(n);
+                foreach (var n in possess.notices) if (townView) TownSay(n, false); else Notify(n);
                 possess.notices.Clear();
-                Step(dt, tick - t0, MouseOverUI() || creatorOpen);    // the den studio steers the camera itself
+                Step(dt, tick - t0, MouseOverUI() || creatorOpen || townWheel);    // the den studio steers the camera itself
                 CreatorFrame();
                 return;
             }
             if (liveRun != null) LiveStep();
-            if (liveRun != null) TerraUpdate(dt);       // the world tools (zoomed out over the planet)
+            if (Guest) GuestHands();
+            if (liveRun != null && !Guest) TerraUpdate(dt);       // the world tools (zoomed out over the planet)
             float before = tick;
             if (playing && story.active) tick = story.Advance(tick, dt, animals);
+            else if (Guest) tick += GuestRate(liveRun.tick - tick - 3f * data.every) * dt;
             else if (playing) tick += Speeds[speedIndex] * dt;
             if (tick >= data.LastTick - data.every) { tick = data.LastTick - data.every; if (liveRun == null || liveRun.Done) playing = false; }   // live: wait for the sim
             tick = Mathf.Max(tick, data.EarliestTick);    // live play forgets snapshots older than its window
@@ -951,6 +976,7 @@ namespace EvolutionReplay
             if (draw) weather?.Draw(data, cam.transform.position, rig.target, tick, dt);
             EvoFrameProf.Lap(EvoFrameProf.AMBIENT, ref fp);
             tilt.FocusOn(rig.target);
+            if (rays != null) { rays.enabled = sunRays && cam.cullingMask != 0 && (paper == null || !paper.enabled); rays.strength = sunRaysStrength; }
             lighting.nightBrightness = nightBrightness;
             lighting.Apply(tick, rig.target, Vector3.Distance(cam.transform.position, rig.target), data.planet, cam.transform.position);
             if (stars != null && draw) stars.Draw(cam.transform.position, lighting.starVisibility, lighting.skySpin);
@@ -1038,14 +1064,14 @@ namespace EvolutionReplay
             liveView = false;
             long need = ((long)Mathf.Floor(tick) / data.every + 2) * data.every;
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (!liveRun.Done && liveRun.tick < need && sw.Elapsed.TotalMilliseconds < 200) liveRun.Tick();
+            while (!liveRun.Done && liveRun.tick < need && sw.Elapsed.TotalMilliseconds < 200) if (!SimTick()) break;
             data.PullLive(liveRun);
         }
 
         void LetGo(string why)
         {
             if (!possess.Active) return;
-            if (possess.choosing) playing = true;       // the chooser paused the game
+            if (possess.choosing && !Guest) playing = true;       // the chooser paused the game
             possess.Release(liveRun);
             wasChoosing = false;
             if (why != null) Notify(why);
@@ -1058,8 +1084,8 @@ namespace EvolutionReplay
             // choosing: the camera goes with the card you're on (a click on a card changes it from OnGUI, after Update)
             if (possess.choosing) rig.followId = possess.FocusId;
             if (liveRun == null || NoGraphicsNow) LetGo("You let go");
-            else if ((rig.followId != possess.FocusId && !wallView) || rig.cinematic || story.active) LetGo("You let go");   // (the wall view frees the camera)
-            else if (tick < liveRun.tick - 4 * data.every) LetGo("You let go (went back in time)");
+            else if ((rig.followId != possess.FocusId && !townView && craftPhase == 0) || rig.cinematic || story.active) LetGo("You let go");   // (the village view and the craft table free the camera)
+            else if ((liveView || !Guest) && tick < liveRun.tick - 4 * data.every) LetGo("You let go (went back in time)");
         }
 
         /// <summary>A ring over the animal a bite would go for: coral in reach, faint when too far, green for kin
@@ -1213,8 +1239,8 @@ namespace EvolutionReplay
         void GameStrip()
         {
             float light = Mathf.Max(0, Mathf.Sin(tick / EvoLighting.DayTicks * Mathf.PI * 2));
-            string text = $"LIVE  ·  day {Mathf.FloorToInt(tick / EvoLighting.DayTicks) + 1}, {(light > 0.05f ? "daytime" : "night")}  ·  {CtlSpeeds[controlSpeedIndex]:0} ticks/s  [ ]"
-                        + $"  ·  {(journalOpen ? "JOURNAL" : playing ? "P pause" : "PAUSED · P to play")}  ·  J journal  ·  Enter let go";
+            string text = $"LIVE  ·  day {Mathf.FloorToInt(tick / EvoLighting.DayTicks) + 1}, {(light > 0.05f ? "daytime" : "night")}  ·  {CtlSpeeds[controlSpeedIndex]:0} ticks/s{(Guest ? "" : "  [ ]")}"
+                        + $"  ·  {(journalOpen ? "JOURNAL" : Guest ? (playing ? "host's world" : "PAUSED by the host") : playing ? "P pause" : "PAUSED · P to play")}  ·  J journal  ·  Enter let go";
             if (possess.Holding) text += $"  ·  holding a {possess.held.Name} (G: throw, Shift+G: put down)";
             double load = possess.Carrying(liveRun);
             if (load > 0.05) text += $"  ·  carrying fruit home ({load:0.0})";
@@ -1275,6 +1301,7 @@ namespace EvolutionReplay
         void ToggleJournal()
         {
             journalOpen = !journalOpen;
+            if (Together) return;                       // (never held up while others are here)
             if (journalOpen) { playingBeforeJournal = playing; playing = false; }
             else playing = playingBeforeJournal;
         }
@@ -1327,7 +1354,8 @@ namespace EvolutionReplay
                 bool hearthing = liveView && possess.Active && possess.HearthGatherT >= 0f;
                 world.nests.hearthGatherT = hearthing ? possess.HearthGatherT : -1f; world.nests.hearthGatherP = possess.HearthGatherAt;
                 world.nests.hearthOn = liveRun != null && possess.hearthOn; world.nests.hearthP = possess.hearthAt; world.nests.hearthBuildT = possess.HearthBuildT;
-                world.nests.hearthStage = Mathf.Clamp(stage, 0, 2); world.nests.hearthPop = h != null ? h.living : 6;
+                world.nests.hearthStage = Mathf.Clamp(Mathf.Max(stage, possess.huts.Count >= 6 ? 2 : possess.huts.Count >= 3 ? 1 : 0), 0, 2);      // (it grows with the home, or with the families round it)
+                world.nests.hearthPop = h != null ? h.living : 6;
                 world.nests.hearthDiet = possess.DietMix(liveRun);
                 bool digging = liveView && possess.Active && possess.LarderGatherT >= 0f;
                 world.nests.larderGatherT = digging ? possess.LarderGatherT : -1f; world.nests.larderGatherP = possess.LarderGatherAt;
@@ -1371,11 +1399,11 @@ namespace EvolutionReplay
                         if (!on || (c.p - pU).sqrMagnitude > 15f * 15f)
                             pads.Add(new EvoWorld.Pad(c.p, 3.6f + 0.7f * Mathf.Clamp(c.stage, 0, 3), 4f));
                 long pp0 = EvoFrameProf.Now;
-                world.SetPads(pads);
+                if (!possess.townHeld) world.SetPads(pads);        // (a building in hand: levelled where it's put down)
                 EvoFrameProf.Lap(EvoFrameProf.H_PADS, ref pp0);
                 if (world.groundVersion != groundSeen) { groundSeen = world.groundVersion; world.cover?.Invalidate(); }
             }
-            if (world.cover != null)
+            if (world.cover != null && !possess.townHeld)
             {
                 // keep the ground clear under the home's bed and each colony's (EvoNests.DrawSite: bed 2.5 m x (1.1 + 0.3 stage))
                 var cs = world.cover.sites;
@@ -1570,7 +1598,7 @@ namespace EvolutionReplay
             var r = new Rect((Screen.width - w) / 2, Mathf.Max(56f, (Screen.height - h) / 2), w, h);
             EvoUI.Round(r, new Color(0.05f, 0.06f, 0.09f, 0.78f), 18f);
             GUI.Label(new Rect(r.x, r.y + 16, w, 30), "Paused", new GUIStyle(EvoUI.title) { alignment = TextAnchor.MiddleCenter, normal = { textColor = EvoUI.Paper } });
-            GUI.Label(new Rect(r.x, r.y + 48, w, 20), "P to play", new GUIStyle(EvoUI.centreSmallLight));
+            GUI.Label(new Rect(r.x, r.y + 48, w, 20), Guest ? "by the host" : "P to play", new GUIStyle(EvoUI.centreSmallLight));
             float y = r.y + 82f, kx = r.x + 30f, kw = 110f;
             foreach (var (k, d) in PauseKeys)
             {
@@ -1686,7 +1714,7 @@ namespace EvolutionReplay
             if (!data.IsPlanet) { browserRect = default; return; }
             bool hasHome = HomeAvailable(out var homeP, out var home);
             if (browseKind == BrowseKind.Home && !hasHome) browseKind = BrowseKind.Nests;
-            var r = new Rect(Margin, HudRect.yMax + 8f, 336f, 78f);
+            var r = new Rect(Margin, HudRect.yMax + 8f, HudW, 78f);
             browserRect = r;
             EvoUI.Card(r);
             GUI.Label(new Rect(r.x + 16, r.y + 8, 120, 22), "World", EvoUI.heading);
@@ -2047,7 +2075,7 @@ namespace EvolutionReplay
 
         // ------------------------------------------------------------ UI
         // Clean white cards with round corners, ink outlines and hard shadows, pill buttons and chips (EvoUI).
-        const float TimelineH = 92f, LegendW = 300f, Margin = 16f, HudW = 452f;
+        const float TimelineH = 92f, LegendW = 300f, Margin = 16f, HudW = 372f;
         float hudH = 200f;
 
         Rect TimelineRect => new Rect(Margin, Screen.height - Margin - TimelineH, Screen.width - 2 * Margin, TimelineH);
@@ -2144,13 +2172,15 @@ namespace EvolutionReplay
             {
                 // a game HUD instead of the panels: curved bars, the bite ring, a slim strip of game keys, the banner
                 if (possess.choosing) { ChooserPanel(); Banner(); return; }
+                if (CraftGUI()) return;                  // at the craft table: its own overlay
                 if (creatorOpen) { CreatorOverlay(); Banner(); return; }
+                if (townView) { TownGUI(); return; }      // editing the village: its own panel and marks, nothing else
                 GameMarkers();
                 DenScent();
                 DenStores();
                 BiteReticle();
                 FoodReticle();
-                PickReticle();
+                if (!Guest) PickReticle();
                 if (possess.Read(liveRun, data, hudInfo))
                 {
                     gameHud.Draw(hudInfo);
@@ -2158,16 +2188,15 @@ namespace EvolutionReplay
                         gameHud.HoldRing(possess.HomeGather01, hudInfo.colour,
                                          possess.BuildingIcon >= 0 && liveRun != null && liveRun.k.homeOn ? EvoPossession.BuildIcons[possess.BuildingIcon] : EvoIcons.Icon.Range);
                     gameHud.BuildMenu(possess, hudInfo.colour);
-                    WallGUI();
                     NestGUI();
                     gameHud.OrderMenu(possess, hudInfo.colour);
                 }
                 TribeGUI();
                 GameStrip();
-                InventorySlot();
-                if (!journalOpen) QuestCard();
+                if (!Guest) InventorySlot();                          // (building, hands and first steps are the host's)
+                if (!journalOpen && !Guest) QuestCard();
                 if (journalOpen) JournalPanel();
-                else if (!playing) PausePanel();
+                else if (!playing && !OnlineOpen) PausePanel();
                 Banner();
                 return;
             }
@@ -2179,7 +2208,7 @@ namespace EvolutionReplay
             Banner();
             SpeciesTimelineCard();
             Timeline();
-            TerraGUI();
+            if (!Guest) TerraGUI();
         }
 
         // the species share right now (no graphics: counted from the newest snapshot four times a second)
@@ -2317,6 +2346,10 @@ namespace EvolutionReplay
             { stopAtTick = -1; stopText = ""; GUI.FocusControl(null); stopFieldFocused = false; }
         }
 
+        // The watching panel: what's going on and the clock. The rest sits in two drawers under it, one open at a time.
+        enum HudDrawer { None, View, Menu }
+        HudDrawer hudDrawer;
+
         void Hud()
         {
             var hud = HudRect;
@@ -2324,36 +2357,51 @@ namespace EvolutionReplay
             float x = hud.x + 20, y = hud.y + 14, w = hud.width - 40;
             GUI.Label(new Rect(x, y, 140, 30), "Evolution", EvoUI.title);
             EvoUI.Tag(new Rect(x + 118, y + 5, liveRun != null ? 48 : 64, 20), liveRun != null ? "LIVE" : "REPLAY", liveRun != null ? EvoUI.Coral : EvoUI.Teal);
-            y += 30;
-            GUI.Label(new Rect(x, y, w, 18), data.runName, EvoUI.small);
-            y += 24;
-            float light = Mathf.Max(0, Mathf.Sin(tick / EvoLighting.DayTicks * Mathf.PI * 2));
-            GUI.Label(new Rect(x, y, w, 20), $"tick {tick:N0} / {data.LastTick:N0}  ·  {animals.Count} alive  ·  {(light > 0.05f ? "day" : "night")}  ·  {world.plants.deadCount} plants bare", EvoUI.body);
-            y += 22;
+            y += 32;
+            // one line: how many live, and the weather where the camera looks
+            string now, place = "";
             if (data.IsPlanet)
             {
-                // the climate where the camera looks
                 var tp = rig.target;
                 float lat = Mathf.Asin(Mathf.Clamp(tp.normalized.y, -1f, 1f)) * Mathf.Rad2Deg;
                 float T = data.planet.Temperature(tp, tick, data.ElevationAt(tp)); var wx = data.planet.Weather(tp, tick);
                 string feel = T < 0.15f ? "freezing" : T < 0.35f ? "cold" : T < 0.6f ? "mild" : T < 0.85f ? "warm" : "hot";
                 string sky = wx.y > 0.7f ? "raining" : wx.y > 0.55f ? "cloudy" : "clear";
-                float dl = data.planet.Daylight(tp, tick);
-                GUI.Label(new Rect(x, y, w, 18), $"{Mathf.Abs(lat):0}°{(lat >= 0 ? "N" : "S")}  ·  {data.ElevationAt(tp):0} up  ·  {feel}  ·  {sky}  ·  {(dl > 0.05f ? "day" : "night")} here", EvoUI.small);
-                y += 22;
+                now = $"{(data.planet.Daylight(tp, tick) > 0.05f ? "day" : "night")}  ·  {feel}  ·  {sky}";
+                place = $"  ·  {Mathf.Abs(lat):0}°{(lat >= 0 ? "N" : "S")}  ·  {data.ElevationAt(tp):0} up";
             }
-            // play, speed, no graphics
-            y += 6;
-            if (EvoUI.Button(new Rect(x, y, 84, 32), playing ? "Pause" : "Play", EvoUI.Ink)) playing = !playing;
-            // the speed: a quiet readout between two arrows
-            EvoUI.Round(new Rect(x + 94, y, 160, 32), EvoUI.Wash, 16f);
-            if (EvoUI.IconButton(new Rect(x + 96, y + 2, 28, 28), "‹")) speedIndex = Mathf.Max(0, speedIndex - 1);
-            GUI.Label(new Rect(x + 124, y, 100, 32), $"{Speeds[speedIndex]:0} ticks/s", EvoUI.centre);
-            if (EvoUI.IconButton(new Rect(x + 224, y + 2, 28, 28), "›")) speedIndex = Mathf.Min(Speeds.Length - 1, speedIndex + 1);
-            if (liveRun != null && EvoUI.Button(new Rect(x + w - 104, y, 104, 32), "No graphics", new Color(EvoUI.Ink.r, EvoUI.Ink.g, EvoUI.Ink.b, 0.07f), EvoUI.centreSmall)) noGraphics = true;
-            y += 44;
-            // view toggles, as chips (wrapping onto a second row when needed)
-            float cx = x, ch = 26f;
+            else now = Mathf.Sin(tick / EvoLighting.DayTicks * Mathf.PI * 2) > 0.05f ? "day" : "night";
+            GUI.Label(new Rect(x, y, w, 20), $"{animals.Count:N0} alive  ·  {now}", EvoUI.body);
+            y += 30;
+            // play, the speed (a quiet readout between two arrows), the drawers
+            if (EvoUI.Button(new Rect(x, y, 72, 32), playing ? "Pause" : "Play", EvoUI.Ink) && !Guest) playing = !playing;
+            EvoUI.Round(new Rect(x + 80, y, 114, 32), EvoUI.Wash, 16f);
+            if (EvoUI.IconButton(new Rect(x + 82, y + 2, 28, 28), "‹")) speedIndex = Mathf.Max(0, speedIndex - 1);
+            GUI.Label(new Rect(x + 106, y, 62, 32), $"{(Guest ? netRate : Speeds[speedIndex]):0} t/s", EvoUI.centre);
+            if (EvoUI.IconButton(new Rect(x + 164, y + 2, 28, 28), "›")) speedIndex = Mathf.Min(Speeds.Length - 1, speedIndex + 1);
+            void Drawer(float dx, string text, HudDrawer d)
+            {
+                bool on = hudDrawer == d;
+                if (EvoUI.Chip(new Rect(x + dx, y, 60, 32), text, on) != on) hudDrawer = on ? HudDrawer.None : d;
+            }
+            Drawer(w - 128, "View", HudDrawer.View);
+            Drawer(w - 60, "Menu", HudDrawer.Menu);
+            y += 32;
+            if (hudDrawer != HudDrawer.None)
+            {
+                y += 12f;
+                EvoUI.Round(new Rect(x, y, w, 1f), EvoUI.Hairline, 0f);
+                y += 13f;
+                y += hudDrawer == HudDrawer.View ? HudView(x, y, w, place) : HudMenu(x, y, w);
+            }
+            hudH = y - hud.y + 16;
+        }
+
+        /// <summary>The View drawer: how the world is shown, and the run's numbers. Returns its height.</summary>
+        float HudView(float x, float y, float w, string place)
+        {
+            float y0 = y, cx = x; const float ch = 26f;
+            // chips, wrapping onto a second row when needed
             bool Chip(string text, bool on)
             {
                 float cw = EvoUI.ChipWidth(text, ch);
@@ -2371,13 +2419,11 @@ namespace EvolutionReplay
             if (ts != tiltShift) SetTiltShift(ts);
             bool dof = Chip("Focus", lighting.depthOfField);
             if (dof != lighting.depthOfField) { lighting.depthOfField = dof; if (dof) SetTiltShift(false); }
-            y += ch + 12f;
-            y += HudOnlineRow(x, y, w);
-            GUI.Label(new Rect(x, y, w, 18), possess.Active ? "you're in control · drag to look around · wheel to zoom · Enter to let go"
-                : liveRun != null ? "drag to orbit · wheel to zoom · WASD to pan · click an animal to follow, Enter to take it over"
-                : "drag to orbit · wheel to zoom · WASD to pan · click an animal to follow", EvoUI.small);
-            y += 20;
-            hudH = y - hud.y + 14;
+            if (liveRun != null && !Together && Chip("No graphics", false)) noGraphics = true;
+            y += ch + 10f;
+            GUI.Label(new Rect(x, y, w, 18), $"tick {tick:N0}{place}  ·  {world.plants.deadCount} bare", EvoUI.small);
+            GUI.Label(new Rect(x, y + 18f, w, 18), data.runName, EvoUI.small);
+            return y + 36f - y0;
         }
 
         void Legend()

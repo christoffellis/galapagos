@@ -203,13 +203,13 @@ namespace EvolutionReplay.Sim
         /// this tick, say), else into the first free slot; with no slot free the animal keeps its load.</summary>
         void NewStoreNow(int i, double tx, double ty, double tz, double amount)
         {
-            int best = -1, free = -1; double bd = STORE_MERGE;
+            int best = -1, free = -1, meat = LoadMeat(i); double bd = STORE_MERGE;
             int hi = (int)glob[5];
             for (int s = 0; s < hi; s++)
             {
                 if (storeFood[s] > 0.0)
                 {
-                    if (storeMeat[s] != 0) continue;                      // a meat store: not for fruit
+                    if (storeMeat[s] != meat) continue;                   // meat and fruit are kept apart
                     double d = Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], tx, ty, tz);
                     if (d < bd) { bd = d; best = s; }
                 }
@@ -220,7 +220,7 @@ namespace EvolutionReplay.Sim
             if (q < 0) { carry[i] += amount; return; }
             if (best < 0)
             {
-                storePos[q * 3] = tx; storePos[q * 3 + 1] = ty; storePos[q * 3 + 2] = tz; storeEaten[q] = 0.0; storeMeat[q] = 0;
+                storePos[q * 3] = tx; storePos[q * 3 + 1] = ty; storePos[q * 3 + 2] = tz; storeEaten[q] = 0.0; storeMeat[q] = (byte)meat;
                 for (int c = 0; c < 3; c++) storeCol[q * 3 + c] = genes[i * NG + 12 + c];
             }
             storeFood[q] += amount;

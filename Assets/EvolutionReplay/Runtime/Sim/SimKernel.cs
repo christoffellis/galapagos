@@ -210,6 +210,41 @@ namespace EvolutionReplay.Sim
 
         /// <summary>How many living animals (at the start of the tick) are of the kind of an animal with this hue and diet.</summary>
         int CrowdOf(double hue, double diet) => crowd[DietClass(diet) * HUEB + HueBin(hue)];
+        // Local crowding (SimConfig.kinCap): each patch of land holds only so many of one kind. kinCount says who counts as
+        // "one kind": KIN_ANY every land animal, KIN_HUE_ the same diet class and signal hue (as CrowdOf), KIN_BODY the same
+        // diet class, each weighed by how alike its build is (BodyPlanDist, KIN_BODY_W), so being built differently from the
+        // neighbours is a relief in itself. Past the cap an animal may not start young (kinStress 0), or pays
+        // kinStress x its upkeep for each cap's worth of neighbours too many, and breeds as usual.
+        public double kinCap, kinCapR, kinStress; public int kinCount;
+        public const int KIN_ANY = 0, KIN_HUE_ = 1, KIN_BODY = 2, KIN_EVERY = 8;     // KIN_EVERY: ticks between an animal's stress charges
+        const double KIN_BODY_W = 1.5, KIN_OVER_MAX = 3.0;
+        /// <summary>Grown animals of i's kind within kinCapR of it (itself included), as the tick's PhaseB began.</summary>
+        double KinNear(int i)
+        {
+            int gi = i * NG, cn = (int)acell[i], dc = DietClass(genes[gi + 7]);
+            int rc = math.min(KMAX, (int)math.ceil(kinCapR / 10.0));
+            double px = pos[i * 3], py = pos[i * 3 + 1], pz = pos[i * 3 + 2], n = 1.0;
+            for (int ox = -rc; ox <= rc; ox++)
+                for (int oy = -rc; oy <= rc; oy++)
+                {
+                    int c = nbr[cn * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                    long jl = c >= 0 ? grid_head[c] : -1;
+                    while (jl >= 0)
+                    {
+                        int j = (int)jl; jl = grid_next[j];
+                        if (j == i || (parB ? !alive0[j] || Age0(j) < 100 : !alive[j] || age[j] < 100)) continue;
+                        int gj = j * NG;
+                        if (kinCount != KIN_ANY && DietClass(genes[gj + 7]) != dc) continue;
+                        if (kinCount == KIN_HUE_ && HueDist(genes[gi + SimTables.G_SIG_HUE], genes[gj + SimTables.G_SIG_HUE]) >= 0.1) continue;
+                        if (Dist3(pos[j * 3], pos[j * 3 + 1], pos[j * 3 + 2], px, py, pz) >= kinCapR) continue;
+                        if (kinCount == KIN_BODY) { double d = BodyPlanDist(gi, gj) / KIN_BODY_W; n += math.exp(-0.5 * d * d); }
+                        else n += 1.0;
+                    }
+                }
+            return n;
+        }
+        /// <summary>The player's own animal, colony and the tribes live crowded by design: no cap on them.</summary>
+        bool KinCapped(int i) => kinCap > 0.0 && !homeBound[i] && !IsPlayer(i) && !(tribeOf.IsCreated && tribeOf[i] > 0);
         public bool satiation; public const double SATED = 0.9;
         // (since the mating signal: "looks alike" is the signal hue, the glow the animals court with, not the coat colour)
         bool SameKind(int a, int b, double colourDist) => HueDist(genes[a * NG + SimTables.G_SIG_HUE], genes[b * NG + SimTables.G_SIG_HUE]) < KIN_HUE
@@ -389,7 +424,7 @@ namespace EvolutionReplay.Sim
         const double HOME_NEST = 15.0;      // home-bound egg-layers lay within this of home
         // the player's orders to its tribe (EvoTribes, the tribal stage): what the home-bound do instead of drifting home
         public int homeOrder; public double homeGoalX, homeGoalY, homeGoalZ;
-        public const int ORDER_FREE = 0, ORDER_FOLLOW = 1, ORDER_GATHER = 2, ORDER_GUARD = 3;
+        public const int ORDER_FREE = 0, ORDER_FOLLOW = 1, ORDER_GATHER = 2, ORDER_GUARD = 3, ORDER_RAID = 4;
 
         // ---------------------------------------------------------------- the player's camp (EvoPossession.Build; live play only)
         // One of each building, where campAt says (sim space), on when its bit (1 << CAMP_*) is set in campMask. What each
@@ -561,10 +596,61 @@ namespace EvolutionReplay.Sim
         public const int NTRIBE = 16;
         public const int TRIBE_NONE = 0, TRIBE_FORAGE = 1, TRIBE_STORE = 2, TRIBE_GUARD = 3, TRIBE_RAID = 4, TRIBE_MIGRATE = 5;
         [NativeDisableParallelForRestriction] public NativeArray<int> tribeOf, tribeMode;
-        [NativeDisableParallelForRestriction] public NativeArray<double> tribeHome, tribeGoal;
+        [NativeDisableParallelForRestriction] public NativeArray<double> tribeHome;
         [NativeDisableParallelForRestriction] public NativeArray<double> tribeStolen;   // food raided per tribe (the driver reads and zeroes it)
-        const double RAID_TAKE = 1.5;
-        static double TribeLeash(int mode) => mode == TRIBE_GUARD ? 9.0 : mode == TRIBE_STORE ? 16.0 : mode == TRIBE_RAID ? 3.0 : mode == TRIBE_MIGRATE ? 4.0 : 24.0;
+
+        // War. A raid is a war party's: up to WAR_SHARE of the grown, fit members go (WarParty; V_PARTY), the rest get on with the day. The tribe
+        // raided (tribeMode[FOE_AT + t]: tribe slot + 1, or FOE_PLAYER) fights whoever comes: hostile animals (Hostile) within WAR_SEE
+        // make for each other and bite, whatever they eat and however alike they look. A bite in war does WAR_BITE of its usual
+        // harm, but at least WAR_MIN (anyone can throw a stone), and one under WAR_BROKEN of its store gives up and heads home.
+        public const int FOE_AT = NTRIBE, FOE_PLAYER = NTRIBE + 1, WAR_DEAD_AT = NTRIBE, LOOT_PLAYER = NTRIBE * 2 + 1;      // offsets in tribeMode; in tribeStolen: killed in war, per side, and the food your own raid took
+        public const double WAR_SEE = 12.0, WAR_SHARE = 0.6, WAR_BITE = 0.35, WAR_MIN = 0.12, WAR_BROKEN = 0.35, WAR_FIT = 0.5;
+        /// <summary>Whose side an animal is on: a tribe's slot + 1, FOE_PLAYER, or 0 for nobody's.</summary>
+        public int SideOf(int i) => !tribeOf.IsCreated ? 0 : tribeOf[i] > 0 ? tribeOf[i] : homeOn && (homeBound[i] || IsPlayer(i)) ? FOE_PLAYER : 0;
+        /// <summary>Is this member one of those who go on raids (the same ones each time)?</summary>
+        public bool WarParty(int i)
+        {
+            if (IsPlayer(i)) return true;                          // (a player is always up for their own side's)
+            int v = tribeOf[i] > 0 ? tribeOf[i] - 1 : homeBound[i] ? VIL_PLAYER : -1;
+            return v >= 0 && age[i] > CHILD && ids[i] * 7919 % 100 < (long)(tribeHome[VT_AT + v * VW + V_PARTY] * 100);
+        }
+        /// <summary>The village that village v is raiding (-1: none): a tribe's by its mode, the player's by their order (V_FOE).</summary>
+        public int RaidOf(int v) => v < NTRIBE ? (tribeMode[v] == TRIBE_RAID ? tribeMode[FOE_AT + v] - 1 : -1) : (int)tribeHome[VT_AT + v * VW + V_FOE] - 1;
+        bool Raids(int side, int foe) => foe > 0 && RaidOf(side - 1) == foe - 1;
+        /// <summary>A player bit one of village v's people a little while ago.</summary>
+        bool Angry(int v) => tick < tribeHome[VT_AT + v * VW + V_ANGRY];
+        /// <summary>At war just now: one of them is in a party raiding the other's people.</summary>
+        bool Hostile(int i, int j)
+        {
+            int a = SideOf(i), b = SideOf(j);
+            if (a == 0 || b == 0 || a == b) return false;
+            return (Raids(a, b) && WarParty(i)) || (Raids(b, a) && WarParty(j)) || (Angry(b - 1) && IsPlayer(i)) || (Angry(a - 1) && IsPlayer(j));
+        }
+        /// <summary>The nearest enemy within WAR_SEE of i, if i is up to a fight (PhaseA; -1: none).</summary>
+        int Enemy(int i, double px, double py, double pz, out double dist)
+        {
+            dist = WAR_SEE;
+            int side = SideOf(i), best = -1;
+            if (side == 0 || age[i] <= YOUNG || energy[i] < WAR_BROKEN * stats[i * NS + 3]) return -1;
+            bool any = RaidOf(side - 1) >= 0 || Angry(side - 1);
+            for (int t = 0; t < NVIL && !any; t++) any = Raids(t + 1, side);
+            if (!any) return -1;
+            int cn = CellOf(px, py, pz, NFC);
+            for (int ox = -2; ox <= 2; ox++)
+                for (int oy = -2; oy <= 2; oy++)
+                {
+                    int c = nbr[cn * NBR_W + (ox + KMAX) * KS + oy + KMAX];
+                    for (long jl = c >= 0 ? grid_head[c] : -1; jl >= 0; jl = grid_next[(int)jl])
+                    {
+                        int j = (int)jl;
+                        if (j == i || !Hostile(i, j)) continue;
+                        double d = Dist3(OPos(j, 0), OPos(j, 1), OPos(j, 2), px, py, pz);
+                        if (d < dist) { dist = d; best = j; }
+                    }
+                }
+            return best;
+        }
+
 
         // ---------------------------------------------------------------- state (same names and layout as step()'s arguments)
         [NativeDisableParallelForRestriction] public NativeArray<bool> alive, flying, burrowed;
@@ -848,7 +934,7 @@ namespace EvolutionReplay.Sim
         // GRASS_BITE x its bite a tick from where it stands. Tall animals (reach past GRAZE_TALL) crop less: a long neck is
         // for browse. GRASS_SENSE: how much a patch of grass seen counts as food, against a plant's fruit or leaves.
         public const double GRASS_FULL = 1.5;
-        const double GRASS_REGROW = 1.0 / 1000, GRASS_VAL = 0.4, GRASS_BITE = 0.6, GRAZE_TALL = 1.1, GRASS_SENSE = 4.0;
+        internal const double GRASS_REGROW = 1.0 / 1000, GRASS_VAL = 0.4, GRASS_BITE = 0.6, GRAZE_TALL = 1.1, GRASS_SENSE = 4.0;
         public const long ACT_GRAZE = 5;
 
         /// <summary>How much of a food with this fibre animal i's gut gets (DIGEST_MIN..1).</summary>
@@ -1068,9 +1154,7 @@ namespace EvolutionReplay.Sim
         /// <summary>Where animal i keeps its stores: its kind's home if it's bound to one (the player too), else its site.</summary>
         void StoreTarget(int i, out double x, out double y, out double z)
         {
-            bool me = ctrlOn && i == ctrlSlot && ids[i] == ctrlId;
-            int tb = tribeOf.IsCreated ? tribeOf[i] - 1 : -1;
-            if (tb >= 0 && !me && tribeMode[tb] != TRIBE_NONE) { x = tribeHome[tb * 3]; y = tribeHome[tb * 3 + 1]; z = tribeHome[tb * 3 + 2]; return; }
+            bool me = IsPlayer(i);
             if (homeOn && (homeBound[i] || me))
             {
                 if (larderOn) { x = larderX; y = larderY; z = larderZ; } else { x = homeX; y = homeY; z = homeZ; }
@@ -1086,23 +1170,6 @@ namespace EvolutionReplay.Sim
             int si = i * NS, gi = i * NG;
             double max = stats[si + 3];
             if (carry[i] > 0.0 && energy[i] < STORE_LOW * max) { energy[i] += carry[i]; intake[i] += carry[i]; carry[i] = 0.0; }
-            int rt = tribeOf.IsCreated && !me ? tribeOf[i] - 1 : -1;
-            if (rt >= 0 && tribeMode[rt] == TRIBE_RAID && carry[i] < CARRY_MAX)
-            {   // a raider at the goal: takes from another kind's store within reach, to carry home
-                double reach_ = stats[si + 4] + 2.5;
-                int hi_ = (int)glob[5];
-                for (int s = 0; s < hi_; s++)
-                {
-                    if (storeFood[s] <= 0.0) continue;
-                    if (Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], px, py, pz) > reach_) continue;
-                    double cd_ = math.abs(storeCol[s * 3] - genes[gi + 12]) + math.abs(storeCol[s * 3 + 1] - genes[gi + 13]) + math.abs(storeCol[s * 3 + 2] - genes[gi + 14]);
-                    if (cd_ < KIN_CD) continue;                                   // its own kind's: not a raid
-                    double take_ = math.min(storeFood[s], math.min(RAID_TAKE, CARRY_MAX - carry[i]));
-                    storeFood[s] -= take_; carry[i] += take_; tribeStolen[rt] += take_;
-                    Act(i, ACT_PLANT, 14);
-                    break;
-                }
-            }
             StoreTarget(i, out double tx, out double ty, out double tz);
             double dT = Dist3(px, py, pz, tx, ty, tz);
             if (dT > STORE_NEAR) return;
@@ -1116,7 +1183,7 @@ namespace EvolutionReplay.Sim
                     double d = Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], tx, ty, tz);
                     if (d < bd && storeFood[s] > 0.0 && storeMeat[s] == 0) { bd = d; best = s; }
                 }
-                if (me) ctrlUse[CU_STORE] += carry[i];
+                if (me && GuestOf(i) < 0) ctrlUse[CU_STORE] += carry[i];
                 if (best >= 0) storeFood[best] += carry[i];
                 else OpAt(OP_STORE, i, 0, carry[i], tx, ty, tz);
                 carry[i] = 0.0;
@@ -1144,7 +1211,7 @@ namespace EvolutionReplay.Sim
                         storePos[q * 3] = tx; storePos[q * 3 + 1] = ty; storePos[q * 3 + 2] = tz; storeEaten[q] = 0.0; storeMeat[q] = 0;
                         for (int c = 0; c < 3; c++) storeCol[q * 3 + c] = genes[gi + 12 + c];
                     }
-                    if (me) ctrlUse[CU_STORE] += carry[i];
+                    if (me && GuestOf(i) < 0) ctrlUse[CU_STORE] += carry[i];
                     storeFood[q] += carry[i]; carry[i] = 0.0;
                     if (q >= glob[5]) glob[5] = q + 1;
                 }
@@ -1158,7 +1225,7 @@ namespace EvolutionReplay.Sim
                 for (int s = 0; s < hi; s++)
                 {
                     if (Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], px, py, pz) > reach) continue;
-                    if (storeFood[s] <= 0.0) continue;
+                    if (storeFood[s] <= 0.0 || (!me && VillageStore(s))) continue;
                     bool meat = storeMeat.IsCreated && storeMeat[s] != 0;
                     if (meat ? diet < 0.3 : diet >= 0.95) continue;               // fruit for plant eaters, dried meat and fish for meat eaters
                     double cd = math.abs(storeCol[s * 3] - genes[gi + 12]) + math.abs(storeCol[s * 3 + 1] - genes[gi + 13]) + math.abs(storeCol[s * 3 + 2] - genes[gi + 14]);
@@ -1394,6 +1461,8 @@ namespace EvolutionReplay.Sim
         // ---------------------------------------------------------------- one animal: look, think, move, costs
         public void PhaseA(int i, double* inp, double* hid, double* outv)
         {
+            int village = VillageOf(i);
+            if (village >= 0) { VillagerA(i, village); return; }         // no brain: a job (SimKernel.Village.cs)
             int gi = i * NG, si = i * NS, so = i * NSOC;
             double diet = genes[gi + 7];
             for (int q = 0; q < DR; q++) drain[i * DR + q] *= DRAIN_KEEP;
@@ -1451,7 +1520,7 @@ namespace EvolutionReplay.Sim
             int alignedN = 0; double myV = last_spd[i];
             double ftx = 0.0, fty = 0.0, ftz = 0.0; int kj = -1;
             int sI = i * SCI, sD = i * SCD;
-            bool doScan = !halfSense || eyes || ((tick + i) & 1) == 0 || scanD[sD + 12] == 0.0 || (ctrlOn && i == ctrlSlot && ids[i] == ctrlId);
+            bool doScan = !halfSense || eyes || ((tick + i) & 1) == 0 || scanD[sD + 12] == 0.0 || IsPlayer(i);
             for (int r = 0; r < EYE_R; r++) { eyeF[r] = 0.0; eyeA[r] = 0.0; }
             if (scan > 0 && doScan)
             {
@@ -1773,9 +1842,11 @@ namespace EvolutionReplay.Sim
                 for (int h = 0; h < NH; h++) s += brain[wb + NI * NH + h * NO + o] * hid[h];
                 outv[o] = math.tanh(s);
             }
-            bool ctrl = ctrlOn && i == ctrlSlot && ids[i] == ctrlId;
+            int guest = GuestOf(i);
+            bool ctrl = ctrlOn && i == ctrlSlot && ids[i] == ctrlId, host = ctrl;                 // (host: only its use is counted)
             if (ctrl) { outv[0] = ctrlTurn; outv[1] = ctrlSpeed; outv[2] = ctrlBite; outv[3] = ctrlFly; outv[4] = ctrlCall; }
-            if (ctrl)
+            else if (guest >= 0) { ctrl = true; for (int o = 0; o < NO; o++) outv[o] = Guest(guest, GF_TURN + o); }
+            if (host)
             {   // something only its feelers could find (in feeler range, beyond the eyes)
                 if (fd < ant_r && fd >= eye_r) ctrlUse[CU_SENSE] += 1.0;
                 if (aa >= 0 && ad < ant_r && ad >= eye_r) ctrlUse[CU_SENSE] += 1.0;
@@ -1822,8 +1893,8 @@ namespace EvolutionReplay.Sim
             if (rally[i] > 0 && !ctrl)
             {
                 rally[i] -= 1;
-                int ls = ctrlSlot;
-                if (!ctrlOn || ls < 0 || ls >= MAXN || !alive[ls] || ids[ls] != ctrlId || energy[i] < 0.4 * stats[si + 3]) rally[i] = 0;
+                int ls = Leader(G_CALLER);
+                if (ls < 0 || energy[i] < 0.4 * stats[si + 3]) rally[i] = 0;
                 else
                 {
                     Local(px_, py_, pz_, hx, hy, hz, OPos(ls, 0), OPos(ls, 1), OPos(ls, 2), out double rdx, out double rdy, out double rd);
@@ -1832,8 +1903,8 @@ namespace EvolutionReplay.Sim
             }
             else if (homeOn && homeBound[i] && !ctrl)
             {   // the player's tribe: its orders (EvoTribes) or, free, a drift back home
-                int ls = ctrlSlot;
-                if (homeOrder == ORDER_FOLLOW && ctrlOn && ls >= 0 && ls < MAXN && alive[ls] && ids[ls] == ctrlId)
+                int ls = homeOrder == ORDER_FOLLOW ? Leader(G_LEAD) : -1;
+                if (ls >= 0)
                 {
                     Local(px_, py_, pz_, hx, hy, hz, OPos(ls, 0), OPos(ls, 1), OPos(ls, 2), out double odx_, out double ody_, out double od_);
                     if (od_ > 5.0) { rallyD = od_; turn += math.max(-0.3, math.min(0.3, math.atan2(ody_, odx_))) * 0.7; }
@@ -1857,20 +1928,6 @@ namespace EvolutionReplay.Sim
                         villSeat = vseat;
                         if (hd_ < vnear) { turn += math.max(-0.4, math.min(0.4, math.atan2(-hdy_, -hdx_))); villSeat = 1.0; }
                     }
-                }
-            }
-            else if (tribeOf.IsCreated && tribeOf[i] > 0 && !ctrl && tribeMode[tribeOf[i] - 1] != TRIBE_NONE)
-            {   // a neighbouring tribe's member: to its tribe's goal (home, once it's carrying a raid's spoils)
-                int tb = tribeOf[i] - 1, md = tribeMode[tb];
-                bool back = md == TRIBE_RAID && carry[i] > 0.5 * CARRY_MAX;
-                double gx = back ? tribeHome[tb * 3] : tribeGoal[tb * 3], gy = back ? tribeHome[tb * 3 + 1] : tribeGoal[tb * 3 + 1], gz = back ? tribeHome[tb * 3 + 2] : tribeGoal[tb * 3 + 2];
-                double leash = TribeLeash(md);
-                Local(px_, py_, pz_, hx, hy, hz, gx, gy, gz, out double tdx_, out double tdy_, out double td_);
-                if (td_ > leash)
-                {
-                    double w = math.min(1.0, (td_ - leash) / leash + 0.3);
-                    turn += math.max(-0.3, math.min(0.3, math.atan2(tdy_, tdx_))) * w;
-                    if (md == TRIBE_RAID || md == TRIBE_MIGRATE) rallyD = td_;
                 }
             }
             else if (homeRange > 0.0 && !ctrl)
@@ -1964,7 +2021,7 @@ namespace EvolutionReplay.Sim
             spd *= 1.0 - held[i]; held[i] = 0.0;
             StepAlong(pos, hdir, i, spd);
             last_spd[i] = spd;
-            if (ctrl && !wants_fly)
+            if (host && !wants_fly)
             {
                 if (in_water) ctrlUse[CU_SWIM] += spd;
                 else { ctrlUse[CU_LAND] += spd; ctrlUse[CU_CLIMB] += spd * math.max(0.0, slopeC); }
@@ -1975,7 +2032,7 @@ namespace EvolutionReplay.Sim
             { energy[ps] -= NURSE; energy[i] += 0.9 * NURSE; }
             if (spd < 0.05 && !wants_fly && !in_water) still[i] += 1; else still[i] = 0;
             burrowed[i] = still[i] >= BURROW_AFTER && genes[gi + 25] >= BURROW_DIG;
-            double need = ctrlOn && i == ctrlSlot && ids[i] == ctrlId ? (genes[gi + 7] > 0.5 ? CTRL_NEED_MEAT : CTRL_NEED_PLANT) : 1.0;
+            double need = ctrl ? (genes[gi + 7] > 0.5 ? CTRL_NEED_MEAT : CTRL_NEED_PLANT) : 1.0;
             double running = (stats[si + 2] * (burrowed[i] ? 0.67 : 1.0) + cost + TURN_COST * math.abs(turn) * st0) * need;
             energy[i] -= running; drain[i * DR] += running;
             // a harsher world (ramp): a narrower comfort band, and what's outside it costs more
@@ -2093,6 +2150,8 @@ namespace EvolutionReplay.Sim
 
         public void PhaseB(int i)
         {
+            int village = VillageOf(i);
+            if (village >= 0) { VillagerB(i, village); return; }
             int gi = i * NG, si = i * NS, so = i * NSOC;
             if (parB) prs = PrSeed(prSeed, tick, ids[i]);
             if (filtTake[i] > 0.0)
@@ -2123,7 +2182,8 @@ namespace EvolutionReplay.Sim
             bool wants_fly = flying[i];
             double px = pos[i * 3], py = pos[i * 3 + 1], pz = pos[i * 3 + 2];
             // --- eat
-            bool meEat = ctrlOn && i == ctrlSlot && ids[i] == ctrlId;
+            int guest = GuestOf(i);
+            bool host = ctrlOn && i == ctrlSlot && ids[i] == ctrlId, meEat = host || guest >= 0;     // (host: only its use is counted, only it holds things)
             if (!burrowed[i] && (probeSkip & 2) == 0)
             {
                 double reach = stats[si + 4] + 1.0;
@@ -2170,7 +2230,8 @@ namespace EvolutionReplay.Sim
                                 double th_ = bpg[bi * NPG + PG_TH];
                                 double eff = FoodEff(bkind[bi], stats[si + 4], gi, wants_fly, bfh[bi], th_, bhard[bi]);
                                 double effL = BrowseEff(stats[si + 4], gi, wants_fly, bleaf[bi * 3 + 2], th_);
-                                bool allowed = !meEat || (ctrlEatOn && bi == ctrlEatPlant && buid[bi] == ctrlEatUid);
+                                bool allowed = !meEat || (host ? ctrlEatOn && bi == ctrlEatPlant && buid[bi] == ctrlEatUid
+                                                       : Guest(guest, GF_EAT) > 0.0 && bi == (int)Guest(guest, GF_PLANT) && buid[bi] == (long)Guest(guest, GF_PLANTUID));
                                 if (bfallow[bi] == 0 && (eff > 0.0 || effL > 0.0) && allowed)
                                 {
                                     if (Dist3(bpos[bi * 3], bpos[bi * 3 + 1], bpos[bi * 3 + 2], px, py, pz) < reach)
@@ -2200,15 +2261,15 @@ namespace EvolutionReplay.Sim
                                         }
                                         if (take > 0.0) Act(i, ACT_PLANT, 14);
                                         // hoarding: a fed animal carries part of the fruit home (the player: all of it, on purpose); leaves aren't carried
-                                        double share_ = browse ? 0.0 : meEat ? (ctrlStore ? 1.0 : 0.0)
+                                        double share_ = browse ? 0.0 : meEat ? ((host ? ctrlStore : Guest(guest, GF_STORE) > 0.0) ? 1.0 : 0.0)
                                                       : energy[i] >= STORE_FED * stats[si + 3]
-                                                        ? (tribeOf.IsCreated && tribeOf[i] > 0 && tribeMode[tribeOf[i] - 1] == TRIBE_STORE ? math.max(genes[gi + G_HOARD], 0.6) : genes[gi + G_HOARD])
+                                                        ? genes[gi + G_HOARD]
                                                         : 0.0;
                                         double load_ = math.min(math.max(0.0, CARRY_MAX - carry[i]), gain_ * share_);
                                         if (load_ > 0.0) { carry[i] += load_; gain_ -= load_; xstat[10] += load_; }
                                         energy[i] += gain_; intake[i] += gain_;
                                         food_kind[(int)bkind[bi]] += gain_;
-                                        if (meEat && gain_ > 0.0 && !browse)
+                                        if (host && gain_ > 0.0 && !browse)
                                         {   // what its reaching limbs and handling were worth in this mouthful
                                             double front = stats[si + 4] - 0.6 * genes[gi + 0] - 0.5 * genes[gi + 6];
                                             if (front > 0.0 && eff > 0.0)
@@ -2281,7 +2342,7 @@ namespace EvolutionReplay.Sim
                                         }
                                         energy[i] += mg; intake[i] += mg;
                                         meat_eaten[0] += take;
-                                        if (meEat) ctrlUse[CU_MEAT] += mg;
+                                        if (host) ctrlUse[CU_MEAT] += mg;
                                     }
                                 }
                                 q = cgrid_next[qi];
@@ -2296,7 +2357,7 @@ namespace EvolutionReplay.Sim
             }
             if (!burrowed[i] && (probeSkip & 4) == 0) Stores(i, px, py, pz, diet, meEat);
             // --- the player smashes nests: biting beside someone else's clutch breaks an egg every SMASH_EVERY ticks
-            if (ctrlOn && i == ctrlSlot && ids[i] == ctrlId && attA[i] > 0.3 && tick % SMASH_EVERY == 0) Smash(i, wants_fly, diet);
+            if (meEat && attA[i] > 0.3 && tick % SMASH_EVERY == 0) Smash(i, wants_fly, diet);
             // --- attack
             int aa = aaA[i];
             double ad = adA[i];
@@ -2319,8 +2380,10 @@ namespace EvolutionReplay.Sim
             // satiation: a full animal (SATED of what it can store, a meat eater's bigger store included) doesn't attack. Brains
             // alone bit more when full (59-72% of chances against 42-51% hungry): surplus killing, prey crashed, then the hunters.
             // satiation (SimConfig, on) ties hunting to hunger, so hunters press harder when prey is scarce and ease off when not.
-            bool sated = satiation && energy[i] >= SATED * stats[si + 3] * (1.0 + meatStore * Carnivore(gi));
-            double wReach = meEat ? ctrlWeaponReach : 0.0;
+            bool war = aa >= 0 && tribeOf.IsCreated && Hostile(i, aa);
+            if (war) family = parent[aa] == ids[i] || parent[i] == ids[aa];         // however alike they look (its own parent and young are spared)
+            bool sated = !war && satiation && energy[i] >= SATED * stats[si + 3] * (1.0 + meatStore * Carnivore(gi));
+            double wReach = host ? ctrlWeaponReach : 0.0;
             if ((probeSkip & 8) == 0 && attA[i] > 0.3 && !sated && aa >= 0 && !family && ad < stats[si + 4] + stats[si + 21] + 0.5 * genes[aa * NG + 0] + wReach && alive[aa])
             {
                 int ga = aa * NG, sa = aa * NS, soa = aa * NSOC;
@@ -2343,17 +2406,20 @@ namespace EvolutionReplay.Sim
                     Act(i, ACT_BITE, 14);
                     energy[i] -= 0.03;
                     poison[i] += skinBite * SKIN_BITE * math.max(0.0, genes[ga + 33] - SimTables.POISON_FROM);   // the skin's stored toxin only (tolerance alone poisons no one)
-                    double dmg = stats[si + 14] * Young(i) * (meEat ? 1.0 + ctrlWeapon : 1.0) * (campMask != 0 && CampOn(CAMP_WORKSHOP) && (meEat || homeBound[i]) ? TOOL_HIT : 1.0) - 0.5 * (stats[sa + 5] - 0.6 * genes[ga + 15] * (stats[si + 15] + stats[si + 30]));
+                    double dmg = stats[si + 14] * Young(i) * (host ? 1.0 + ctrlWeapon : 1.0) * (campMask != 0 && CampOn(CAMP_WORKSHOP) && (meEat || homeBound[i]) ? TOOL_HIT : 1.0) - 0.5 * (stats[sa + 5] - 0.6 * genes[ga + 15] * (stats[si + 15] + stats[si + 30]));
+                    if (war && !meEat) dmg = math.max(WAR_MIN, dmg * WAR_BITE);
+                    else if (!meEat && VillageOf(aa) >= 0) dmg *= WildBite(aa);
                     energy[i] -= stats[sa + 12] * math.max(0.0, 1.0 - 0.3 * genes[gi + 15]);
                     dmg *= 1.0 + PACK_BONUS * math.min(3L, soc[soa + SOC_BITTEN]);
                     soc[soa + SOC_BITTEN] += 1;
-                    if (meEat && soc[soa + SOC_BITTEN] >= 2) ctrlUse[CU_PACK] += 1.0;
+                    if (host && soc[soa + SOC_BITTEN] >= 2) ctrlUse[CU_PACK] += 1.0;
                     if (dmg > 0)
                     {
                         double hit = math.min(energy[aa], dmg * 6.0 * stats[sa + 22]);
                         energy[aa] -= hit;
                         held[aa] = math.max(held[aa], stats[si + 31]);        // a gripping biter hangs on: it slows next tick
-                        if (meEat) { ctrlUse[CU_HIT] += hit; ctrlUse[CU_HOLD] += hit * stats[si + 31]; }
+                        if (meEat) { int av = VillageOf(aa); if (av >= 0 && av < NTRIBE) tribeHome[VT_AT + av * VW + V_ANGRY] = tick + V_ANGER; }      // its people turn on you
+                        if (host) { ctrlUse[CU_HIT] += hit; ctrlUse[CU_HOLD] += hit * stats[si + 31]; }
                         if (learnOn && learnFear && energy[aa] > 0)
                         {   // it survived the bite: learn the biter's colour (pain)
                             ColourLesson(aa, genes[gi + 12], genes[gi + 13], genes[gi + 14], math.min(1.0, hit / PAIN_FULL), CUE_ANIMAL);
@@ -2372,6 +2438,7 @@ namespace EvolutionReplay.Sim
                         if (energy[aa] <= 0)
                         {
                             alive[aa] = false; kills[i] += 1; dead_tick[aa] = tick;
+                            if (war) tribeStolen[WAR_DEAD_AT + SideOf(aa) - 1] += 1.0;
                             if (gut[aa * 3] >= 0) DropSeed(pos[aa * 3], pos[aa * 3 + 1], pos[aa * 3 + 2], aa);
                             DropCarcass(pos[aa * 3], pos[aa * 3 + 1], pos[aa * 3 + 2], CARCASS_MEAT * stats[sa + 0] * Grown(aa));
                             Ev(EV_KILLED, aa, i);
@@ -2386,6 +2453,11 @@ namespace EvolutionReplay.Sim
             }
             energy[i] = math.min(energy[i], stats[si + 3] * (1.0 + meatStore * Carnivore(gi)));
             age[i] += 1;
+            if (kinStress > 0.0 && (tick + ids[i]) % KIN_EVERY == 0 && age[i] > 100 && KinCapped(i))
+            {   // too many of its kind here: each costs it (looked at every KIN_EVERY ticks, charged for all of them)
+                double over = math.min(KIN_OVER_MAX, KinNear(i) / kinCap - 1.0);
+                if (over > 0.0) { double c_ = kinStress * over * stats[si + 2] * KIN_EVERY; energy[i] -= c_; drain[i * DR] += c_; }
+            }
             // --- die
             if (energy[i] <= 0 || age[i] > MAX_AGE)
             {
@@ -2404,8 +2476,8 @@ namespace EvolutionReplay.Sim
                 return;
             }
             if (nestOf[i] >= 0) return;                  // one clutch at a time: a nesting parent waits for it to hatch or fail
-            bool me = ctrlOn && i == ctrlSlot && ids[i] == ctrlId;
-            if (me && ctrlBreedManual && !ctrlBreedNow) return;      // the player breeds by hand
+            bool me = meEat;
+            if (host ? ctrlBreedManual && !ctrlBreedNow : me && Guest(guest, GF_MANUAL) > 0.0 && Guest(guest, GF_BREED) <= 0.0) return;      // the player breeds by hand
             double child_cost = 12.0 * stats[si + 0];
             double gate = math.max(0.7 * stats[si + 3], 2.5 * child_cost);
             if (meatBreed > 0.0)
@@ -2415,11 +2487,17 @@ namespace EvolutionReplay.Sim
             }
             if (energy[i] > gate && age[i] > 100)
             {
+                if (kinStress <= 0.0 && KinCapped(i) && KinNear(i) > kinCap) return;     // its patch is full of its kind
                 int mate = -1;                                       // the player chose a partner (it agreed: EvoPossession)
-                if (me && ctrlBreedNow && ctrlMateOn)
+                if (host && ctrlBreedNow && ctrlMateOn)
                 {
                     int ms = ctrlMateSlot;
                     if (ms >= 0 && ms < MAXN && ms != i && alive[ms] && ids[ms] == ctrlMateId) mate = ms;
+                }
+                else if (guest >= 0 && Guest(guest, GF_BREED) > 0.0)
+                {
+                    int ms = (int)Guest(guest, GF_MATE);
+                    if (ms >= 0 && ms < MAXN && ms != i && alive[ms] && ids[ms] == (long)Guest(guest, GF_MATEID)) mate = ms;
                 }
                 if (mating && !me && mate < 0)
                 {
@@ -2433,8 +2511,6 @@ namespace EvolutionReplay.Sim
                     double pe = math.saturate((genes[gi + G_NEST] - 0.4) / 0.2);
                     // bound to the player's home: lay there (wait until back within reach of it), so nests gather into a colony
                     if (pe > 0.0 && homeOn && homeBound[i] && !me && HomeDist(i, px, py, pz) > HOME_NEST) return;
-                    if (pe > 0.0 && !me && tribeOf.IsCreated && tribeOf[i] > 0 && tribeMode[tribeOf[i] - 1] != TRIBE_NONE
-                        && Dist3(px, py, pz, tribeHome[(tribeOf[i] - 1) * 3], tribeHome[(tribeOf[i] - 1) * 3 + 1], tribeHome[(tribeOf[i] - 1) * 3 + 2]) > HOME_NEST) return;
                     if (pe > 0.0 && Rnd() < pe) { if (parB) Op(OP_LAY, i, mate); else TryLay(i, mate); return; }
                 }
                 else if (Rnd() < genes[gi + G_NEST] * nestScale && TryLay(i, mate)) return;
@@ -2747,7 +2823,7 @@ namespace EvolutionReplay.Sim
             if (best < 0) return;
             if (Guarded(best, i)) { energy[i] -= 0.05; return; }
             neggs[best] -= 1;
-            ctrlUse[CU_DIG] += 1.0;                            // only the player smashes
+            if (GuestOf(i) < 0) ctrlUse[CU_DIG] += 1.0;        // only players smash (a guest's isn't the host's use)
             double food = EGG_MEAT * negg[best] * diet;        // a plant eater only tramples it
             energy[i] += food; intake[i] += food;
             Act(i, ACT_BITE, 14);
@@ -2892,6 +2968,9 @@ namespace EvolutionReplay.Sim
                 if (storeFood[s] > 0.0)
                 {
                     bool kept = larderOn && Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], larderX, larderY, larderZ) < LARDER_R;
+                    if (!kept && tribeOf.IsCreated)                                          // a neighbour tribe's stores are kept as in a larder too
+                        for (int t = 0; t < NTRIBE && !kept; t++)
+                            kept = tribeHome[VT_AT + t * VW + V_ON] != 0.0 && Dist3(storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2], tribeHome[VT_AT + t * VW + V_LARDER], tribeHome[VT_AT + t * VW + V_LARDER + 1], tribeHome[VT_AT + t * VW + V_LARDER + 2]) < LARDER_R;
                     if (campMask != 0 && !kept && storeMeat[s] != 0) kept = true;           // dried meat, fish in the trap: kept as in a larder
                     if (campMask != 0 && CampOn(CAMP_GRANARY) && CampDist(CAMP_GRANARY, storePos[s * 3], storePos[s * 3 + 1], storePos[s * 3 + 2]) < LARDER_R)
                         storeFood[s] *= storeKeepGranary;

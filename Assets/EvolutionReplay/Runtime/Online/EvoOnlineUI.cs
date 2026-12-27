@@ -13,7 +13,7 @@ namespace EvolutionReplay.Online
     /// the marketplace) and how many to spawn. Each is a GUI.ModalWindow: nothing behind it takes a click while it's up,
     /// and Open tells the director to keep game keys and the camera out of it too. Esc closes (or goes back), Enter
     /// submits, Tab moves between fields. Scaled up with the screen past 1080 lines.</summary>
-    public sealed class EvoOnlineUI
+    public sealed partial class EvoOnlineUI
     {
         public readonly CreatureLibrary lib = new CreatureLibrary();
         public readonly CreaturePortraits portraits = new CreaturePortraits();
@@ -21,7 +21,7 @@ namespace EvolutionReplay.Online
         /// <summary>Once a frame from Update (outside OnGUI: the pictures are drawn into textures).</summary>
         public void Tick() => portraits.Tick();
         public void Dispose() => portraits.Dispose();
-        enum Mode { None, Account, Save, Library, Spawn }
+        enum Mode { None, Account, Save, Library, Spawn, Together, Worlds }
         Mode mode, accountBack;
         public bool Open => mode != Mode.None;
 
@@ -121,6 +121,8 @@ namespace EvolutionReplay.Online
                     Mode.Account => new Vector2(450f, GalapagosAuth.SignedIn ? 388f : confirmSent ? 420f : signUp ? 452f : 392f),
                     Mode.Save => new Vector2(480f, 452f),
                     Mode.Spawn => new Vector2(430f, 250f),
+                    Mode.Together => new Vector2(430f, 400f),
+                    Mode.Worlds => new Vector2(620f, Mathf.Min(560f, H - 48f)),
                     _ => new Vector2(Mathf.Min(980f, W - 48f), Mathf.Min(720f, H - 48f)),
                 };
                 win = new Rect(Mathf.Round((W - size.x) / 2), Mathf.Round((H - size.y) / 2), size.x, size.y);
@@ -142,6 +144,8 @@ namespace EvolutionReplay.Online
                 case Mode.Save: SaveWin(r); break;
                 case Mode.Library: LibraryWin(r); break;
                 case Mode.Spawn: SpawnWin(r); break;
+                case Mode.Together: TogetherWin(r); break;
+                case Mode.Worlds: WorldsWin(r); break;
             }
             submit = false;
             if (pendingFocus != null && Event.current.type == EventType.Repaint) { GUI.FocusControl(pendingFocus); pendingFocus = null; }
@@ -161,7 +165,8 @@ namespace EvolutionReplay.Online
                 e.Use();
                 if (e.keyCode != KeyCode.Tab) return;
                 string[] order = mode == Mode.Account ? (GalapagosAuth.SignedIn ? new[] { "profName" } : confirmSent ? new[] { "code" } : signUp ? new[] { "email", "pw", "pw2" } : new[] { "email", "pw" })
-                               : mode == Mode.Save ? new[] { "saveName", "saveDesc" } : new[] { "search" };
+                               : mode == Mode.Together ? new[] { "netName", "netCode" }
+                               : mode == Mode.Worlds ? new[] { "worldName" } : mode == Mode.Save ? new[] { "saveName", "saveDesc" } : new[] { "search" };
                 int i = Array.IndexOf(order, f);
                 bool back = e.shift;
                 pendingFocus = order[((i < 0 ? -1 : i) + (back ? order.Length - 1 : 1) + order.Length) % order.Length];

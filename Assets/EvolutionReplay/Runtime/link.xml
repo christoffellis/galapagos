@@ -1,0 +1,13 @@
+<!-- Saved worlds (Sim/SaveCodec.cs) find the game's fields by name: managed code stripping mustn't take them, nor the parts of
+     the collections reached only by reflection. -->
+<linker>
+  <assembly fullname="EvolutionReplay" preserve="all" />
+  <assembly fullname="mscorlib">
+    <type fullname="System.Random" preserve="all" />
+    <type fullname="System.Collections.Generic.List`1" preserve="all" />
+    <type fullname="System.Collections.Generic.Dictionary`2" preserve="all" />
+    <type fullname="System.ValueTuple*" preserve="all" />
+    <type fullname="System.Nullable`1" preserve="all" />
+  </assembly>
+  <assembly fullname="System.Core"><type fullname="System.Collections.Generic.HashSet`1" preserve="all" /></assembly>
+</linker>

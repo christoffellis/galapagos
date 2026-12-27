@@ -200,6 +200,9 @@ namespace EvolutionReplay.Sim
             standVersion++;
         }
 
+        /// <summary>A guest's mirror (SimRun.Mirror): the level the host's water has here.</summary>
+        public void MirrorLevel(int c, float v) { EnsureStand(); SetStand(c, v, float.IsNaN(v) ? BODY_DRY : BODY_SEA); }
+
         /// <summary>The cells whose standing water changed since the last call (the viewer's water follows them).</summary>
         public void TakeStandChanges(List<int> into)
         {

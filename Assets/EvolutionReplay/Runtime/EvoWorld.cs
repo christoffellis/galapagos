@@ -415,7 +415,7 @@ namespace EvolutionReplay
 
         public Vector3 At(in Spot s, float h) => s.origin + s.q * new Vector3(0, s.baseR + h, 0);
 
-        public Spot SpotAt(in AnimalState a, Vector3 camTarget) => Planet ? SpotAt(a.p) : SpotFlat(a.x, a.y, camTarget);
+        public Spot SpotAt(in AnimalState a, Vector3 camTarget) => Planet ? nests != null ? nests.OnDeck(a.id, SpotAt(a.p)) : SpotAt(a.p) : SpotFlat(a.x, a.y, camTarget);
 
         public Spot SpotFlat(float x, float y, Vector3 camTarget)
         {
@@ -1011,7 +1011,7 @@ namespace EvolutionReplay
             public readonly List<int> t = new List<int>();
             public float glow;                       // vertex alpha for what is added next: glow (night-only on plants)
             // surface detail for what is added next where a part does not say (TEXCOORD1: kind, grain direction)
-            public const byte SurfaceBark = 1, SurfaceWood = 2, SurfaceRock = 3, SurfaceLitter = 4, SurfaceMoss = 5, SurfaceStraw = 6, SurfaceEarth = 7, SurfaceDaub = 8, SurfaceThatch = 9, SurfaceLeafThatch = 10;
+            public const byte SurfaceBark = 1, SurfaceWood = 2, SurfaceRock = 3, SurfaceLitter = 4, SurfaceMoss = 5, SurfaceStraw = 6, SurfaceEarth = 7, SurfaceDaub = 8, SurfaceThatch = 9, SurfaceLeafThatch = 10, SurfacePalm = 11, SurfaceWicker = 12, SurfacePole = 13, SurfaceHide = 14;
             public byte surface;
             public List<Vector4> uv1;
             void PadUV1(int to) { uv1 ??= Take(ref spareUv1); while (uv1.Count < to) uv1.Add(Vector4.zero); }
@@ -1186,7 +1186,8 @@ namespace EvolutionReplay
             /// shades as one soft ball (lime in the sun, deep and cool away from it) with a feathery outline. The cards are
             /// brighter than the piece's colour (bright) and lighter toward its top. sizeK: a card's half-width as a share
             /// of the piece's mean radius.</summary>
-            public void AddLeafCards(Matrix4x4 m, Color col, System.Random rng, int cards, float sizeK = 0.42f, float bright = 1.4f, bool cone = false)
+            public void AddLeafCards(Matrix4x4 m, Color col, System.Random rng, int cards, float sizeK = 0.42f, float bright = 1.4f, bool cone = false,
+                                     float kind = 0f, Color accent = default, float accentShare = 0f, float accentKind = 0f)
             {
                 PadUV();
                 var nm = m.inverse.transpose;
@@ -1212,14 +1213,50 @@ namespace EvolutionReplay
                     }
                     float size = sizeK * avgR * (0.8f + 0.4f * R()), rnd = R();
                     float lift = 0.78f + 0.36f * (Vector3.Dot(N, up) * 0.5f + 0.5f), val = (0.9f + 0.2f * R()) * (0.85f + 0.15f * depth);
-                    var cc = col * (bright * lift * val); cc.a = glow;     // alpha is glow (as on every other prim): not the colour's
+                    // (some of the upper cards are flowers: the accent colour and their own cut)
+                    bool flower = accentShare > 0f && u.y > 0.15f && R() < accentShare;
+                    var cc = (flower ? accent : col) * (bright * lift * val); cc.a = glow;     // alpha is glow (as on every other prim): not the colour's
                     int i0 = v.Count;
                     for (int k = 0; k < 4; k++)
                     {
                         v.Add(P); n.Add(N); c.Add(cc);
-                        uv.Add(new Vector4(k < 2 ? -1f : 1f, k == 1 || k == 2 ? 1f : -1f, size, rnd));
+                        uv.Add(new Vector4(k < 2 ? -1f : 1f, k == 1 || k == 2 ? 1f : -1f, size, rnd + (flower ? accentKind : kind)));
                     }
                     t.Add(i0); t.Add(i0 + 1); t.Add(i0 + 2); t.Add(i0); t.Add(i0 + 2); t.Add(i0 + 3);
+                }
+            }
+
+            /// <summary>Willow withies hung from a crown ellipsoid (m): long thin cards that EvoVertexLit drops straight down
+            /// from their point and draws as a stem with narrow leaves (uv w = 4 + random). weep 0..1: how long. None
+            /// reaches the ground (the plant's base, y 0).</summary>
+            public void AddStrands(Matrix4x4 m, Color col, System.Random rng, int count, float bright, float weep)
+            {
+                PadUV();
+                var nm = m.inverse.transpose;
+                float wide = (((Vector3)m.GetColumn(0)).magnitude + ((Vector3)m.GetColumn(2)).magnitude) / 2f;
+                float R() => (float)rng.NextDouble();
+                for (int q = 0; q < count; q++)
+                {
+                    // from the crown's sides and shoulders (a golden spiral)
+                    float y = 1f - 1.45f * (q + 0.5f) / count, rr = Mathf.Sqrt(Mathf.Max(0f, 1f - y * y)), a = q * 2.39996f;
+                    var u = new Vector3(Mathf.Cos(a) * rr, y, Mathf.Sin(a) * rr);
+                    var P = m.MultiplyPoint3x4(u * (0.8f + 0.25f * R()));
+                    var N = nm.MultiplyVector(new Vector3(u.x, 0.25f + 0.5f * Mathf.Max(0f, u.y), u.z)).normalized;
+                    float len = Mathf.Min(wide * (0.8f + 0.9f * R()) * (0.5f + 0.7f * weep), P.y - 0.2f);
+                    if (len < 0.3f) continue;
+                    var cc = col * (bright * (0.86f + 0.3f * R())); cc.a = glow;
+                    float size = Mathf.Min(len / 14f, wide * 0.09f), rnd = 4f + R() * 0.99f;
+                    float tall = len / (14f * size);                  // its length in the shader's 14 half-widths
+                    int i0 = v.Count;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        v.Add(P); n.Add(N); c.Add(cc);
+                        uv.Add(new Vector4(k < 2 ? -1f : 1f, (k == 1 || k == 2 ? 1f : 0f) * tall, size, rnd));
+                    }
+                    t.Add(i0); t.Add(i0 + 2); t.Add(i0 + 1); t.Add(i0); t.Add(i0 + 3); t.Add(i0 + 2);   // (hung downward: wound the other way)
+                    // the shader moves the corners, so a point at the strand's end keeps the mesh bounds round it
+                    v.Add(P - Vector3.up * len); n.Add(N); c.Add(cc); uv.Add(Vector4.zero);
+                    t.Add(i0 + 4); t.Add(i0 + 4); t.Add(i0 + 4);
                 }
             }
 

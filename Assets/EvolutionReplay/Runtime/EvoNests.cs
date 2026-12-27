@@ -12,7 +12,7 @@ namespace EvolutionReplay
     ///   tree nest: a twig cup up in the crown of the tree it was built in.
     /// Eggs take a pale version of the parent's colour (snapped to the palette). A hatched nest lies empty a while
     /// before it goes; a raided or lost one sooner.
-    /// Also the player's home (live play), from Resources/EvoModels/EvoHome.glb (object-gen models/evo/home.py), growing
+    /// Also the player's home (live play), built from its people's own materials (CampCulture, CampGear), growing
     /// with its stage: a camp is a trampled bed ringed by a few stones; a nesting ground widens the ring; a colony adds a
     /// cairn; a settlement adds standing stones round the ring and a bigger cairn.</summary>
     public sealed partial class EvoNests
@@ -25,8 +25,20 @@ namespace EvolutionReplay
         sealed class Lod
         {
             public Mesh near, far;
-            public Mesh Pick(bool close) => close ? near : far;
+            /// <summary>Made here from a people's own materials (CampGear, CampHut) when first drawn: (far) to its mesh.</summary>
+            public System.Func<bool, Mesh> make;
+            public bool Has => near != null || make != null;
+            public Mesh Pick(bool close)
+            {
+                if (make == null) return close ? near : far;
+                if (!close) return far != null ? far : far = make(true);
+                if (near == null && budget > 0) { budget--; near = make(false); }        // (a detailed one or two a frame: no hitch as you walk up)
+                return near != null ? near : far != null ? far : far = make(true);
+            }
+            public static int budget;
         }
+        /// <summary>Detailed camp meshes made in one frame at most (stills: all at once).</summary>
+        public static int nearPerFrame = 2;
         readonly Lod den, mound, spawn, cup;
         /// <summary>Within this of the camera, nests, eggs, homes and colonies use their detailed meshes.</summary>
         public float closeDist = 30f;
@@ -73,7 +85,7 @@ namespace EvolutionReplay
         public List<EvoColonies.Colony> colonies;
         /// <summary>Neighbouring tribes' camps (EvoTribes, set by the director): drawn like a colony of their size.</summary>
         public List<(Vector3 p, int stage)> tribeSites;
-        readonly Lod homeBed, homeStone, homeStanding, homeCairn;
+        Lod homeBed => G("Home_Bed"); Lod homeStone => G("Home_Stone"); Lod homeStanding => G("Home_Standing"); Lod homeCairn => G("Home_Cairn");
 
         public EvoNests(ReplayData data, EvoWorld world, Material mat, EvoParts parts)
         {
@@ -82,10 +94,9 @@ namespace EvolutionReplay
             rp = new RenderParams(mat) { shadowCastingMode = ShadowCastingMode.On, receiveShadows = true,
                                          worldBounds = new Bounds(Vector3.zero, Vector3.one * 1e5f) };
             den = Pair("Nest_Den", EvoParts.Own); mound = Pair("Nest_Mound", EvoParts.Own);
+            if (mound.Has) { var plain = CampCulture.Of(new CampPlace { seed = 3, wood = 0.5f, warmth = 0.5f, dry = 0.4f, diet = new Vector3(1, 0, 0), leaf = new Color(0.40f, 0.47f, 0.25f), body = Color.grey, bodySize = 1f }); mound = new Lod { make = f => CampGear.Build("Nest_Mound", plain, f, campSx) }; }
             spawn = Pair("Nest_Spawn", EvoParts.Own); cup = Pair("Nest_Cup", EvoParts.Own);
-            homeBed = Pair("Home_Bed", EvoParts.Own); homeStanding = Pair("Home_Standing", EvoParts.Own);
-            homeCairn = Pair("Home_Cairn", EvoParts.Own); homeStone = Pair("Home_Stone", EvoParts.Own);
-            if (homeStone.near == null) homeStone = Pair("Stone_Medium", EvoParts.Own);    // older model files
+            EvoCampTex.Load();
             string[] lit = { "Twigs_A", "Bedding", "Twigs_B", "Down" };                     // the ground cover's (EvoGroundObjects.glb)
             for (int i = 0; i < lit.Length; i++) litter[i] = Pair(lit[i], EvoParts.Own);
         }
@@ -104,9 +115,13 @@ namespace EvolutionReplay
             var p = centre + east * x + north * z;
             var up = p.normalized;
             var at = up * (world.BaseR + world.HeightP(p) + rise);
+            yaw += siteTurn;
             float lean = part == homeStanding ? 0.5f : 1f;           // a standing stone leans only half as much as the slope
-            Add(part.Pick(close), Matrix4x4.TRS(at, world.Tilt(at, 35f, lean) * EvoPlanet.FrameRotation(at) * Quaternion.Euler(0, yaw, 0), Vector3.one * scale));
+            var pm = part.Pick(close); var px = Matrix4x4.TRS(at, world.Tilt(at, 35f, lean) * EvoPlanet.FrameRotation(at) * Quaternion.Euler(0, yaw, 0), Vector3.one * scale);
+            Add(pm, px); if (close) Contact(pm, px, 1f);
         }
+
+        float siteTurn;                                        // the site being drawn is turned by this (degrees)
 
         void DrawHome(Vector3 camPos)
         {
@@ -128,34 +143,43 @@ namespace EvolutionReplay
                 stageWas = homeStage;
                 float bt = homeBuildT >= 0f ? homeBuildT : 1e3f, su = Time.realtimeSinceStartup - stageAt;
                 if (bt < su) { su = 1e3f; stageAt = -100f; }               // made anew since: the building covers it
-                DrawSite(homeP, homeStage, camPos, bt, su, stageFrom);
+                Use(nestCult ?? culture); DrawSite(homeP, homeStage, camPos, bt, su, stageFrom, homeFace); Use(culture);
             }
             else stageWas = -1;
+            Use(hearthCult ?? culture);
             if (hearthGatherT >= 0f) DrawHearth(hearthGatherP, hearthGatherT * 0.55f, camPos);           // going up as you hold Q
             else if (hearthOn) DrawHearth(hearthP, hearthBuildT >= 0f ? hearthBuildT + EvoPossession.HomeHoldSecs * 0.55f : 1e3f, camPos);
+            Use(larderCult ?? culture);
             if (larderGatherT >= 0f) DrawLarder(larderGatherP, larderGatherT * 0.55f, camPos, 0f);
             else if (larderOn) DrawLarder(larderP, larderBuildT >= 0f ? larderBuildT + EvoPossession.HomeHoldSecs * 0.55f : 1e3f, camPos, larderFill);
+            Use(culture);
             DrawCamp(camPos);
             if (tribeCamps != null)
-                foreach (var t in tribeCamps) DrawTribeCamp(t, camPos);
+                foreach (var t in tribeCamps) { Use(t.culture ?? culture); DrawTribeCamp(t, camPos); }
             else if (tribeSites != null)
                 foreach (var (p, st) in tribeSites) DrawSite(p, st, camPos);
             if (colonies != null)
                 foreach (var c in colonies)
                     if (!homeOn || (c.p - homeP).sqrMagnitude > 15f * 15f)     // your own kind nesting at your home: draw it once
-                        DrawSite(c.p, c.stage, camPos);
+                    {
+                        if ((c.p - camPos).sqrMagnitude > homeMaxDist * homeMaxDist) continue;
+                        Use(colonyCulture?.Invoke(c) ?? culture); DrawSite(c.p, c.stage, camPos);
+                    }
+            Use(culture);
         }
 
         /// <summary>A home or a colony: a trampled bed ringed by stones, wider and fuller each stage, a cairn from a colony
         /// on, standing stones round a settlement.</summary>
         /// <summary>`bt`: seconds since the site was made (large: long built); `su`: seconds since it went up from stage
         /// `from` (large: it didn't lately).</summary>
-        void DrawSite(Vector3 centre, int stage, Vector3 camPos, float bt = 1e3f, float su = 1e3f, int from = 0)
+        void DrawSite(Vector3 centre, int stage, Vector3 camPos, float bt = 1e3f, float su = 1e3f, int from = 0, Vector3 face = default)
         {
             float d2 = (centre - camPos).sqrMagnitude;
-            if (homeBed.near == null || d2 > homeMaxDist * homeMaxDist) return;
+            if (d2 > homeMaxDist * homeMaxDist) return;
             bool close = d2 < (closeDist + 8f) * (closeDist + 8f);     // the whole site at once (it's up to ~6 m across)
-            EvoPlanet.Frame(centre, out var east, out var north, out _);
+            EvoPlanet.Frame(centre, out var east, out var north, out var upC);
+            siteTurn = face != Vector3.zero ? Vector3.SignedAngle(east, Vector3.ProjectOnPlane(face, upC), upC) : 0f;
+            if (siteTurn != 0f) { var tq = Quaternion.AngleAxis(siteTurn, upC); east = tq * east; north = tq * north; }
             int st = Mathf.Clamp(stage, 0, 3);
             bool up = su < 10f; int st0 = up ? Mathf.Clamp(from, 0, st) : st;
             float grow = up ? Ease(su / 1.2f) : 1f;                    // a stage up: the bed and the ring widen to the new size
@@ -187,21 +211,20 @@ namespace EvolutionReplay
                     float rise = 0f, k = st0 < 3 ? Drop(su, 1.2f + q * 0.35f, out rise) : 1f;
                     AddSitePart(homeStanding, close, centre, east, north, Mathf.Cos(a) * (ringR + 0.9f), Mathf.Sin(a) * (ringR + 0.9f), q * 90f + 15f, 1.2f * k, rise);
                 }
+            siteTurn = 0f;
         }
 
-        // ------------------------------------------------------------ the hearth (EvoHearth.glb, object-gen models/evo/hearth.py)
+        // ------------------------------------------------------------ the hearth (CampGear)
         /// <summary>The hearth's stage (0 kept fire, 1 stone ring, 2 cooking hearth), its people's diet mix (plant eaters,
         /// hunters, scavengers) and how many live at the home: set by the director each frame.</summary>
         public int hearthStage; public Vector3 hearthDiet = new Vector3(1, 0, 0); public int hearthPop = 6;
-        readonly Dictionary<string, Lod> hearthParts = new Dictionary<string, Lod>();
         readonly List<(string part, float x, float y, float yaw, float scale)> hearthItems = new List<(string, float, float, float, float)>();
         readonly HashSet<string> hearthHad = new HashSet<string>();
         int hearthStageWas = -1; float hearthStageAt = -100f;
 
         Lod HearthPart(string name)
         {
-            if (!hearthParts.TryGetValue(name, out var l)) hearthParts[name] = l = Pair(name, EvoParts.Own);
-            return l;
+            return G(name);
         }
 
         static float DietFeature(float wi)
@@ -210,6 +233,7 @@ namespace EvolutionReplay
             return t * t * (3 - 2 * t) * (0.7f + 0.3f * wi);
         }
 
+        const float HearthSize = 1.25f;
         static readonly int[] SeatAngles = { 90, 270, 147, 213 };     // the hut side (180) left open: the path to its door
 
         /// <summary>hearth.py layout(): (part, x, y, yaw deg, scale) in the model's frame (metres; the hut at -X, the
@@ -220,9 +244,10 @@ namespace EvolutionReplay
             float sum = Mathf.Max(1e-4f, Mathf.Max(0, diet.x) + Mathf.Max(0, diet.y) + Mathf.Max(0, diet.z));
             float fh = DietFeature(Mathf.Max(0, diet.x) / sum), fc = DietFeature(Mathf.Max(0, diet.y) / sum), fb = DietFeature(Mathf.Max(0, diet.z) / sum);
             float wood = 0.7f + 0.6f * Mathf.Clamp01(pop / 20f);
+            if (stage >= 1) o.Add(("Hearth_Litter", 0, 0, 0, 1f));
             if (stage <= 0)
             {
-                o.Add(("Hearth_Ash", 0, 0, 0, 0.7f)); o.Add(("Hearth_Teepee", 0, 0, 0, 1f)); o.Add(("Hearth_Kindling", 0, 0, 0, 1f));
+                o.Add(("Hearth_Ash", 0, 0, 0, 0.9f)); o.Add(("Hearth_Ring", 0, 0, 0, 0.88f)); o.Add(("Hearth_Teepee", 0, 0, 0, 1.15f)); o.Add(("Hearth_Kindling", -0.2f, 0, 0, 1f));
                 return;
             }
             o.Add(("Hearth_Ash", 0, 0, 0, stage == 1 ? 1f : 1.1f)); o.Add(("Hearth_Ring", 0, 0, 0, 1f)); o.Add(("Hearth_Star", 0, 0, 0, 1f));
@@ -254,7 +279,7 @@ namespace EvolutionReplay
             var up = centre.normalized;
             // the model's -X (the hut side) faces the home; its +X the wind (in the game's frame the model's X runs
             // the other way: x_game = -x_model, z_game = -y_model)
-            var toHome = homeP - centre; toHome -= up * Vector3.Dot(toHome, up);
+            var toHome = hearthFace != Vector3.zero ? -hearthFace : homeP - centre; toHome -= up * Vector3.Dot(toHome, up);
             EvoPlanet.Frame(centre, out var east, out _, out _);
             var ex = toHome.sqrMagnitude > 1e-4f ? toHome.normalized : east;    // game +x: toward the home
             var ez = Vector3.Cross(ex, up);
@@ -269,41 +294,25 @@ namespace EvolutionReplay
             foreach (var (part, x, y, yaw, scale) in hearthItems)
             {
                 var lod = HearthPart(part);
-                if (lod.near == null) { q++; continue; }
+                if (!lod.Has) { q++; continue; }
                 float k = Drop(bt, 0.15f + q * 0.12f, out float rise);
                 if (su < 10f && !hearthHad.Contains(part)) { k = Mathf.Min(k, Drop(su, 0.3f + newQ * 0.2f, out float r2)); rise = Mathf.Max(rise, r2); newQ++; }
                 q++;
                 if (k <= 0.001f) continue;
-                var p = centre + ex * (-x) + ez * (-y);
+                var p = centre + ex * (-x * HearthSize) + ez * (-y * HearthSize);
                 var pu = p.normalized;
                 var at = pu * (world.BaseR + world.HeightP(p) + rise);
                 var rot = world.Tilt(at, 35f, 1f) * frame * Quaternion.Euler(0, -yaw, 0);
-                Add(lod.Pick(close), Matrix4x4.TRS(at, rot, Vector3.one * scale * k));
+                var hm = lod.Pick(close); var hx = Matrix4x4.TRS(at, rot, Vector3.one * scale * k * HearthSize);
+                Add(hm, hx); if (close && Grounded(part)) Contact(hm, hx, k);
             }
         }
 
-        // ------------------------------------------------------------ the larder (from the home's and nests' parts)
-        /// <summary>The larder at `centre`, `bt` seconds into its making: a dug pit (the home's bed, small) that opens as
-        /// it's dug, a tight ring of small stones dropping in round it, and over the food a heap of leaf litter (the mound
-        /// nest's) that grows with how full the stores are (`fill` 0..1).</summary>
+        // ------------------------------------------------------------ the larder
+        /// <summary>The larder at `centre`, `bt` seconds into its making, its heap of food growing with its stores (`fill` 0..1).</summary>
         void DrawLarder(Vector3 centre, float bt, Vector3 camPos, float fill)
         {
-            LoadCamp();
-            if (CampReady) { DrawCampLarder(centre, bt, camPos, fill); return; }      // EvoCamp.glb's pit, lid and heap
-            float d2 = (centre - camPos).sqrMagnitude;
-            if (homeBed.near == null || d2 > homeMaxDist * homeMaxDist) return;
-            bool close = d2 < (closeDist + 8f) * (closeDist + 8f);
-            EvoPlanet.Frame(centre, out var east, out var north, out _);
-            AddSitePart(homeBed, close, centre, east, north, 0f, 0f, 65f, 0.6f * Ease(bt / 1.3f));
-            const int Stones = 8;
-            for (int q = 0; q < Stones; q++)
-            {
-                float a = (q + 0.15f * Mathf.Sin(q * 2.9f)) / Stones * Mathf.PI * 2f, r = 1.05f * (0.95f + 0.1f * Mathf.Sin(q * 1.3f));
-                float k = Drop(bt, 0.35f + q * 0.14f, out float rise);
-                AddSitePart(homeStone, close, centre, east, north, Mathf.Cos(a) * r, Mathf.Sin(a) * r, q * 53f, 0.45f * (0.9f + 0.2f * Mathf.Sin(q * 2.2f)) * k, rise);
-            }
-            if (fill > 0.01f && mound.near != null)
-                AddSitePart(mound, close, centre, east, north, 0f, 0f, 30f, Mathf.Lerp(0.7f, 1.5f, Mathf.Clamp01(fill)));
+            DrawCampLarder(centre, bt, camPos, fill);
         }
 
         const float BedGathered = 0.45f;                       // how far the bed is formed when the gathering's done
@@ -313,7 +322,7 @@ namespace EvolutionReplay
         /// a low tumbling hop.</summary>
         void Gather(Vector3 centre, float t, float fade, Vector3 camPos)
         {
-            if (fade <= 0.001f || homeBed.near == null) return;
+            if (fade <= 0.001f) return;
             float d2 = (centre - camPos).sqrMagnitude;
             if (d2 > maxDist * maxDist) return;
             bool close = d2 < (closeDist + 8f) * (closeDist + 8f);
@@ -398,11 +407,13 @@ namespace EvolutionReplay
         /// <summary>What an animal carries home in its jaws (meat: a haunch; else fruit in a leaf), drawn at once (EvoCreatures).</summary>
         public void DrawCarry(bool meat, bool close, in Matrix4x4 w)
         {
-            LoadCamp();
             var l = meat ? campCarryMeat : campCarryFruit;
             var m = l?.Pick(close);
             if (m != null) Graphics.RenderMesh(rp, m, 0, w);
         }
+
+        /// <summary>The hearth's pieces that stand on the ground and shade it (not the ash, the litter or what hangs over the fire).</summary>
+        static bool Grounded(string part) => part == "Hearth_Ring" || part == "Hearth_Woodpile" || part == "Hearth_Quern" || part == "Hearth_Oven" || part == "Hearth_Seat";
 
         void Add(Mesh m, in Matrix4x4 x)
         {
@@ -430,9 +441,10 @@ namespace EvolutionReplay
 
         public void Draw(float tick, Vector3 camPos)
         {
+            softN = 0;
             foreach (var l in batch.Values) l.Clear();
-            drawn = 0;
-            if (!data.IsPlanet) return;
+            drawn = 0; Lod.budget = nearPerFrame; Use(culture);
+            if (!data.IsPlanet) { UploadContact(); return; }
             DrawHome(camPos);
             var ns = data.nests;
             float horizon = data.planet.R * 0.97f;
@@ -459,7 +471,8 @@ namespace EvolutionReplay
                     case NestRecord.Mound:
                     {
                         var m = Matrix4x4.TRS(at, rot, Vector3.one);
-                        Add(mound.Pick(close), m);
+                        var mm = mound.Pick(close); Add(mm, m);
+                        if (close && softN > 0 && ((Vector3)softA[0] - at).sqrMagnitude < 900f) Contact(mm, m, 1f);      // (your own camp's: one far off would stretch the bound)
                         var egg = eggs > 0 ? EggMesh(n.colour, false, close) : null;
                         for (int e = 0; e < eggs; e++)
                         {
@@ -493,6 +506,7 @@ namespace EvolutionReplay
                     }
                 }
             }
+            UploadContact();
             if (EvoBRG.Use)
             {   // with the plants, in EvoBRG (the same material): no draw call of their own
                 var brg = EvoBRG.Current;

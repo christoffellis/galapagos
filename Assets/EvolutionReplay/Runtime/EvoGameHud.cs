@@ -180,20 +180,19 @@ namespace EvolutionReplay
         public void BuildMenu(EvoPossession p, Color kind)
         {
             if (p.menuPage != menuPageShown) { menuPageShown = p.menuPage; if (menuOpenAt >= 0f) menuOpenAt = Time.realtimeSinceStartup - 0.06f; }   // a new page pops in
-            string idle = p.menuPage < 0 ? "Point at a group" : "Point at one, let go of Q";
+            string idle = p.menuPage < 0 ? "Build" : p.menuPage == EvoPossession.NestPage ? "Nest" : "Choose one";
             p.menuHover = Radial(p.BuildMenuOpen, ref menuOpenAt, menuGrow, p.menuIcons, p.menuNames, p.menuAbout, p.menuSlotLock, kind,
                                  null, idle, out bool click, -1, false);
             if (click) p.menuClick = p.menuHover;
         }
 
         float orderOpenAt = -1f;
-        readonly float[] orderGrow = new float[4];
+        readonly float[] orderGrow = new float[5];
         /// <summary>The tribe's orders (hold V): the same ring as the build menu, the one in force marked.</summary>
         public void OrderMenu(EvoPossession p, Color kind)
         {
-            for (int i = 0; i < p.orderLock.Length; i++) p.orderLock[i] = null;
             p.orderHover = Radial(p.OrderMenuOpen, ref orderOpenAt, orderGrow, EvoPossession.OrderIcons, EvoTribes.OrderNames,
-                                  EvoTribes.OrderAbout, p.orderLock, kind, "let go of V to order", "Point at an order, let go of V  ·  or press 1-4", out bool click,
+                                  EvoTribes.OrderAbout, p.orderLock, kind, "let go of V to order", "Point at an order, let go of V  ·  or press 1-5", out bool click,
                                   p.tribes.order);
             if (click) p.orderClick = p.orderHover;
         }
@@ -222,7 +221,7 @@ namespace EvolutionReplay
             bool ring = n > 6;                                         // many: a whole ring round the middle, not an arc over it
             float R = Mathf.Clamp(Screen.height * (ring ? 0.24f : 0.16f), ring ? 170f : 105f, ring ? 230f : 150f) * Mathf.Lerp(0.7f, 1f, open);
             float disc = ring ? 60f : 70f, isz = ring ? 48f : 58f;
-            float span = n <= 3 ? 104f : 132f;                         // the arc they sit on (degrees), centred on the top
+            float span = n <= 3 ? 104f : n == 4 ? 132f : 176f;                         // the arc they sit on (degrees), centred on the top
 
             var at = new Vector2[n];
             for (int i = 0; i < n; i++) at[i] = ring ? Point(c, R, 90f - 360f * i / n) : Point(c, R, 90f + span * 0.5f - span * i / Mathf.Max(1, n - 1));

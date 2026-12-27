@@ -27,7 +27,7 @@ namespace EvolutionReplay
         [System.NonSerialized] public int soloId = -1;
 
         const int IdNone = 0, IdSniff = 1, IdLook = 2, IdScratch = 3, IdShake = 4, IdStretch = 5, IdRest = 6,
-                  IdGreet = 7, IdCurious = 8, IdWary = 9, IdGrowl = 10, IdGroom = 11, IdDig = 12, IdKinds = 13;
+                  IdGreet = 7, IdCurious = 8, IdWary = 9, IdGrowl = 10, IdGroom = 11, IdDig = 12, IdWork = 13, IdPlay = 14, IdKinds = 15;
         const float DigStroke = 0.42f;                  // one forefoot's rake (they take turns)
 
         /// <summary>The player making a home (holding Q: EvoPossession.HomeGatherT, set by EvoReplayDirector): animal `id`,
@@ -36,6 +36,26 @@ namespace EvolutionReplay
         public struct HomeDig { public int id; public float t; }
         [System.NonSerialized] public HomeDig homeDig = new HomeDig { id = -1, t = -1f };
         const int TargetCamera = -2;
+
+        /// <summary>What a villager at its work does with itself (`jobs`): the idle behaviour its job calls for just now, or IdNone to
+        /// please itself. Some jobs change over every few seconds, each animal at its own times.</summary>
+        int JobIdle(int id, float clock)
+        {
+            if (jobs.Count == 0 || !jobs.TryGetValue(id, out int vk)) return IdNone;
+            float turn = Hash01(id, 911 + (int)(clock / 7f + Hash01(id, 5)));
+            switch (vk)
+            {
+                case Sim.SimKernel.VK_SLEEP: case Sim.SimKernel.VK_HIDE: return IdRest;
+                case Sim.SimKernel.VK_HEARTH: return turn < 0.6f ? IdRest : IdNone;
+                case Sim.SimKernel.VK_CRAFT: return turn < 0.8f ? IdWork : IdLook;
+                case Sim.SimKernel.VK_GUARD: return IdLook;
+                case Sim.SimKernel.VK_PLAY: return IdPlay;
+                case Sim.SimKernel.VK_DROP: case Sim.SimKernel.VK_LAND: return IdSniff;
+                case Sim.SimKernel.VK_FISH: return turn < 0.75f ? IdLook : IdNone;
+                case Sim.SimKernel.VK_KEEP: return turn < 0.4f ? IdWork : turn < 0.6f ? IdSniff : IdNone;
+                default: return IdNone;
+            }
+        }
 
         /// <summary>An animal drawn up close last frame: where it stands, its nose and its rump, what it was doing idly
         /// and to whom (so a sniffed animal can sniff back, a growled-at one can stand its ground or freeze).</summary>
@@ -133,10 +153,17 @@ namespace EvolutionReplay
                 pose.idle = IdDig; pose.idleT = 0f; pose.idleW = 0f; pose.idleDur = 1e4f;
                 pose.idleOther = -1; pose.idleSide = 1f; pose.scanAt = 0f;
             }
+            int job = ctx == 1 && !gathering && !isPlayer ? JobIdle(a.id, pose.clock) : IdNone;
+            if (job != IdNone && pose.idle == IdNone)
+            {
+                pose.idle = job; pose.idleT = 0f; pose.idleW = 0f; pose.idleDur = 1e4f; pose.idleSeed++;
+                pose.idleOther = -1; pose.idleSide = Rnd(pose) < 0.5f ? -1f : 1f; pose.scanAt = 0f; pose.scanZ = 0f; pose.idleJob = true;
+            }
             if (pose.idle != IdNone)
             {
                 pose.idleT += dt;
                 bool ok = ctx != 0 && (ctx == 1 || Ambles(pose.idle)) && pose.idleT < pose.idleDur;
+                if (pose.idleJob ? job != pose.idle : job != IdNone && job != pose.idle) ok = false;      // called to something else, or its work's done
                 if (ok && pose.idleOther >= 0)
                 {
                     float range = pose.idle == IdGreet ? GreetRange(tr.S) * 1.6f : StrangerRange(tr.S) * 1.5f;
@@ -144,14 +171,14 @@ namespace EvolutionReplay
                 }
                 if (ok && pose.idle == IdScratch) ok = ikOk;
                 if (pose.idle == IdDig) ok = ok && gathering;              // done (or let go): it winds down, then shakes off
-                float inRate = pose.idle == IdRest ? 0.55f : pose.idle == IdShake ? 6f : pose.idle == IdScratch ? 2.2f : pose.idle == IdDig ? 4f : 2.5f;
+                float inRate = pose.idle == IdRest ? 0.55f : pose.idle == IdShake ? 6f : pose.idle == IdScratch ? 2.2f : pose.idle == IdDig || pose.idle == IdWork || pose.idle == IdPlay ? 4f : 2.5f;
                 float outRate = ctx == 0 ? 4f : pose.idle == IdRest ? 1.2f : 2f;
                 pose.idleW = Mathf.MoveTowards(pose.idleW, ok ? 1f : 0f, dt * (ok ? inRate : outRate));
                 if (!ok && pose.idleW <= 0f)
                 {
                     if (pose.idle == IdShake) { pose.wetT = 0f; pose.dusty = false; }
                     if (pose.idle == IdDig) pose.dusty = true;               // it'll shake the dirt off
-                    pose.idleLast = pose.idle; pose.idle = IdNone; pose.idleOther = -1;
+                    pose.idleLast = pose.idle; pose.idle = IdNone; pose.idleOther = -1; pose.idleJob = false;
                     pose.idleGap = (pose.idleLast == IdRest ? 0.3f : 0.6f + Rnd(pose) * 3.2f) / Mathf.Max(0.1f, idleRate);
                 }
             }
@@ -358,6 +385,40 @@ namespace EvolutionReplay
                     break;
                 }
 
+                case IdWork:
+                {   // at the bench: a forefoot up and down on the work before it, a few strokes and a pause, eyes on it; with none
+                    // to work with, it worries at it with its jaws
+                    float beat = pose.clock * 1.7f + pose.idleSide, f = beat - Mathf.Floor(beat);
+                    bool pause = Mathf.Repeat(beat, 7f) > 5f; int side = (int)Mathf.Repeat(beat, 14f) / 7;
+                    PartInfo leg = null;
+                    if (ikOk)
+                        foreach (var p in list)
+                            if (p.info.kind == "leg" && p.info.ik && !p.info.dangle && p.info.pair == 0 && (p.info.side > 0 ? 0 : 1) == side) { leg = p.info; break; }
+                    pt = true; lookAmt = 0.9f; lookRate = 5f; leanK = 0f; bendToLook = 0f; bow = -5f;
+                    want = GroundUnder(L2W(new Vector3(M.x + 0.35f * Sl, 0f, 0f))) + O.normalized * 0.2f * tr.S;
+                    if (leg != null)
+                    {
+                        float r = (leg.knee - leg.pivot).magnitude + (leg.foot - leg.knee).magnitude;
+                        float up = pause ? 0.1f : 0.1f + 0.45f * Mathf.Sin(Mathf.PI * Mathf.Pow(f, 0.6f));      // slow up, quick down
+                        pose.scratchLocal = leg.foot + new Vector3(0.35f * r, up * r, -leg.side * 0.1f * r);
+                        pose.scratchLeg = leg.pair * 2 + side;
+                        pose.digEnv = pause ? 0.6f : 1f;
+                        roll = leg.side * 2.5f;
+                    }
+                    else { pose.digEnv = 0f; rhythm = pause ? Quaternion.identity : Sniffs(7f); jaw = pause ? 0f : 10f + 8f * Mathf.Sin(pose.clock * 13f); }
+                    break;
+                }
+
+                case IdPlay:
+                {   // a play bow, tail going, then bouncing on the spot, over and over
+                    float cyc = Mathf.Repeat(pose.clock * 0.55f + pose.idleSide * 0.3f, 1f);
+                    float down = Smooth(0f, 0.12f, cyc) * (1f - Smooth(0.4f, 0.5f, cyc)), hop = cyc > 0.5f ? Mathf.Abs(Mathf.Sin((cyc - 0.5f) * 4f * Mathf.PI)) : 0f;
+                    bow = -15f * down; lift = (0.16f * hop - 0.03f * down) * tr.S; pitch = 5f * hop; wag = 1f; lookAmt = 0.8f;
+                    bendV = 0.05f * down; bendA = 0.08f * Mathf.Sin(pose.clock * 7f); jaw = 14f * down;
+                    rhythm = Ax(Mathf.Sin(pose.clock * 6f) * 8f, Vector3.right);
+                    break;
+                }
+
                 case IdGroom:
                 {   // the head round to its flank, nibbling
                     if (head == null) break;
@@ -388,7 +449,7 @@ namespace EvolutionReplay
             pose.faceAmt = face * w;
             pose.tailStiff = Mathf.MoveTowards(pose.tailStiff, stiff * w, dt * 2f);
             pose.wag = Mathf.MoveTowards(pose.wag, wag * w, dt * 2.5f);
-            pose.scratchW = pose.idle == IdScratch && ikOk ? pose.idleW : pose.idle == IdDig && ikOk ? pose.idleW * pose.digEnv : 0f;
+            pose.scratchW = pose.idle == IdScratch && ikOk ? pose.idleW : (pose.idle == IdDig || pose.idle == IdWork) && ikOk ? pose.idleW * pose.digEnv : 0f;
             // the trunk turns a little toward whatever the head is looking at
             if (pt && bendToLook > 0f)
             {

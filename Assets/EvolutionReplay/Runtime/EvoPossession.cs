@@ -89,6 +89,7 @@ namespace EvolutionReplay
             if (design.parentId != id) design.Reset(ref k, s, ShapeOf(id));
             hooked = run; run.onBirth = OnBirth;
             everLit = tribes.fireKnowers.Contains(id);   // what it knows is its own (EvoTribes.Knowledge)
+            if (guest) became?.Invoke(id);
         }
 
         /// <summary>Watch the run's births without taking anyone over, so custom shapes pass to young (a spawned species'
@@ -207,6 +208,7 @@ namespace EvolutionReplay
             if (run != null) { run.k.ctrlOn = false; run.k.ctrlBreedNow = false; run.k.ctrlMateOn = false; run.k.ctrlEatOn = false; run.k.ctrlStore = false; run.onBirth = null; }
             hooked = null;
             EndMove();
+            if (guest && id >= 0) became?.Invoke(-1);
             id = -1; slot = -1; wantFly = false; curTurn = curSpeed = 0; breedPending = false; eatT = -1f; eatFood = false; EatPlant = -1;
             choosing = false;                         // a chooser left open would block taking over again
             wallKind = -1; wallDraft.Clear(); wallDraftClosed = false;   // (a wall half laid is dropped)
@@ -251,8 +253,9 @@ namespace EvolutionReplay
                 return;
             }
             if (choosing) { Neutral(ref k); curTurn = curSpeed = 0; if (kb != null) ChooserKeys(run, data, kb); return; }
-            if (Walling) { Neutral(ref k); curTurn = curSpeed = 0; if (kb != null) WallKeys(run, kb); return; }   // the wall view has the keys
-            CapacityTick(run);                             // how many your tribe holds, and whether it's full
+            if (Planning || Walling) { Neutral(ref k); curTurn = curSpeed = 0; if (kb != null && !Planning) WallKeys(run, kb); return; }   // the village view has the keys (EvoReplayDirector.Town)
+            if (Crafting) { Neutral(ref k); curTurn = curSpeed = 0; return; }   // the craft table has the mouse and keys (EvoCraftTable)
+            if (!guest) CapacityTick(run);                             // how many your tribe holds, and whether it's full
             if (kb == null || !AliveIn(run)) { Neutral(ref k); curTurn = curSpeed = 0; return; }
             if (kb.eKey.wasPressedThisFrame && !OpenChooser(run, data, true)) { notice = "None of your line is grown yet (500 ticks)"; }
             bool fwd = kb.wKey.isPressed || kb.upArrowKey.isPressed;
@@ -285,12 +288,13 @@ namespace EvolutionReplay
             if (kb.xKey.wasPressedThisFrame && k.soc[slot * SimKernel.NSOC + 6] >= 3) journal.Done("alarm");
 
             EatKey(run, kb, dt);
-            HandsKey(run, kb);
+            if (!guest) HandsKey(run, kb);
             if (kb.bKey.wasPressedThisFrame) Breed(run, data);
-            RallyKey(run, data, kb, dt);
-            OrderKey(run, kb);
+            RallyKey(run, data, kb, dt); OrderKey(run, kb);            // (a guest's are done by the host: EvoPossession.Together)
+            if (guest && kb.gKey.wasPressedThisFrame) notice = "Only the host picks things up";
             TabKey(run, data, kb, dt);
 #if UNITY_EDITOR
+            if (guest) return;
             if (kb.f9Key.wasPressedThisFrame) TestFireKit(run, data);     // editor testing: fire + hearth kit
             if (kb.f10Key.wasPressedThisFrame) TestTribeKit(run, data);   // editor testing: skip to the tribe
 #endif
@@ -432,11 +436,12 @@ namespace EvolutionReplay
                 }
             }
             k.ctrlBreedNow = true;
-            breedPending = true;
+            breedPending = true; breedAskedAt = Time.realtimeSinceStartup;
         }
 
         /// <summary>Why a partner won't breed with you, or null if it will.</summary>
-        string Refuses(in SimKernel k, int j)
+        string Refuses(in SimKernel k, int j) => Refuses(k, slot, j);
+        static string Refuses(in SimKernel k, int slot, int j)
         {
             int sj = j * SimKernel.NS;
             if (k.age[j] < EvoLineage.Grown) return "it's too young";
@@ -468,7 +473,8 @@ namespace EvolutionReplay
         public void OnTicked(SimRun run)
         {
             ref var k = ref run.k;
-            if (AliveIn(run)) tribes.Tick(run, slot);
+            if (!guest) { tribes.Tick(run, AliveIn(run) ? slot : -1); tribes.OnWays(k); }          // (your people live on when you die)
+            if (guest && breedPending && AliveIn(run) && k.preg[slot] <= 0 && k.nestOf[slot] < 0 && Time.realtimeSinceStartup - breedAskedAt < GuestBreedWait) goto Bites;   // (the host has yet to answer)
             if (breedPending && AliveIn(run))
             {
                 if (k.preg[slot] > 0) notice = pendingMate != null ? $"You mated with a {pendingMate}: young on the way" : "You're expecting young";
@@ -478,6 +484,7 @@ namespace EvolutionReplay
             }
             breedPending = false;
             k.ctrlBreedNow = false; k.ctrlMateOn = false;
+        Bites:
             // the bites stop when the plant is picked clean (or gone); the fruit in hand is still finished
             if (eatFood)
             {
@@ -551,7 +558,7 @@ namespace EvolutionReplay
             }
             else
             {
-                if (menuOpen) MenuRelease(run, data);
+                if (menuOpen) CloseMenu();                 // (nothing is picked but by a click or a number)
                 else if (!buildAuto && gatherT >= 0f) { notice = "Hold Q until the ring fills to make a home"; gatherT = -1f; }
                 else if (!qDone && qHeld < TapSecs) Rally(run, data, false);
                 qHeld = -1f;
@@ -579,12 +586,13 @@ namespace EvolutionReplay
         /// <summary>The rally call: your look-alikes within earshot follow you for a while; with home, they settle here.</summary>
         void Rally(SimRun run, ReplayData data, bool home)
         {
+            if (guest) { if (home) AskHost(Ask.Build, (int)Build.Nest); else AskHost(Ask.Call); return; }
             ref var k = ref run.k;
             // a home is made even when the voice is tired (it just calls no one to it)
             bool call = run.tick >= rallyReady;
             if (!call && !home) { notice = "Your voice needs a rest"; return; }
             int si = slot * SimKernel.NS, gi = slot * SimKernel.NG;
-            if (call) { rallyReady = run.tick + RallyCooldown; k.energy[slot] -= RallyCost; }
+            if (call) { rallyReady = run.tick + RallyCooldown; k.energy[slot] -= RallyCost; callBy = acting; }
             double hear = 25.0 + k.stats[si + 24];
             double px = k.pos[slot * 3], py = k.pos[slot * 3 + 1], pz = k.pos[slot * 3 + 2];
             int n = 0;
@@ -669,8 +677,8 @@ namespace EvolutionReplay
             line.news.Clear();
             foreach (var s in journal.news) notice = s;
             journal.news.Clear();
-            if (alive) quests.Update(run, slot, EatSerial, journal, levels, line, Holding);
-            if (alive) TribeStep(run, data, tick);
+            if (alive && !guest) quests.Update(run, slot, EatSerial, journal, levels, line, Holding);
+            if (alive) { if (guest) GuestStep(run); else TribeStep(run, data, tick); }
             foreach (var s in quests.news) notice = s;
             quests.news.Clear();
             if (choosing) return;

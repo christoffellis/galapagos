@@ -163,6 +163,19 @@ Shader "Evolution/VertexLit"
     float3 EvoCardOffsetN(float4 leaf, float3 right, float3 up, float3 n, float3 upW)
     {
         if (leaf.w < 1.5) return EvoCardOffset(leaf, right, up);
+        if (leaf.w >= 5.5)
+        {   // conifer sprigs droop and acacia sprays lie level (turned a little); heather any way
+            float r6 = frac(leaf.w);
+            return EvoCardOffset(float4(leaf.xyz, leaf.w < 9.5 ? (r6 - 0.5) * 0.14 : r6), right, up);
+        }
+        if (leaf.w >= 3.5)
+        {   // a willow strand (w = 4 + random, MeshBuilder.AddStrands): hangs from its point, turned to the viewer about the
+            // upright, swinging more toward its end. y 0..1 down it, in 14 half-widths
+            float3 side = normalize(right - upW * dot(right, upW));
+            float r4 = leaf.w - 4.0, s4 = length(float3(UNITY_MATRIX_M._m00, UNITY_MATRIX_M._m10, UNITY_MATRIX_M._m20));
+            float swing = (sin(_Time.y * (1.1 + r4) + r4 * 23.0) + 0.5 * sin(_Time.y * 2.3 + r4 * 61.0)) * 1.4 * leaf.y * leaf.y;
+            return (side * (leaf.x + swing) - upW * leaf.y * 14.0) * leaf.z * s4;
+        }
         float rnd = leaf.w - 2.0;
         float3 dn = upW - n * dot(upW, n);
         dn = dot(dn, dn) > 1e-5 ? -normalize(dn) : normalize(cross(n, float3(0.31, 0.9, 0.29)));
@@ -175,12 +188,91 @@ Shader "Evolution/VertexLit"
         float sc = length(float3(UNITY_MATRIX_M._m00, UNITY_MATRIX_M._m10, UNITY_MATRIX_M._m20));
         return (ax * c.x + ay * c.y + n * 0.02) * leaf.z * sc;
     }
+    // one leaf of the local looks: from o along d, len long, w half-wide, widest at `at` of its length; the best so far
+    // wins, with its own shade and one half a little lighter (the crease)
+    void EvoLeaf(float2 p, float2 o, float2 d, float len, float w, float round, float id, inout float best, inout float leafId)
+    {
+        float al = dot(p - o, d), cr = dot(p - o, float2(-d.y, d.x)), u = al / len;
+        if (u <= 0 || u >= 1) return;
+        float m = (w * pow(sin(3.14159 * u), round) - abs(cr)) * 2.0;
+        if (m > best) { best = m; leafId = saturate(frac(id) * 0.75 + (cr > 0 ? 0.25 : 0.0)); }
+    }
     // > 0 inside the clump (in units of the card's half-width): a fan of almond leaves out from the card's middle and one
     // lying across it; leafId says which leaf the pixel is on (0..1), for its own shade. A laid card (rnd > 1.5): three
     // big leaves hanging from its top edge, fanned a little, pointing down the slope (+y)
     float EvoCardMask(float2 p, float rnd, out float leafId)
     {
         float best = -1; leafId = 0;
+        // the local leaves (w = 6, 8, 10 or 12 + random; EvoPlants Habit): a few fat overlapping shapes to a card, as on the
+        // broadleaf fan below
+        if (rnd > 11.5)
+        {   // heather in flower: two upright spikes of pointed buds
+            rnd -= 12.0;
+            [unroll] for (int j = 0; j < 10; j++)
+            {
+                int q = j % 5;
+                float side = j < 5 ? -1.0 : 1.0, lean = q == 4 ? 0.0 : (q % 2 == 0 ? -0.5 : 0.5);
+                float2 o = float2(side * 0.36, -0.75 + side * 0.12 + 0.24 * q);
+                EvoLeaf(p, o, float2(sin(lean), cos(lean)), 0.56 - 0.03 * q, 0.14, 0.65, rnd * 7.13 + j * 0.383, best, leafId);
+            }
+            return best;
+        }
+        if (rnd > 9.5)
+        {   // heather: seven small rounded leaves packed into a tuft
+            rnd -= 10.0;
+            [unroll] for (int j = 0; j < 7; j++)
+            {
+                float a = rnd * 6.283 + j * 0.8976, r = j == 6 ? 0.0 : 0.2 + 0.06 * sin(j * 2.7 + rnd * 9.0);
+                float2 d = float2(cos(a), sin(a)), o = d * r - d * (j == 6 ? 0.34 : 0.0);
+                EvoLeaf(p, o, d, 0.7, 0.21, 0.55, rnd * 7.13 + j * 0.383, best, leafId);
+            }
+            return best;
+        }
+        if (rnd > 7.5)
+        {   // acacia: eight plump ovals in a flat spray, no stems showing
+            rnd -= 8.0;
+            [unroll] for (int j = 0; j < 8; j++)
+            {
+                float a = j * 0.7854 + (rnd - 0.5) * 0.8 + sin(j * 3.1 + rnd * 11.0) * 0.25;
+                float2 d = float2(cos(a), sin(a));
+                float2 o = d * float2(0.3, 0.12);
+                EvoLeaf(p, o, normalize(d * float2(1.0, 0.7)), 0.66, 0.2, 0.55, rnd * 7.13 + j * 0.383, best, leafId);
+            }
+            return best;
+        }
+        if (rnd > 5.5)
+        {   // conifer: six drooping sprigs, pointed, with shallow scalloped edges
+            rnd -= 6.0;
+            [unroll] for (int j = 0; j < 6; j++)
+            {
+                float a = j == 5 ? 3.1416 : (j - 2) * 0.55 + sin(j * 2.3 + rnd * 13.0) * 0.12;
+                float2 d = float2(sin(a), -cos(a));
+                float2 o = j == 5 ? float2(0, 0.05) : float2(d.x * 0.12, 0.5 - abs(j - 2) * 0.04);
+                float len = j == 5 ? 0.85 : 1.42 - abs(j - 2) * 0.12;
+                float al = dot(p - o, d), scallop = 1.0 - 0.22 * frac(al * 4.0);
+                EvoLeaf(p, o, d, len, 0.25 * scallop, 0.6, rnd * 7.13 + j * 0.383, best, leafId);
+            }
+            return best;
+        }
+        if (rnd > 3.5)
+        {   // a willow strand: a thin stem with narrow leaves to either side, down 14 half-widths
+            rnd -= 4.0;
+            float y = p.y * 14.0, taper = 0.5 + 0.5 * saturate((14.0 - y) / 4.0);
+            best = (0.1 - abs(p.x)) * 2.0;
+            float k0 = floor(y / 1.15);
+            [unroll] for (int j = 0; j < 2; j++)
+            {
+                float k = k0 - j;
+                if (k < 0) continue;
+                float sd = fmod(k, 2.0) < 0.5 ? -1.0 : 1.0;
+                float2 o = float2(0, k * 1.15 + 0.2), d = normalize(float2(sd * 0.6, 1));
+                float al = dot(float2(p.x, y) - o, d), ac = abs(dot(float2(p.x, y) - o, float2(-d.y, d.x)));
+                float u = saturate(al / 1.8);
+                float m = (al > 0 && al < 1.8) ? (0.34 * taper * pow(sin(3.14159 * u), 0.75) - ac) * 2.0 : -1;
+                if (m > best) { best = m; leafId = frac(rnd * 7.13 + k * 0.383); }
+            }
+            return best;
+        }
         if (rnd > 1.5)
         {
             rnd -= 2.0;
@@ -277,6 +369,9 @@ Shader "Evolution/VertexLit"
             #include "EvoClimate.hlsl"
             #include "EvoStyle.hlsl"
             #include "EvoBurn.hlsl"
+            float _EvoGroundTexOn;                  // 1 once the floor's materials are loaded (EvoGroundTex.cs)
+            // moss as the ground wears it: olive, not lime (it was the brightest, most saturated thing in view)
+            half3 EvoMossOlive(half3 c) { return lerp(c, dot(c, half3(0.3, 0.55, 0.15)).xxx * half3(0.88, 1.03, 0.62), 0.38) * 0.8; }
 
             #if defined(_EVO_SKIN)
             // the den studio (EvoReplayDirector.Creator), globals, zero outside it: your hand on the animal's skin.
@@ -290,6 +385,7 @@ Shader "Evolution/VertexLit"
             #include "EvoGrass.hlsl"
             #include "EvoGroundSmooth.hlsl"
             #include "EvoTerritory.hlsl"
+            #include "EvoGroundMat.hlsl"
             // the planet's tree cover (EvoCanopy): a latitude-longitude map, 0 open ground .. 1 under woods, kept up to date
             TEXTURE2D(_EvoCanopy); SAMPLER(sampler_EvoCanopy);
             float _EvoCanopyOn;
@@ -459,6 +555,72 @@ Shader "Evolution/VertexLit"
                 plate = EvoNoise3(q * (fibre * 0.4) + a * sAl * (fibre * 0.06) + 3.0);
                 return plate * 0.35 - crev;
             }
+            float EvoHash21(float2 k) { return frac(sin(dot(k, float2(127.1, 311.7))) * 43758.547); }
+            // the bark's height map, 0 in a crevice to 1 on top of a ridge, at `turn` round the branch (0..1) and height h:
+            // narrow strips that taper to points and lap past each other, cut here and there by deeper wandering grooves.
+            // pick: the strip's own shade; stroke: a long brush stroke
+            float EvoBarkRidge(float turn, float h, out float pick, out float stroke)
+            {
+                const float N = 18.0;
+                float2 ring = float2(cos(turn * 6.2831853), sin(turn * 6.2831853));       // (noise round the trunk: no seam)
+                float wander = (EvoNoise3(float3(ring * 1.2, h * 1.5)) - 0.5) * 2.8 + (EvoNoise3(float3(ring * 4.0, h * 6.0)) - 0.5) * 0.6;
+                float u = turn * N + wander;
+                float col = fmod(floor(u) + N * 4.0, N), fu = frac(u) - 0.5, hc = EvoHash21(float2(col, 1.0));
+                float v = h / (0.6 + 0.7 * hc) + hc * 9.0;
+                pick = EvoHash21(float2(col, floor(v)));
+                float halfW = 0.52 * pow(saturate(sin(3.14159 * frac(v))), 0.35);
+                float height = sqrt(saturate(1 - abs(fu) / max(halfW, 1e-3))) * (0.7 + 0.3 * pick);
+                float gu = turn * 5.0 + wander * 0.4, gd = min(frac(gu), 1 - frac(gu));
+                float deep = EvoNoise3(float3(h * 1.9, fmod(floor(gu + 0.5), 5.0) * 3.7, 2.0));      // opens and closes as it climbs
+                float gw = 0.03 + 0.22 * deep;
+                height *= smoothstep(gw * 0.45, gw * 1.3, gd);
+                stroke = EvoNoise3(float3(ring * 5.5, h * 1.7));
+                return height;
+            }
+            // tree bark: many narrow fibrous strips, each a flat shade with a lit and a shaded side, wandering up the
+            // trunk and tapering to points where they lap past each other (no line ever runs across). Far off, where a
+            // strip is under a pixel or so, broad darker stripes take over. palm: rings with zigzag edges instead
+            void EvoBark(inout half3 albedo, inout float3 n, float3 p, float3 a, float3 up, float fw, bool palm)
+            {
+                float3 e1 = normalize(cross(a, float3(0.36, 0.48, 0.8))), e2 = cross(a, e1);
+                float turn = atan2(dot(n, e2), dot(n, e1)) * 0.1591549 + 0.5;          // once round the branch, 0..1
+                float3 round = cross(a, n); round = dot(round, round) > 1e-5 ? normalize(round) : e1;
+                float h = dot(p, up);
+                float breaks = 1 - smoothstep(0.04, 0.075, fw), shades = 1 - smoothstep(0.075, 0.13, fw);
+                if (palm)
+                {
+                    float zig = abs(frac(turn * 5.0) - 0.5);
+                    float v = h / 0.3 + zig * 0.35, fv = frac(v), id = floor(v);
+                    float soft = saturate(fw / 0.3);
+                    float ring = lerp(1, 0.55, (1 - smoothstep(0.16, 0.24 + soft, fv)));          // the shadow under a ring
+                    ring *= lerp(1, 1.3, smoothstep(0.74 - soft, 0.8, fv));                       // its lit lip
+                    ring *= 0.88 + 0.24 * EvoHash21(float2(id, 3.0));
+                    float wide = 1 - 0.4 * (1 - smoothstep(0.3, 0.45, frac(h / 0.6 + zig * 0.18)));   // far: every other ring
+                    albedo *= lerp(wide, ring, shades);
+                    n = normalize(n - a * (fv - 0.55) * 0.7 * breaks);
+                    return;
+                }
+                float grey = dot(albedo, half3(0.3, 0.59, 0.11));
+                albedo = lerp(albedo, grey * half3(1.08, 0.98, 0.86), 0.45);          // (bark's quieter, greyer brown)
+                // past where a strip is a couple of pixels wide: broad darker stripes alone
+                float near = 1 - smoothstep(0.03, 0.065, fw);
+                albedo *= 1 - (1 - near) * (0.08 + 0.26 * smoothstep(0.35, 0.75, sin(turn * 18.8495559 + h * 0.7)));
+                [branch] if (near > 0.001)
+                {
+                    float pick, stroke, pk, st;
+                    float H = EvoBarkRidge(turn, h, pick, stroke);
+                    float Hu = EvoBarkRidge(turn + 0.007, h, pk, st), Hv = EvoBarkRidge(turn, h + 0.022, pk, st);
+                    // the sun's side: what stands between a point and the light throws it into shadow
+                    float3 sun = _MainLightPosition.xyz;
+                    float Hs = EvoBarkRidge(turn + dot(sun, round) * 0.011, h + dot(sun, a) * 0.035, pk, st);
+                    float shade = pick < 0.33 ? 0.86 : pick < 0.66 ? 1.0 : 1.18;
+                    half3 tone = albedo * shade * (stroke > 0.57 ? 1.17 : stroke < 0.41 ? 0.84 : 1.0);
+                    tone *= lerp(half3(0.34, 0.28, 0.29), half3(1, 1, 1), smoothstep(0.0, 0.45, H));      // dark down in the crevices
+                    tone *= 1 - 0.42 * saturate((Hs - H) * 2.2) + 0.2 * saturate((H - Hs) * 1.8);
+                    albedo = lerp(albedo, tone, near);
+                    n = normalize(n - (round * (Hu - H) * 2.6 + a * (Hv - H) * 0.9) * near);
+                }
+            }
             // moss's cushions in the light: the bump from their height a small step either way (amp: their height in
             // metres), shade down between them, and a soft lit top
             void EvoMossBump(inout half3 albedo, inout float3 n, float3 p, float f, float amp, float k, float3 t1, float3 t2, float e)
@@ -470,7 +632,65 @@ Shader "Evolution/VertexLit"
                 albedo *= lerp(1, (0.72 + 0.28 * h0) * (1 + 0.08 * h0 * h0), k);
             }
 
-            half EvoSurfaceDetail(inout half3 albedo, inout float3 n, float4 surf, float3 p, float3 up)
+            // the camp's painted textures (EvoCampTex; layers as CampKit): rgb the paint round mid grey, a the height
+            TEXTURE2D_ARRAY(_EvoCampTex); SAMPLER(sampler_EvoCampTex);
+            half EvoCampPaint(inout half3 albedo, inout float3 n, float layer, float2 uv, float3 T, float3 B, float relief)
+            {
+                half4 s = SAMPLE_TEXTURE2D_ARRAY(_EvoCampTex, sampler_EvoCampTex, uv, layer);
+                half hu = SAMPLE_TEXTURE2D_ARRAY(_EvoCampTex, sampler_EvoCampTex, uv + float2(0.006, 0), layer).a;
+                half hv = SAMPLE_TEXTURE2D_ARRAY(_EvoCampTex, sampler_EvoCampTex, uv + float2(0, 0.006), layer).a;
+                half3 m = s.rgb * 2;
+                albedo *= m * lerp(0.86, 1.08, s.a);                                               // (soft, as the world's own surfaces: broad tones, no hard lines)
+                n = normalize(n - (T * (hu - s.a) + B * (hv - s.a)) * 0.8 * relief);
+                return s.a;
+            }
+
+            // the camp's own surfaces: wicker (12), pole (13), hide (14)
+            half EvoCampDetail(inout half3 albedo, inout float3 n, float kind, float3 p, float3 a, float3 up, float3 t1, float3 t2, float e, float fw, float fine, float coarse)
+            {
+                if (kind < 12.5)
+                {   // wicker (12): withies (~3.4 cm) woven round an upright basket, over one stake and under the next, every
+                    // other course the other way; each withy its own tone, dark where one dives under
+                    float h = dot(p, up);
+                    float3 e1 = normalize(cross(up, abs(up.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0))), e2 = cross(up, e1);
+                    float az = atan2(dot(p, e2), dot(p, e1));
+                    float3 acr = normalize(cross(up, p) + 1e-5);
+                    float row = h / 0.034 + (EvoNoise3(p * 3.0) - 0.5) * 0.7, rid = floor(row), rf = frac(row) - 0.5;
+                    float st = az * (28.0 / 6.2831853), over = cos(st * 6.2831853 * 0.5 + 3.14159265 * fmod(abs(rid), 2.0));   // 1 over a stake, -1 under
+                    float k = saturate(1.9 - fwidth(h / 0.034) * 2.0);
+                    float rnd = sqrt(saturate(1 - rf * rf * 3.6)), tone = EvoHash21(float2(rid, floor(st * 0.33)));
+                    float lit = (0.42 + 0.66 * rnd) * (0.74 + 0.3 * smoothstep(-0.9, 0.5, over)) * (0.82 + 0.36 * tone);
+                    albedo *= lerp(0.92, lit * 1.08, k) * (0.88 + 0.24 * EvoNoise3(p * 3.0 + 5.0));
+                    n = normalize(n + (up * rf * 1.5 + acr * sin(st * 3.14159265 + 3.14159265 * fmod(abs(rid), 2.0)) * -0.35) * k);
+                    return 0.04 * k;
+                }
+                if (kind < 13.5)
+                {   // pole (13): young wood with its bark rubbed smooth: long soft streaks down it, a few knots, paler
+                    // where hands and rain have worn it
+                    float s = dot(p, a); float3 e1 = normalize(cross(a, float3(0.36, 0.48, 0.8))), e2 = cross(a, e1);
+                    float2 ring = float2(dot(n, e1), dot(n, e2)); float3 off = p - a * s;
+                    float seed = EvoNoise3(off * 0.9 + a * 3.0);
+                    float g1 = EvoNoise3(float3(ring * 2.6, s * 1.5 + seed * 9.0)), g2 = EvoNoise3(float3(ring * 7.0 + 4.0, s * 3.2));
+                    float worn = smoothstep(0.5, 0.75, EvoNoise3(p * 2.7 + 13.0));
+                    float knot = smoothstep(0.78, 0.86, EvoNoise3(float3(ring * 1.6 + seed * 7.0, s * 7.0)));
+                    albedo *= (0.8 + 0.4 * g1) * lerp(1, 0.82 + 0.36 * g2, coarse) * lerp(1, 0.62, knot * coarse);
+                    albedo = lerp(albedo, albedo * half3(1.32, 1.24, 1.14), worn * 0.7);
+                    float3 round = normalize(cross(a, n) + 1e-5);
+                    n = normalize(n + round * (g2 - 0.5) * 0.5 * coarse);
+                    return 0.05 * worn;
+                }
+                // hide (14): a scraped skin: cloudy mottling, paler thin places, fine scrape strokes and a leathery grain
+                float m1 = EvoNoise3(p * 3.4 + 1.0), m2 = EvoNoise3(p * 11.0 + 6.0);
+                float3 sd = normalize(t1 + t2 * 0.6);
+                float st = EvoNoise3(p * 34.0 - sd * dot(p, sd) * 29.0);
+                albedo *= (0.78 + 0.44 * m1) * lerp(1, 0.9 + 0.2 * m2, coarse) * lerp(1, 0.86 + 0.28 * st, fine);
+                albedo = lerp(albedo, albedo * half3(0.72, 0.56, 0.48), smoothstep(0.6, 0.78, EvoNoise3(p * 5.0 + 20.0)) * 0.55);
+                float h0 = m2, h1 = EvoNoise3((p + t1 * e) * 11.0 + 6.0), h2 = EvoNoise3((p + t2 * e) * 11.0 + 6.0);
+                n = normalize(n - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * 0.01 * coarse);
+                return 0.1;
+            }
+
+            half EvoSurfaceDetail(inout half3 albedo, inout float3 n, float4 surf, float3 p, float3 up, float3 faceN)
             {
                 float kind = surf.x; float3 a = surf.yzw;
                 float fw = length(fwidth(p));
@@ -479,7 +699,50 @@ Shader "Evolution/VertexLit"
                 float3 t2 = cross(n, t1);
                 float e = clamp(fw * 0.75, 0.004, 0.03);
                 half sheenOut = 0;
-                if (kind > 8.5)
+                bool palm = kind > 10.5 && kind < 11.5;
+                if (kind > 19.5)
+                {   // a camp mesh with its own texture coordinates (CampKit): layer = kind - 20, a.xy the place, a.z the relief
+                    float3 dp1 = ddx(p), dp2 = ddy(p); float2 d1 = ddx(a.xy), d2 = ddy(a.xy);
+                    float3 q1 = cross(n, dp1), q2 = cross(dp2, n);
+                    float3 T = q2 * d1.x + q1 * d2.x, B = q2 * d1.y + q1 * d2.y;
+                    float inv = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
+                    float lay = round(kind - 20.0);
+                    if (a.z > 1.5 && lay > 5.5 && lay < 6.5)
+                    {   // heaped earth: crumbles away into the ground at its rim (a.z: 2 + metres in from it)
+                        float crumb = EvoNoise3(p * 5.0 + 4.0) * 0.6 + EvoNoise3(p * 17.0) * 0.4, rim = a.z - 2.0;
+                        clip(rim - 0.05 * crumb);                                                    // (its rim runs under the ground: CampKit.Surface)
+                        albedo = lerp(albedo * half3(1.5, 1.42, 1.34), albedo, smoothstep(0.02, 0.42, rim + 0.12 * crumb - 0.06));       // (dry and trodden pale, as the ground round it)
+                        a.z = 1.0;
+                    }
+                    else if (a.z > 1.5)
+                    {   // a bundle of straw ends in soft rounded tongues, each its own length (a.z: 2 + metres to the end)
+                        float sx = a.x * 9.0 + 0.5 * EvoNoise3(float3(a.x * 3.0, a.y * 2.0, 8.0)), st = floor(sx), sf = (frac(sx) - 0.5) * 2.0;
+                        float hs = EvoHash21(float2(st, 7.0)), edge = (a.z - 2.0) - (0.01 + 0.075 * hs + 0.05 * sf * sf);
+                        clip(edge);
+                        albedo *= lerp(0.86, 1.0, saturate(edge * 9.0 + 0.4)) * (0.95 + 0.1 * hs);
+                        a.z = 1.0;
+                    }
+                    half hgt = EvoCampPaint(albedo, n, lay, a.xy, T * inv, B * inv, a.z);
+                    albedo *= 0.9 + 0.2 * EvoNoise3(p * 1.7 + 3.0);                                  // (broad drifts of tone, so big pieces aren't one shade)
+                    sheenOut = lay < 1.5 ? 0.05 * hgt : lay > 3.5 && lay < 4.5 ? 0.08 : 0;
+                }
+                else if (kind > 11.5) sheenOut = EvoCampDetail(albedo, n, kind, p, a, up, t1, t2, e, fw, fine, coarse);
+                else if (palm || kind < 1.5)
+                {   // bark (1) and palm trunks (11)
+                    float3 face = dot(faceN, n) < 0 ? -faceN : faceN;
+                    float3 smoothN = n;
+                    EvoBark(albedo, n, p, a, up, fw, palm);
+                    n = normalize(n + (face - smoothN) * 0.2);                              // a hint of the trunk's facets (more cut triangles into the plates)
+                    // moss: a few hard-edged cushions on top of branches and round the foot of upright trunks
+                    float upF = smoothstep(0.62, 0.76, dot(n, up)), base = smoothstep(0.6, 0.25, dot(p, up)) * saturate(abs(dot(a, up)) * 2 - 0.6);
+                    float mossN = EvoNoise3(p * 3.1 + 11.0) * 0.75 + EvoNoise3(p * 11.0 + 5.0) * 0.25;
+                    float moss = smoothstep(0.585, 0.61, mossN) * saturate(max(upF, base) * 1.6);   // (only the foot and what faces the sky)
+                    albedo = lerp(albedo, EvoLeafHue(_MossCol.rgb) * (mossN > 0.66 ? 0.74 : 0.56), moss);
+                    float eM = clamp(fw * 0.75, 0.003, 0.02);
+                    EvoMossBump(albedo, n, p, 22.0, 0.012, moss * coarse, t1, t2, eM);
+                    sheenOut = 0.12 * moss;
+                }
+                else if (kind > 8.5)
                 {   // thatch, laid round a roof down the slope (grain a, from ridge to eave). The across coordinate is the
                     // angle round the roof's upright axis, a whole number of strands/leaves round it so there's no seam.
                     // up the slope: the arc up a roof's meridian, from its angle above the base (an even spacing over a dome:
@@ -489,85 +752,71 @@ Shader "Evolution/VertexLit"
                     float az = atan2(dot(p, e2), dot(p, e1));
                     float3 acr = normalize(cross(up, p) + 1e-5);                          // across, round the roof
                     if (kind > 9.5)
-                    {   // leaf thatch (10): broad dried leaves (~22 cm) laid in overlapping rows like shingles, each row
-                        // offset half a leaf; between the tips the row beneath shows, in shadow; a midrib down each leaf,
-                        // each leaf its own shade from green-brown to tan, curled a little so it catches the light
-                        float cu = az * (44.0 / 6.2831853) + EvoNoise3(p * 1.5) * 0.35;
-                        float cv = sAl * 5.0 + EvoNoise3(p * 1.2 + 6.0) * 0.3;
-                        float iv = floor(cv), fv = 1.0 - frac(cv);                         // (a points up the slope: fv 0 at a leaf's top, 1 at its tip)
-                        cu += iv * 0.5 + EvoNoise3(float3(iv * 2.3, 0.7, 3.1)) * 0.4;
-                        float iu = floor(cu), fu = frac(cu) - 0.5;
-                        float hw = 0.5 * sqrt(saturate((1.0 - fv) / 0.5));               // rounded, coming to a point at the eave end
-                        float leaf = smoothstep(hw, hw - 0.07, abs(fu));
-                        float h1 = EvoNoise3(float3(iu * 1.7, iv * 2.9, 0.37)), h2 = EvoNoise3(float3(iu * 3.1, iv * 1.3, 5.3));
-                        // the row beneath, seen between the tips: half a leaf over, in the upper row's shadow
-                        float bu = frac(cu + 0.5) - 0.5, bh = EvoNoise3(float3(floor(cu + 0.5) * 1.7, (iv + 1.0) * 2.9, 0.37));
-                        float k = saturate(1.6 - fw * 30.0) * saturate(2.2 - fwidth(cu) * 4.0);
-                        float rib = 1 - smoothstep(0.0, 0.035, abs(fu)) * 1.0;
-                        float vein = smoothstep(0.82, 1.0, frac(fv * 7.0 + abs(fu) * 5.0));
-                        float lit = leaf * (0.9 + 0.18 * fv) * lerp(1, 0.82, rib * 0.7) * lerp(1, 0.9, vein)   // tip lifts into the light
-                                  + (1 - leaf) * 0.56 * (0.85 + 0.3 * bh) * (1 - 0.25 * abs(bu));
-                        float tone = lerp(0.86 + 0.28 * bh, 0.82 + 0.36 * h1, leaf);
-                        albedo *= lerp(1, lit * tone * 1.12, k);
-                        albedo *= lerp(float3(1, 1, 1), float3(1.1, 0.93, 0.72), saturate(h2 * 1.4 - 0.2) * 0.7 * k);   // some dried to tan
-                        n = normalize(n + (acr * fu * 0.9 - a * (fv - 0.5) * 0.4) * leaf * k);
-                        sheenOut = 0.05 * leaf * k;
+                    {   // leaf thatch (10): the leaves themselves are modelled (camp.py leaf_roof); each blade has fine veins
+                        // running down it, blotches where it dried from green to tan, and a darker, tucked-in top
+                        float vr = length(p - up * hgt), nv = 150.0 * exp2(round(log2(max(vr, 0.05) / 1.2)));
+                        float cu = az * (nv / 6.2831853) + EvoNoise3(p * 3.0) * 2.0;
+                        float k = saturate(2.2 - fwidth(az * nv / 6.2831853) * 3.0);
+                        float vein = abs(frac(cu) - 0.5) * 2.0;
+                        float dry = EvoNoise3(p * 2.6 + 1.0) * 0.6 + EvoNoise3(p * 9.0 + 3.0) * 0.4;
+                        albedo *= lerp(1, 0.86 + 0.2 * vein, k) * (0.86 + 0.28 * EvoNoise3(p * 1.7 + 8.0));
+                        albedo = lerp(albedo, dot(albedo, half3(0.3, 0.59, 0.11)) * half3(1.62, 1.12, 0.6), smoothstep(0.56, 0.74, dry) * 0.6);
+                        n = normalize(n + acr * (frac(cu) - 0.5) * 0.22 * k);
+                        sheenOut = 0.06;
                     }
                     else
-                    {   // straw thatch (9): short straw (~25 cm) in strands gathered in bundles; every length stops and the
-                        // next starts under it, so the roof reads as many short overlapping pieces, not long grain. Each
-                        // piece is shaded from its tucked-in top (dark) to its sunlit cut tip, with a thin shadow below the tip
-                        float cr = az * (110.0 / 6.2831853) + EvoNoise3(p * 2.5) * 1.2 + EvoNoise3(p * 9.0 + 4.0) * 0.2;
-                        float id = floor(cr), f = frac(cr), bid = floor(cr / 4.0);
-                        float strand = smoothstep(0.0, 0.28, f) * smoothstep(1.0, 0.72, f);
-                        float along = sAl * 4.0 + EvoNoise3(float3(bid * 2.3, 0.5, 1.7)) * 2.5 + EvoNoise3(float3(id * 1.7, 3.3, 0.9)) * 0.6;
-                        float pc = floor(along), fl = frac(along);
-                        float piece = EvoNoise3(float3(id * 1.7, pc * 2.9, 0.29));
-                        float shade = (0.74 + 0.32 * (1.0 - fl)) * (1 - 0.45 * smoothstep(0.9, 0.97, fl));   // (a points up: tip low, tucked-in top dark, shadow from the piece above)
-                        float bun = EvoNoise3(float3(bid * 2.3, pc * 0.7 + 0.5, 1.7));
-                        float tone = EvoNoise3(p * 3.0 + 2.0);
-                        float k = saturate(1.6 - fw * 55.0) * saturate(2.2 - fwidth(cr) * 3.0);   // (fades once under ~2 px)
-                        n = normalize(n + (acr * (f - 0.5) * 0.5 - a * (fl - 0.5) * 0.35) * k);
-                        albedo *= lerp(1, (0.7 + 0.3 * strand) * shade * (0.88 + 0.24 * piece) * 1.08, k) * (0.85 + 0.3 * bun) * (0.88 + 0.22 * tone);
-                        sheenOut = 0.04 * strand * (1.0 - fl) * k;
+                    {   // straw thatch (9): fine stems (~1.6 cm at any radius: twice as many round for each doubling),
+                        // each its own tone, wandering a little, with darker gaps here and there between them; the bundles
+                        // they lie in are modelled (camp.py thatch_roof), so this is only the grass itself
+                        float vr = length(p - up * hgt), ns = 420.0 * exp2(round(log2(max(vr, 0.05) / 1.2)));
+                        float cr = az * (ns / 6.2831853) + (EvoNoise3(p * 2.1) - 0.5) * 9.0 + (EvoNoise3(p * 7.0 + 4.0) - 0.5) * 3.0;
+                        float w = fwidth(az * ns / 6.2831853);                                  // (stems per pixel)
+                        w = min(w, 4.0);
+                        float k = saturate(1.7 - w * 1.7), k4 = saturate(1.7 - w * 0.42);
+                        float id = floor(cr), f = frac(cr);
+                        float len = sAl * 3.2 + EvoHash21(float2(fmod(id, 512.0), 3.0)) * 7.0;   // (a stem ends, another goes on)
+                        float tone = EvoHash21(float2(fmod(id, 512.0), floor(len)));
+                        float strand = smoothstep(0.0, 0.3, f) * smoothstep(1.0, 0.7, f);
+                        float lock4 = EvoNoise3(float3(cr * 0.22, sAl * 1.6, 2.0));              // loose locks of a handful of stems
+                        float m = 1;
+                        m *= lerp(1, (0.72 + 0.36 * strand) * (0.8 + 0.4 * tone), k);
+                        m *= lerp(1, 0.72 + 0.56 * lock4, k4);
+                        m *= 0.86 + 0.28 * EvoNoise3(p * 1.9 + 2.0);
+                        albedo *= m;
+                        albedo = lerp(albedo, dot(albedo, half3(0.3, 0.59, 0.11)) * half3(1.03, 1.0, 0.92), smoothstep(0.55, 0.8, EvoNoise3(p * 1.3 + 9.0)) * 0.45);   // weathered grey in places
+                        n = normalize(n + acr * ((f - 0.5) * 0.5 * k + (lock4 - 0.5) * 0.5 * k4));
+                        sheenOut = 0.05 * strand;
                     }
                 }
                 else if (kind > 7.5)
-                {   // daub (8): mud pressed on by hand: big paler patches where it dried, damp patches, round lumps,
-                    // little pits
-                    float m1 = EvoNoise3(p * 2.6), pit = smoothstep(0.86, 0.94, EvoNoise3(p * 28.0 + 5.0));
-                    float m3 = EvoNoise3(p * 0.9 + 11.0);                                // big damp patches (~1 m)
-                    float blot = smoothstep(0.3, 0.7, EvoNoise3(p * 1.6 + 2.0));          // 30-50 cm patches: fresh layers over old
-                    albedo *= (0.76 + 0.48 * blot) * lerp(1, 0.74, smoothstep(0.45, 0.65, m3)) * lerp(1, 0.93 + 0.14 * m1, coarse)
-                            * lerp(1, 0.72, pit * fine);
-                    // height: round hand-pressed lumps (no direction to them), kept further out than the fine detail
+                {   // daub (8): mud mixed with chopped grass, pressed on by hand: broad soft strokes, paler where it dried,
+                    // straw flecks lying in it, a few hairline cracks in the driest patches
+                    float dry = smoothstep(0.3, 0.72, EvoNoise3(p * 1.5 + 2.0)), damp = EvoNoise3(p * 0.9 + 11.0);
+                    float h = dot(p, up);                                                   // (strokes run round the wall)
                     float3 q1 = p + t1 * e, q2 = p + t2 * e;
-                    float l0 = EvoNoise3(p * 2.3 + 7.0), l1 = EvoNoise3(q1 * 2.3 + 7.0), l2 = EvoNoise3(q2 * 2.3 + 7.0);
-                    float s0 = EvoNoise3(p * 6.0 + 3.0), s1 = EvoNoise3(q1 * 6.0 + 3.0), s2 = EvoNoise3(q2 * 6.0 + 3.0);
-                    float g1 = (l1 - l0) * 0.075 + (s1 - s0) * 0.02 * coarse;
-                    float g2 = (l2 - l0) * 0.075 + (s2 - s0) * 0.02 * coarse;
+                    float s0 = EvoNoise3(p * 4.2 + up * h * 6.0 + 3.0), s1 = EvoNoise3(q1 * 4.2 + up * dot(q1, up) * 6.0 + 3.0), s2 = EvoNoise3(q2 * 4.2 + up * dot(q2, up) * 6.0 + 3.0);
+                    float l0 = EvoNoise3(p * 1.9 + 7.0), l1 = EvoNoise3(q1 * 1.9 + 7.0), l2 = EvoNoise3(q2 * 1.9 + 7.0);
+                    float g1 = (l1 - l0) * 0.07 + (s1 - s0) * 0.03 * coarse, g2 = (l2 - l0) * 0.07 + (s2 - s0) * 0.03 * coarse;
                     n = normalize(n - (t1 * g1 + t2 * g2) / e);
-                    albedo *= 0.88 + 0.24 * l0;                                          // lump tops dry paler, hollows stay damp
+                    albedo *= lerp(half3(0.8, 0.77, 0.75), half3(1.2, 1.2, 1.18), dry) * lerp(1, 0.8, smoothstep(0.5, 0.7, damp));
+                    albedo *= lerp(1, 0.82 + 0.36 * s0, coarse);
+                    // chopped straw: short pale flecks at two slants
+                    float3 r1 = normalize(up + cross(up, n) * 1.7), r2 = normalize(up - cross(up, n) * 1.1);
+                    float f1 = EvoNoise3(p * 60.0 - r1 * dot(p, r1) * 50.0), f2 = EvoNoise3(p * 60.0 - r2 * dot(p, r2) * 50.0 + 17.0);
+                    float straw = saturate(smoothstep(0.76, 0.84, f1) + smoothstep(0.78, 0.86, f2)) * fine;
+                    albedo = lerp(albedo, albedo * half3(1.55, 1.45, 1.2), straw * 0.8);
+                    // cracks: thin wandering lines, only where it dried hard
+                    float cn = EvoNoise3(p * 5.0 + 21.0) * 0.75 + EvoNoise3(p * 14.0 + 2.0) * 0.25;
+                    float crack = (1 - smoothstep(0.006, 0.022 + fw * 0.6, abs(cn - 0.5))) * smoothstep(0.45, 0.8, dry) * coarse;
+                    albedo *= 1 - 0.42 * crack;
                 }
-                else if (kind < 1.5 || (kind > 5.5 && kind < 6.5))
-                {   // bark (1) and straw (6): long cracks along the grain between slightly raised plates; moss on bark
-                    bool straw = kind > 5.5;
-                    float fibre = straw ? 30.0 : 9.0, crev, plate, c1, p1, c2, p2;
-                    float h0 = EvoBarkH(p, a, fibre, crev, plate);
-                    float h1 = EvoBarkH(p + t1 * e, a, fibre, c1, p1), h2 = EvoBarkH(p + t2 * e, a, fibre, c2, p2);
-                    n = normalize(n - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * (straw ? 0.002 : 0.008) * fine);
-                    albedo *= lerp(1, (straw ? 0.75 : 0.45), crev * fine) * lerp(1, 0.85 + 0.3 * plate, coarse);
-                    if (!straw)
-                    {
-                        // on top of branches and logs, and round the foot of upright trunks (not along a log on the ground)
-                        float upF = saturate((dot(n, up) - 0.45) * 2.5), base = smoothstep(0.45, 0.0, dot(p, up)) * saturate(abs(dot(a, up)) * 2 - 0.6);
-                        float mossN = EvoNoise3(p * 3.1 + 11.0) * 0.7 + EvoNoise3(p * 11.0 + 5.0) * 0.3;
-                        float moss = saturate(max(upF * 0.8, base) * smoothstep(0.5, 0.64, mossN) * 1.4);
-                        albedo = lerp(albedo, EvoLeafHue(_MossCol.rgb) * (0.82 + 0.36 * EvoNoise3(p * 26.0) * fine), moss);
-                        float eM = clamp(fw * 0.75, 0.003, 0.02);
-                        EvoMossBump(albedo, n, p, 22.0, 0.012, moss * coarse, t1, t2, eM);
-                        sheenOut = 0.3 * moss;
-                    }
+                else if (kind > 5.5 && kind < 6.5)
+                {   // straw (6): long cracks along the grain between slightly raised strands
+                    float crev, plate, c1, p1, c2, p2;
+                    float h0 = EvoBarkH(p, a, 30.0, crev, plate);
+                    float h1 = EvoBarkH(p + t1 * e, a, 30.0, c1, p1), h2 = EvoBarkH(p + t2 * e, a, 30.0, c2, p2);
+                    n = normalize(n - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * 0.002 * fine);
+                    albedo *= lerp(1, 0.75, crev * fine) * lerp(1, 0.85 + 0.3 * plate, coarse) * (0.8 + 0.4 * EvoNoise3(p * 5.0 + 3.0));   // (locks of it lighter and darker)
                 }
                 else if (kind < 2.5)
                 {   // cut wood: fine grain along the axis
@@ -578,6 +827,12 @@ Shader "Evolution/VertexLit"
                 {   // rock (3) and earth (7): soft mottling, a fine grain and the odd dark fleck
                     float m1 = EvoNoise3(p * 2.2), m2 = EvoNoise3(p * 9.0 + 4.0), fl = smoothstep(0.78, 0.86, EvoNoise3(p * 34.0 + 9.0));
                     albedo *= (0.86 + 0.2 * m1) * lerp(1, 0.9 + 0.2 * m2, coarse) * lerp(1, 1 - 0.2 * fl, fine);
+                    if (kind < 3.5 && _EvoGroundTexOn > 0.5 && _EvoPlanetR > 0)
+                    {   // as the gravel in the ground: a warmer grey, the foot stained by the earth it sits in
+                        albedo = lerp(albedo, dot(albedo, half3(0.3, 0.55, 0.15)).xxx * half3(0.88, 1.0, 1.0), 0.74);
+                        float foot = 1 - smoothstep(0.0, 0.075, dot(p, up) + (m2 - 0.5) * 0.05);
+                        albedo = lerp(albedo, half3(0.092, 0.072, 0.040), foot * 0.42);
+                    }
                     float h0 = m2, h1 = EvoNoise3((p + t1 * e) * 9.0 + 4.0), h2 = EvoNoise3((p + t2 * e) * 9.0 + 4.0);
                     n = normalize(n - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * 0.012 * coarse);
                 }
@@ -590,6 +845,7 @@ Shader "Evolution/VertexLit"
                 {   // moss (5): the colour this world's plants favour; soft cushions (swollen in the vertex shader too),
                     // velvet over them, a fine fuzz of light and dark and a soft sheen at the edge
                     albedo = EvoLeafHue(albedo);
+                    if (_EvoGroundTexOn > 0.5 && _EvoPlanetR > 0) albedo = EvoMossOlive(EvoMossOlive(albedo)) * lerp(0.75, 1.32, smoothstep(0.0, 0.09, dot(p, up)));   // the ground's olive, darker at the foot
                     float eM = clamp(fw * 0.75, 0.003, 0.02);
                     EvoMossBump(albedo, n, p, 9.0, 0.022, coarse, t1, t2, eM);          // (as the swelling: same cushions)
                     EvoMossBump(albedo, n, p, 30.0, 0.005, fine, t1, t2, eM);           // and small tufts on them
@@ -702,7 +958,7 @@ Shader "Evolution/VertexLit"
                 o.faceWS = float4(TransformObjectToWorldNormal(v.face.xyz), v.face.w);
                 #elif defined(_EVO_FOLIAGE)
                 o.leaf = v.leaf.z > 0 ? float4(v.leaf.xy, 1, v.leaf.w) : float4(v.leaf.x, 0, 0, 0);   // a card; else x 0.3 a crown's core
-                o.surf = float4(v.surf.x, v.surf.x > 0.5 ? normalize(TransformObjectToWorldDir(v.surf.yzw)) : float3(0, 1, 0));
+                o.surf = float4(v.surf.x, v.surf.x > 19.5 ? v.surf.yzw : v.surf.x > 0.5 ? normalize(TransformObjectToWorldDir(v.surf.yzw)) : float3(0, 1, 0));
                 o.surfP = TransformObjectToWorld(v.positionOS.xyz) - TransformObjectToWorld(float3(0, 0, 0));
                 #endif
                 return o;
@@ -730,7 +986,7 @@ Shader "Evolution/VertexLit"
                     cardA = saturate(m / fw + 0.5);                                   // alpha to coverage: soft cut edges
                     cardR = length(i.leaf.xy);
                     // each clump is a little rounded of its own (the crown stays the big ball), and brushed in strokes
-                    if (i.leaf.w < 1.5) n = normalize(n + (UNITY_MATRIX_V[0].xyz * i.leaf.x + UNITY_MATRIX_V[1].xyz * i.leaf.y) * 0.35);   // (a laid card keeps the roof's)
+                    if (i.leaf.w < 1.5 || i.leaf.w > 5.5) n = normalize(n + (UNITY_MATRIX_V[0].xyz * i.leaf.x + UNITY_MATRIX_V[1].xyz * i.leaf.y) * 0.35);   // (a laid card keeps the roof's)
                     stroke = leafId;                                                    // each leaf its own shade
                 }
                 else EvoPondFade(i.positionWS, i.positionCS.xy);
@@ -754,7 +1010,7 @@ Shader "Evolution/VertexLit"
                 #if defined(_EVO_FOLIAGE) && !defined(_EVO_SKIN) && !defined(_EVO_TEXTURED) && !defined(_EVO_GROUND)
                 albedo *= lerp(1, 0.8 + 0.4 * stroke, i.leaf.z);
                 half surfSheen = 0;
-                if (i.surf.x > 0.5) surfSheen = EvoSurfaceDetail(albedo, n, i.surf, i.surfP, EvoUp(i.positionWS));
+                if (i.surf.x > 0.5) surfSheen = EvoSurfaceDetail(albedo, n, i.surf, i.surfP, EvoUp(i.positionWS), normalize(cross(ddy(i.positionWS), ddx(i.positionWS))));
                 #endif
                 float3 dbgSand = 0; float dbgOn = 0;
                 #if defined(_EVO_TEXTURED)
@@ -904,15 +1160,16 @@ Shader "Evolution/VertexLit"
                         float bank = 1 - smoothstep(1.5, 4.5, riverD);                           // a sandy strip along each river
                         dbgSand = float3(beach, bank, low);
                         beach = max(beach, saturate(max(low, bank)) * (1 - wetS) * (1 - rockK) * warm);
+                        if (_EvoGroundTexOn > 0.5) sandC = SRGBToLinear(half3(0.93, 0.79, 0.65) * 0.84) * (1 - 0.3 * smoothstep(-1.5, -0.3, wd));   // damp by the water
                         albedo = lerp(albedo, sandC * (0.95 + 0.1 * EvoNoise(wp * 0.8 + 71)), beach);
                         albedo = lerp(albedo, bedC, wetS);
                         // a river's bed is wet and dark under its water, damp a little way up the bank: bright beach sand there
                         // showed through as pale patches wherever the water ran thin (at junctions, bends)
                         float wetR = (1 - smoothstep(-0.5, 1.2, riverD)) * (1 - rockK);
-                        float dampR = (1 - smoothstep(1.2, 3.2, riverD)) * (1 - wetR) * (1 - rockK);
+                        float dampR = (1 - smoothstep(_EvoGroundTexOn > 0.5 ? 2.5 : 1.2, _EvoGroundTexOn > 0.5 ? 3.3 : 3.2, riverD)) * (1 - wetR) * (1 - rockK);
                         half3 riverBedC = SRGBToLinear(half3(0.40, 0.45, 0.38));   // (matched on screen to the river's water between core and shallows)
                         albedo = lerp(albedo, riverBedC, wetR * 0.9);
-                        albedo *= 1 - 0.3 * dampR;                  // wet sand along the waterline (EvoRiver ends its water ~1.4..2.5 out)
+                        albedo *= 1 - (_EvoGroundTexOn > 0.5 ? 0.42 : 0.3) * dampR;                  // wet sand along the waterline (EvoRiver ends its water ~1.4..2.5 out)
                         sandK = max(sandK, beach);
                         wetK = wetS;                 // (ground.z is the river distance on the planet, not wetness)
                         rockK *= 1 - wetS;
@@ -925,11 +1182,36 @@ Shader "Evolution/VertexLit"
                     float earthK = saturate(sandK + dirtK) * soilK;          // bare earth showing (sand, dirt; grass gaps below)
                     float patchBand = 0;
                     float canopy = 0;
+                    bool matOn = _EvoGroundTexOn > 0.5 && _EvoPlanetR > 0;      // the floor's materials (EvoGroundMat.hlsl)
                     if (_EvoPlanetR > 0 && _EvoCanopyOn > 0)
                     {
                         float3 un = normalize(wp);
                         float2 cuv = float2(atan2(un.z, un.x) * 0.15915494 + 0.5, asin(clamp(un.y, -1, 1)) * 0.31830989 + 0.5);
                         canopy = SAMPLE_TEXTURE2D_LOD(_EvoCanopy, sampler_EvoCanopy, cuv, 0).a;   // (rgb: the woods' colour, for the grass)
+                    }
+                    EvoGMat gm = EvoGMatFlat(), gmSoil = gm, gmThatch = gm;
+                    EvoGMat mats[8]; [unroll] for (int gi = 0; gi < 8; gi++) mats[gi] = gm;
+                    float gnear = 0, gpick = 0, gstone = 0, glit = 0, glitW = 0, gdrift = 0;
+                    float3 gwob = 0; float gn1 = 0.5, gn2 = 0.5, gclump = 0;             // broad noise (3 at 0.7, one at 1.3 and 3.7 a metre), shared by all that wander: noise is what costs here
+                    [branch] if (matOn)
+                    {
+                        gnear = smoothstep(0.05, 0.012, length(fwidth(wp)));             // the materials' heights can still be told apart
+                        gpick = smoothstep(0.42, 0.58, EvoGNoise(wp * 0.31 + 19));
+                        gn1 = EvoGNoise(wp * 1.3 + 3); gn2 = EvoGNoise(wp * 3.7 + 8);
+                        gwob = float3(edgeN, EvoGNoise(wp * 0.7 + 61), EvoGNoise(wp * 0.7 + 67)) - 0.5;
+                        float gn0 = EvoGNoise(wp * 0.27 + 51);
+                        gdrift = smoothstep(0.5, 0.85, gn0 * 0.55 + gn1 * 0.45);
+                        gclump = smoothstep(0.44, 0.56, gn0 * 0.5 + gwob.y * 0.32 + 0.16 + gn1 * 0.18) * 2 - 1;      // -1 or 1, clumps 2 to 5 m across       // where gravel gathers
+                        glitW = saturate(canopy * 1.5 - 0.15) * soilK * (1 - sandK) * (0.35 + 0.65 * smoothstep(0.35, 0.6, gwob.z + 0.5));
+                        float gsand = sandK * soilK;
+                        float want[8] = { soilK * (1 - gpick), soilK * gpick, max(grassK, rockK * landK), gsand * (1 - gpick), gsand * gpick, glitW, max(gdrift * soilK, wetK * landK), rockK * landK };
+                        // (which sheet the textures lie on changes over along a wandering line, not a straight one)
+                        EvoGMatAll(wp, ddx(wp), ddy(wp), normalize(normalize(wp) + gwob * 0.12), normalize(n + gwob * 0.16), want, mats);
+                        gmSoil = EvoGMatPair(mats[EVO_GT_SOIL], mats[EVO_GT_SOIL2], gpick);
+                        gmThatch = mats[EVO_GT_THATCH];
+                        float busy = lerp(0.58, 1.1, smoothstep(0.4, 0.68, gwob.y + 0.5));       // quiet trodden stretches between the crumbly ones
+                        gmSoil.t *= busy; gmSoil.g *= busy;
+                        gm = gmSoil;
                     }
                     if (_EvoPlanetR > 0 && _EvoGrassGround > 0)
                     {
@@ -939,11 +1221,15 @@ Shader "Evolution/VertexLit"
                         // painted, past the meshes. Where a pixel covers several patches they average (no shimmer).
                         float3 pb = normalize(wp) * _EvoPlanetR;
                         float Tg = EvoGroundTemperature(wp), wdG = gWd;
-                        float m = EvoGrassPatch(pb, wdG, Tg, canopy);
+                        float3 pbw = pb;                                      // (its edge wandering half a metre: the patches' noise runs straight along its grid)
+                        pbw += gwob * 2.4;
+                        float m = EvoGrassPatch(pbw, wdG, Tg, canopy);
                         float wetness = smoothstep(-30, -6, wdG);
                         float cut = lerp(0.42, 0.2, wetness) + 0.1 * EvoAridDry(pb, Tg) + 0.12 * canopy;
                         float patchFine = smoothstep(2.5, 0.8, length(fwidth(pb)));
+                        if (matOn) m = saturate(m + ((gn1 - 0.5) * 0.9 * smoothstep(0.22, 0.05, length(fwidth(wp))) + gwob.x * 0.5 + (gn2 - 0.5) * 0.5 * smoothstep(0.1, 0.03, length(fwidth(wp)))) * saturate(m * (1 - m) * 4));
                         m = lerp(saturate(0.5 + (0.5 - cut) * 2.5), m, patchFine);
+                        if (matOn) m = lerp(m, EvoGMatOver(gmSoil.h, gmThatch.h, m, 0.42), gnear);          // thatch fraying over the soil, not a soft edge
                         half3 gBase = EvoGrassBase(wdG, Tg, pb);
                         if (_EvoCanopyOn > 0) gBase = EvoGrassWoodHue(gBase, SAMPLE_TEXTURE2D_LOD(_EvoCanopy, sampler_EvoCanopy, EvoGrassCanopyUV(wp), 0).rgb, 0.9);
                         float camD = distance(_WorldSpaceCameraPos, wp);
@@ -953,14 +1239,26 @@ Shader "Evolution/VertexLit"
                         float gapT = 1 - saturate((camD - 2.5) / 10);                // (eased as the blades' own fade, EvoGrass.shader)
                         half3 patchC = lerp(gBase * half3(0.42, 0.45, 0.28), gBase * 0.72, 1 - gapT * gapT);
                         patchC = lerp(patchC, gBase * 0.92, farK);
-                        float grain = EvoGrassNoise(wp * 6.0) * 0.55 + EvoGrassNoise(wp * 19.0 + 5) * 0.45;
+                        float grain = 0.5;
+                        [branch] if (!matOn) grain = EvoGrassNoise(wp * 6.0) * 0.55 + EvoGrassNoise(wp * 19.0 + 5) * 0.45;
                         // mid-value warm earth (it was the brightest thing in view), painted further by EvoEarth below
-                        half3 dirtC = half3(0.60, 0.47, 0.33) * (0.92 + 0.16 * lerp(0.5, grain, gfade));
+                        half3 dirtC = matOn ? half3(0.50, 0.425, 0.335) : half3(0.60, 0.47, 0.33) * (0.92 + 0.16 * lerp(0.5, grain, gfade));
                         float band = (1 - abs(m * 2 - 1)) * (1 - farK);
+                        if (matOn)
+                        {   // from further off the blades run out: the country's tufts and hollows are painted instead
+                            float broad = smoothstep(14, 45, camD);
+                            m = lerp(m, smoothstep(0.32, 0.68, m), broad * patchFine);
+                            half pl = dot(patchC, half3(0.3, 0.55, 0.15));
+                            patchC = lerp(patchC, pl.xxx, 0.42 * broad) * (1 + (0.11 * gclump + 0.12 * gwob.z) * broad);      // (broad patches only: finer noise lies in streaks on a slope seen flat)
+                            dirtC *= 1 - 0.09 * gclump * broad;
+                            gmThatch.t *= 1 - 0.8 * broad; gmThatch.g *= 1 - 0.7 * broad;
+                        }
+                        if (matOn) { dirtC = lerp(dirtC, patchC, 0.10 + 0.16 * farK); patchC = lerp(patchC, dirtC, 0.14 * farK); }     // one country, not green on orange
                         half3 gc = lerp(dirtC, patchC, m) * (1 - 0.22 * band);
                         albedo = lerp(albedo, SRGBToLinear(gc), grassK);
                         earthK = max(earthK, grassK * (1 - m) * (1 - farK));
                         patchBand = band * grassK;
+                        gm = EvoGMatLerp(gmSoil, gmThatch, m * grassK);
                     }
                     if (_EvoPlanetR > 0)
                     {
@@ -975,7 +1273,7 @@ Shader "Evolution/VertexLit"
                         albedo = lerp(albedo, forestC, under * 0.45) * (1 - 0.12 * under);
                     }
                     float rockMoss = 0;
-                    if (rockK > 0.001)
+                    [branch] if (rockK > 0.001)
                     {
                         // Rock, painted: cool blue-grey (palette 7, as the stones lying on it) a step down in value, warmer
                         // and darker in big patches, streaked down the slope by the rain, the layers' rises in shade, and
@@ -993,6 +1291,7 @@ Shader "Evolution/VertexLit"
                         rc *= 0.9 + 0.18 * streak;
                         float rise;
                         EvoRockLayers(wp, rise);
+                        rise *= 1 - smoothstep(0.86, 1.0, rise);                                    // (back to 0 at the lip: it stepped there, cutting straight lines through the moss)
                         float riseBand = rise * (1 - rise) * 4;                                     // mid-rise: the ledge's face
                         rc *= 1 - 0.08 * riseBand - 0.04 * rise;
                         float Tm = _EvoPlanetR > 0 ? EvoGroundTemperature(wp) : 0.5;
@@ -1009,6 +1308,13 @@ Shader "Evolution/VertexLit"
                         // it grows in cushions: its edge breaks up round them instead of fading smoothly, and it is shaded
                         // down between them and lit on their tops
                         moss = saturate(moss * (0.35 + 1.1 * mdome)) * smoothstep(0.08, 0.3, moss);
+                        if (matOn)
+                        {
+                            moss *= 1 - EvoPathK(normalize(wp) * _EvoPlanetR);               // trodden off the walkways
+                            mossC = EvoMossOlive(mossC);
+                            moss = lerp(moss, smoothstep(0.30, 0.62, moss + (0.5 - mats[EVO_GT_ROCK].h) * 0.6 + (gmThatch.h - 0.62) * 0.9 + (gn2 - 0.5) * 0.35) * saturate(moss * 3), gnear);
+                            rc *= 1 - 0.3 * saturate(moss * (1 - moss) * 4) * gnear;   // the cracks and hollows first, a broken edge
+                        }
                         mossC *= 0.62 + 0.46 * mdome;
                         rc = lerp(rc, mossC, moss * 0.72);
                         rockMoss = moss * 0.72 * rockK;
@@ -1042,8 +1348,37 @@ Shader "Evolution/VertexLit"
                         rockK *= 1 - 0.8 * snowLie; rockMoss *= 1 - snowLie;
                     }
                     #endif
-                    float h0 = EvoGroundHeight(wp, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, grassH, earthK, rockMoss);
-                    if (gfade > 0.001)
+                    float h0 = 0; grassH = 0.5;
+                    [branch] if (!matOn) h0 = EvoGroundHeight(wp, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, grassH, earthK, rockMoss);
+                    [branch] if (matOn)
+                    {
+                        // sand over the soil, litter under the trees, drifts of gravel in the bare earth and along the water
+                        EvoGMat sd = EvoGMatPair(mats[EVO_GT_SAND], mats[EVO_GT_SAND2], gpick), gv = mats[EVO_GT_GRAVEL], rk = mats[EVO_GT_ROCK];
+                        float gsand = sandK * soilK, soilOnly = saturate(1 - grassK * (1 - earthK) - gsand);
+                        gm.g *= 1 - 0.42 * soilOnly;                                                             // (soil is trodden: its crumbs shallow)
+                        if (gsand > 0.004) gm = EvoGMatLerp(gm, sd, EvoGMatOver(gm.h, sd.h, gsand, 0.25));
+                        if (glitW > 0.01) { glit = EvoGMatOver(gm.h, mats[EVO_GT_LITTER].h, glitW * 0.8, 0.12); gm = EvoGMatLerp(gm, mats[EVO_GT_LITTER], glit); }
+                        float grav = max(gdrift * 0.75 * earthK, wetK * landK) * (1 - 0.7 * glit);
+                        if (grav > 0.01) { gstone = EvoGMatOver(gm.h, gv.h, grav * 0.64, 0.06) * smoothstep(0.3, 0.42, gv.h); gm = EvoGMatLerp(gm, gv, gstone); }
+                        float mossy = saturate(rockMoss / max(rockK, 0.01));
+                        rk.g *= 1 - 0.7 * mossy; rk.t *= 1 - 0.6 * mossy;
+                        rk.g += gmThatch.g * 0.55 * mossy; rk.t += gmThatch.t * 0.75 * mossy;           // a short pile on the moss
+                        gm = EvoGMatLerp(gm, rk, rockK * landK);
+                        // broad soft lumps under it all, so the ground isn't a smooth ball with a print on it
+                        float e = max(0.06, length(fwidth(wp)));
+                        float3 t1 = normalize(cross(n, abs(n.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0))), t2 = cross(n, t1);
+                        #define EVO_LUMP(q) (EvoGNoise((q) * 1.1 + 5) * 0.17)
+                        float lumpK = gfade * landK * (1 + rockK) * (1 - 0.85 * soilK * smoothstep(10, 32, distance(_WorldSpaceCameraPos, wp))), l0 = 0;     // (not on far soil or grass: streaks again)
+                        float3 gl = 0;
+                        [branch] if (lumpK > 0.01) l0 = EVO_LUMP(wp);
+                        [branch] if (lumpK > 0.01) gl = (t1 * (EVO_LUMP(wp + t1 * e) - l0) + t2 * (EVO_LUMP(wp + t2 * e) - l0)) / e * lumpK;
+                        float bump = lerp(0.62, 0.72, rockK) * (1 - 0.35 * wetK) * (1 - 0.3 * sandK * soilK);
+                        float3 g = gm.g * bump; g -= n * dot(g, n);
+                        n = normalize(n - g - gl);
+                        indirectAO *= lerp(0.72, 1.06, saturate(gm.h * 1.25));
+                        grassH = gm.h;
+                    }
+                    else if (gfade > 0.001)
                     {
                         float3 t1 = normalize(cross(n, abs(n.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
                         float3 t2 = cross(n, t1);
@@ -1052,8 +1387,26 @@ Shader "Evolution/VertexLit"
                         float h2 = EvoGroundHeight(wp + t2 * e, grassK, sandK, soilK, rockK, landK, dirtK, wetK, canopy, fine, gh_, earthK, rockMoss);
                         n = normalize(n - (t1 * (h1 - h0) + t2 * (h2 - h0)) / e * gfade);
                     }
-                    float mott = EvoNoise(wp * 0.9 + 5);
+                    float mott = matOn ? gwob.z + 0.5 : EvoNoise(wp * 0.9 + 5);
                     albedo *= lerp(1, (0.86 + 0.28 * mott) * (0.9 + 0.12 * grassH), gfade * soilK * (1 - earthK));
+                    [branch] if (matOn)
+                    {
+                        // the same big damp and dry patches, then what the ground is made of: its tone over the biome's
+                        // colour, leaves in the litter, grey stones where they stand out
+                        float big = EvoGNoise(wp * 0.16 + 3) * 0.5 + EvoGNoise(wp * 0.45 + 7) * 0.32 + gn1 * 0.12 + gn2 * 0.06;
+                        float damp = 1 - smoothstep(0.34, 0.55, big), dry = smoothstep(0.58, 0.8, big);
+                        half3 e = albedo;
+                        e = lerp(e, e * half3(0.66, 0.63, 0.60), damp * 0.75);
+                        e = lerp(e, lerp(e, dot(e, half3(0.3, 0.55, 0.15)).xxx, 0.22) * 1.14, dry * 0.7);
+                        e *= 1 - 0.22 * patchBand;
+                        albedo = lerp(albedo, e, earthK);
+                        half3 leafC = lerp(SRGBToLinear(half3(0.27, 0.20, 0.14)), SRGBToLinear(half3(0.54, 0.40, 0.24)), saturate(gm.t * 0.5 + 0.5));
+                        albedo = lerp(albedo, leafC, glit * 0.62);
+                        half3 stoneG = SRGBToLinear(half3(0.56, 0.55, 0.53));
+                        albedo = lerp(albedo, lerp(albedo, stoneG, 0.62), gstone);
+                        albedo = EvoGMatTint(albedo, gm.t, lerp(0.95, 0.8, rockK));
+                    }
+                    else
                     {
                         // bare earth, painted (Savage Planet's warm dirt; STYLE.md: fine detail on soft forms): big soft
                         // patches of damp red-brown and paler dry ground a few metres across, mottling between, then fine
@@ -1077,8 +1430,9 @@ Shader "Evolution/VertexLit"
                         indirectAO *= 1 - 0.2 * pb.y * coarseK;
                         albedo = lerp(albedo, e, earthK);
                     }
-                    albedo *= lerp(1, 0.94 + 0.12 * EvoNoise(wp * 6.0 + 9), gfade * rockK);   // a fine grain close up
+                    if (!matOn) albedo *= lerp(1, 0.94 + 0.12 * EvoNoise(wp * 6.0 + 9), gfade * rockK);   // a fine grain close up
                     volcEmit = EvoVolcanoGround(albedo, wp, groundRock);     // a volcano's dark cone, its crater's glow (EvoBurn.hlsl)
+                    EvoContactApply(albedo, wp);                            // soft shade round what stands in the camps
                     EvoTerritoryApply(albedo, wp);                          // the tribes' land (EvoTerritory.hlsl)
                 }
                 #endif

@@ -74,6 +74,10 @@ namespace EvolutionReplay.Sim
         public bool shapeMating = true;           // mates are chosen by body plan as well as by the signal hue (SimKernel.ShapeMatch)
         public int crowdN = 1000;                 // a young whose kind has more than this many living animals ...
         public double crowdMut = 2.0;             // ... has its genes mutated this many times as often (SimKernel.CrowdOf; 1 = off)
+        // local crowding (SimKernel.KinNear): how many grown animals of a kind a patch of radius kinCapR holds (0 = no cap);
+        // kinCount 0 any animal, 1 same diet and hue, 2 same diet, weighed by likeness of build; kinStress 0: no young past
+        // the cap, else the extra upkeep for each cap's worth too many
+        public double kinCap, kinCapR = 25.0, kinStress = 1.0; public int kinCount = 1;
         public double shapeWidth0 = 2.0;          // founders' shape_width: how much unlikeness of build they put up with in a mate
         public bool mating = true;                    // breeders look for a look-alike mate near them (genes and brain units from both); alone after a wait
         public bool siteFidelity = true;          // with no clutch, the own-nest inputs point to where it last nested (or was born): an evolved pull home
@@ -158,8 +162,11 @@ namespace EvolutionReplay.Sim
         /// <summary>The water worked out again mid-epoch after the player reshaped the land (SimRun.Terra): it replaces the
         /// newest epoch's (no new epoch starts).</summary>
         public (sbyte[] frame, short[] surf, List<ReplayData.DamP> dams, sbyte[] still, float[] rivers)? waterRedo;
+        /// <summary>Playing together: called before the feed is emptied (what the guests haven't had goes to them).</summary>
+        public Action clearing;
         public void Clear()
         {
+            clearing?.Invoke();
             snapshots.Clear(); births.Clear(); deaths.Clear(); kills.Clear(); story.Clear(); events.Clear(); plants.Clear(); nests.Clear(); bushTrack.Clear(); water.Clear();
             waterRedo = null;
         }
@@ -285,6 +292,7 @@ namespace EvolutionReplay.Sim
             k.nb = NB; k.rainOn = c.rainMap;
             k.wsd = new NativeArray<float>(wsd, P); k.wnear = new NativeArray<float>(wnear, P); k.fresh = new NativeArray<float>(fresh, P);
             ShapeVolcanoes();                                   // (fire: the volcanoes are part of the land, before it is recorded)
+            landHash = HashLand(water.E);                       // (SimRun.Save)
             k.elev = new NativeArray<double>(water.E, P); k.grad = new NativeArray<double>(water.G, P);
             WriteFloats(Path.Combine(c.outDir, "elevation.bin"), water.E);
             wsurf = new BinaryWriter(Out(Path.Combine(c.outDir, "water_surf.bin"))); WriteShorts(wsurf, PlanetWater.QuantizeSurf(wsurf0));
@@ -345,7 +353,10 @@ namespace EvolutionReplay.Sim
                         }
                     if (crowded) continue;
                     placedF.Add((p[0], p[1], p[2], r, type == 0));
-                    founderType[b] = type;
+                    // by the water: small trees are willows, and every other bush a large-leaved plant (monsteras where it
+                    // is hot, ferns elsewhere)
+                    bool damp = fresh[WCell(p)] > WILLOW_WATER;
+                    founderType[b] = damp && type == 1 ? 3 : damp && type == 0 && b % 2 == 0 ? (cellTemp[WCell(p)] > 0.6 ? 5 : 4) : type;
                     if (type == 0) { kind = K_BUSH; f = rng.Uniform(0.5, 1.5); }
                     else { kind = K_TREE; f = rng.Uniform(0.5, 1.5) * 2.0; }
                 }
@@ -464,7 +475,7 @@ namespace EvolutionReplay.Sim
             k.mateEvery = c.mateEvery > 0 ? c.mateEvery : 1;
             k.eyes = c.eyes; k.fovea = c.fovea; k.nbrSense = c.nbrSense; k.alignConfuse = c.alignConfuse; k.halfSense = c.halfSense;
             k.prSeed = (ulong)(c.lifeSeed != 0 ? c.lifeSeed * 7919L + c.seed : c.seed) * 0x9E3779B97F4A7C15UL + 12345UL;
-            k.niches = c.niches; k.preyNonKin = c.preyNonKin; k.mimicImmune = c.mimicImmune; k.shapeMating = c.shapeMating; k.crowdN = c.crowdN; k.crowdMut = c.crowdMut; k.satiation = c.satiation; k.meatSmell = c.meatSmell; k.meatBreed = c.meatBreed; k.meatStore = c.meatStore; k.meatValue = c.meatValue; k.mating = c.mating; k.scavenge = c.scavenge; k.siteFid = c.siteFidelity; k.homeRange = c.homeRange; k.mateSite = c.mateSite; k.toxOn = c.toxins; k.toxHarm = c.toxinHarm; k.leafSel = Math.Max(0.0, Math.Min(1.0, c.leafLight)); k.skinBite = c.skinBite; k.learnOn = c.learning; k.keepIO = c.imitation || c.learning; k.seeDiet = c.seeDiet; k.learnBase = c.learnBaseline; k.learnMeals = c.learnMeals; k.learnFear = c.learnFear; k.learnUpkeep = c.learnUpkeep;
+            k.niches = c.niches; k.preyNonKin = c.preyNonKin; k.mimicImmune = c.mimicImmune; k.shapeMating = c.shapeMating; k.crowdN = c.crowdN; k.crowdMut = c.crowdMut; k.kinCap = c.kinCap; k.kinCapR = c.kinCapR; k.kinStress = c.kinStress; k.kinCount = c.kinCount; k.satiation = c.satiation; k.meatSmell = c.meatSmell; k.meatBreed = c.meatBreed; k.meatStore = c.meatStore; k.meatValue = c.meatValue; k.mating = c.mating; k.scavenge = c.scavenge; k.siteFid = c.siteFidelity; k.homeRange = c.homeRange; k.mateSite = c.mateSite; k.toxOn = c.toxins; k.toxHarm = c.toxinHarm; k.leafSel = Math.Max(0.0, Math.Min(1.0, c.leafLight)); k.skinBite = c.skinBite; k.learnOn = c.learning; k.keepIO = c.imitation || c.learning; k.seeDiet = c.seeDiet; k.learnBase = c.learnBaseline; k.learnMeals = c.learnMeals; k.learnFear = c.learnFear; k.learnUpkeep = c.learnUpkeep;
 
             // ---------------------------------------------------------------- recorder
             storyF = new BinaryWriter(Out(Path.Combine(c.outDir, "story.bin")));
@@ -520,7 +531,7 @@ namespace EvolutionReplay.Sim
             k.grp = new NativeArray<float>(N * 4, P);
             k.scanI = new NativeArray<int>(N * SimKernel.SCI, P); k.scanD = new NativeArray<double>(N * SimKernel.SCD, P);
             k.toxTaken = new NativeArray<double>(N, P);
-            k.ctrlUse = new NativeArray<double>(SimKernel.CU_N, P);
+            k.ctrlUse = new NativeArray<double>(SimKernel.CU_LEN, P);
             k.tgtIn = new NativeArray<float>(N * NI, P); k.tgtB = new NativeArray<long>(N, P); k.tgtU = new NativeArray<long>(N, P); k.tgtUsed = new NativeArray<bool>(N, P); k.mealAvg = new NativeArray<double>(N, P);
             k.callCol = new NativeArray<float>(N * 3, P); k.scratchIn = new NativeArray<float>(NI, P); k.callOk = new NativeArray<bool>(N, P);
             k.callT = new NativeArray<long>(N, P); k.painT = new NativeArray<long>(N, P); k.lessonFrom = new NativeArray<long>(N, P); k.lessonT = new NativeArray<long>(N, P); k.heard = new NativeArray<int>(N, P);
@@ -558,9 +569,9 @@ namespace EvolutionReplay.Sim
             k.mateGenes = new NativeArray<double>(N * NG, P); k.pregMate = new NativeArray<bool>(N, P);
             k.pregMateId = new NativeArray<long>(N, P);
             k.homeBound = new NativeArray<bool>(N, P); k.rally = new NativeArray<long>(N, P);
-            k.tribeOf = new NativeArray<int>(N, P); k.tribeMode = new NativeArray<int>(SimKernel.NTRIBE, P);
-            k.tribeHome = new NativeArray<double>(SimKernel.NTRIBE * 3, P); k.tribeGoal = new NativeArray<double>(SimKernel.NTRIBE * 3, P);
-            k.tribeStolen = new NativeArray<double>(SimKernel.NTRIBE, P);
+            k.tribeOf = new NativeArray<int>(N, P); k.tribeMode = new NativeArray<int>(SimKernel.NTRIBE * 2, P);      // the modes, then whom each is raiding (FOE_AT)
+            k.tribeHome = new NativeArray<double>(SimKernel.TRIBE_HOME_LEN, P);
+            k.tribeStolen = new NativeArray<double>(SimKernel.NTRIBE * 2 + 2, P);      // food raided, then the war dead (WAR_DEAD_AT; the player last), then the player's loot (LOOT_PLAYER)
             k.intake = new NativeArray<double>(N, P);
             k.plankS = new NativeArray<double>(nwc, P); k.plankT = new NativeArray<long>(nwc, P);
             for (int c = 0; c < nwc; c++) k.plankT[c] = -1;                // full everywhere to start
@@ -607,7 +618,7 @@ namespace EvolutionReplay.Sim
             k.clim.wdirs.Dispose(); k.clim.wfreq.Dispose(); k.clim.wspeed.Dispose(); k.clim.phase.Dispose();
             k.rng.mt.Dispose(); k.rng.meta.Dispose(); k.rng.gauss.Dispose();
             water.Dispose();
-            DisposeImitation();
+            DisposeImitation(); MirrorDispose();
             foreach (var s in new IDisposable[] { wframes, wsurf, wstill, wrivers, btrack, births, storyF, lineage, nestsF, evf, census, replayF, brainLog, ethLog, matingsF, convertsF, treeF, fireF }) s?.Dispose();
         }
         static bool IsCreated(object v) => (bool)(v.GetType().GetProperty("IsCreated")?.GetValue(v) ?? false);
@@ -732,6 +743,7 @@ namespace EvolutionReplay.Sim
 
         public void SetClearings(List<(double x, double y, double z, double r)> sites)
         {
+            if (mirror) return;
             clearings.Clear(); clearings.AddRange(sites);
             for (int b = 0; b < NB; b++)
             {
@@ -1329,6 +1341,7 @@ namespace EvolutionReplay.Sim
         /// takes from chains too: the studio's features). The player's control moves to it. Returns the new animal's id.</summary>
         public long Remake(int s, double[] chains, System.Collections.Generic.IReadOnlyList<int> extra = null)
         {
+            if (mirror) return k.ids[s];                           // (a guest's body is the host's to change)
             Settle();
             long old = k.ids[s];
             WriteDeath(s, CAUSE_REMADE, tick);                     // the old body, as it was, for the species analysis
@@ -1359,7 +1372,7 @@ namespace EvolutionReplay.Sim
         JobHandle tickJobs; bool tickInFlight;
         public bool InFlight => tickInFlight;
         public void Settle() { if (tickInFlight) EndTick(); }
-        public void Tick() { Settle(); BeginTick(); EndTick(); }
+        public void Tick() { if (mirror) return; Settle(); BeginTick(); EndTick(); }
 
         public void BeginTick()
         {
@@ -1501,6 +1514,7 @@ namespace EvolutionReplay.Sim
             SimProf.Lap(SimProf.CENSUS, ref t0);
             BrainTick(nEv);
             SimProf.Lap(SimProf.BRAIN, ref t0);
+            mirrorTicked?.Invoke();                    // playing together: what this tick changed, for the guests
         }
 
         // The water epoch is worked out ahead: WATER_LEAD ticks early the streams move on (Evolve, main thread: it is quick

@@ -94,6 +94,7 @@ namespace EvolutionReplay.Sim
             if (cells.Count == 0) return;
             var E = water.E; var G = water.G; var T = water.T; int TW = PlanetWater.TW;
             tChangedMark ??= new bool[nwc];
+            landEdited ??= new bool[nwc]; foreach (int c in cells) landEdited[c] = true;        // (SimRun.Save)
             // the cells and their neighbours: their gradients lean on the changed heights
             tExt.Clear();
             tMark ??= new int[nwc];
@@ -145,6 +146,7 @@ namespace EvolutionReplay.Sim
         /// (after a short pause once the editing stops, and not alongside an epoch's), and goes in when it is done.</summary>
         public void TerraFrame()
         {
+            if (mirror) return;                                    // (a guest's land and water come from the host)
             FlushTerraWater();
             if (water.Filling)
             {   // holes filling: their levels rise with the sim's time (paused, they wait)

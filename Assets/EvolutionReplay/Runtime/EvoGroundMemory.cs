@@ -23,6 +23,8 @@ namespace EvolutionReplay
         public bool homeOn; public Vector3 homeP; public float homeR = 5f;
         // the village's walkways (live play, set by EvoReplayDirector.CampPaths): curving paths as short segments (a, b,
         // w the half width, m) and open clearings (p, r) round the busy spots; the ground cover reads both as trodden earth
+        /// <summary>How many of `paths`, the first ones, you laid yourself.</summary>
+        public int ownPaths;
         public readonly System.Collections.Generic.List<(Vector3 a, Vector3 b, float w)> paths = new System.Collections.Generic.List<(Vector3, Vector3, float)>();
         public readonly System.Collections.Generic.List<(Vector3 p, float r)> clearings = new System.Collections.Generic.List<(Vector3, float)>();
         /// <summary>A walkway's traffic inside it; it frays out over PathFray (m) past its edge.</summary>

@@ -9,6 +9,8 @@ namespace EvolutionReplay
     /// cool pale grey, the distance and sky a white haze), except an island round your animal: a column `keep` wide and
     /// `keepHeight` tall above its feet stays in colour, so it stands on its own patch of real ground. The paper spreads
     /// out from the animal as a wave (wave = its radius in metres) so going in and out is a wipe through the world.
+    /// Editing the village (EvoReplayDirector.Town) keeps your tribe's land in colour instead (`land`): the circles the
+    /// territory line is drawn from (EvoTerritory.hlsl, _EvoTerr), at any height over them; its marks are drawn over the paper.
     /// A full-screen pass on the main camera, from the depth buffer (each pixel's world position), injected into URP each
     /// frame like EvoTiltShift.</summary>
     public sealed class EvoPaper : System.IDisposable
@@ -18,18 +20,21 @@ namespace EvolutionReplay
         public Vector3 up = Vector3.up;
         public float keep = 1.2f, keepHeight = 2f, wave = 0f, amount = 1f;
 
+        public bool land;               // your tribe's land stays in colour, not a column
+        public EvoToolOverlay marks;    // drawn over the paper, in their own colours (null: none)
+
         public bool Available => mat != null;
         readonly Camera cam;
         readonly Material mat;
         readonly Pass pass;
         static readonly int CentreId = Shader.PropertyToID("_PaperCentre"), UpId = Shader.PropertyToID("_PaperUp"),
-                            KeepId = Shader.PropertyToID("_PaperKeep"), WaveId = Shader.PropertyToID("_PaperWave");
+                            KeepId = Shader.PropertyToID("_PaperKeep"), LandId = Shader.PropertyToID("_PaperLand"), WaveId = Shader.PropertyToID("_PaperWave");
 
-        sealed class PassData { public TextureHandle src; public Material mat; }
+        sealed class PassData { public TextureHandle src; public Material mat; public EvoToolOverlay marks; }
 
         sealed class Pass : ScriptableRenderPass
         {
-            public Material mat;
+            public Material mat; public EvoToolOverlay marks;
 
             public Pass()
             {
@@ -48,11 +53,12 @@ namespace EvolutionReplay
                 TextureHandle dst = renderGraph.CreateTexture(desc);
                 using (var b = renderGraph.AddRasterRenderPass<PassData>("Evo Paper", out var pd))
                 {
-                    pd.src = src; pd.mat = mat;
+                    pd.src = src; pd.mat = mat; pd.marks = marks;
                     b.UseTexture(src);
                     if (res.cameraDepthTexture.IsValid()) b.UseTexture(res.cameraDepthTexture);
                     b.SetRenderAttachment(dst, 0);
-                    b.SetRenderFunc((PassData d, RasterGraphContext ctx) => Blitter.BlitTexture(ctx.cmd, d.src, new Vector4(1, 1, 0, 0), d.mat, 0));
+                    if (marks != null) b.SetRenderAttachmentDepth(res.activeDepthTexture, AccessFlags.Read);
+                    b.SetRenderFunc((PassData d, RasterGraphContext ctx) => { Blitter.BlitTexture(ctx.cmd, d.src, new Vector4(1, 1, 0, 0), d.mat, 0); d.marks?.DrawTo(ctx.cmd); });
                 }
                 res.cameraColor = dst;
             }
@@ -73,7 +79,8 @@ namespace EvolutionReplay
             mat.SetVector(CentreId, centre);
             mat.SetVector(UpId, up.normalized);
             mat.SetVector(KeepId, new Vector4(keep, keepHeight, amount, 0));
-            mat.SetFloat(WaveId, wave);
+            mat.SetFloat(WaveId, wave); mat.SetFloat(LandId, land ? 1f : 0f);
+            pass.marks = land ? marks : null;
             c.GetUniversalAdditionalCameraData()?.scriptableRenderer?.EnqueuePass(pass);
         }
 

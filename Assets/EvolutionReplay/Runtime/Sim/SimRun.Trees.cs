@@ -33,7 +33,8 @@ namespace EvolutionReplay.Sim
         const double FOUNDER_SCATTER = 0.5;
         const int FOUNDER_GROVES = 120;
         static readonly double[] FOUNDER_CROWN = { 0.8, 1.1, 3.0 };
-        int[] founderType;                 // per founder slot: 0 bush, 1 small tree, 2 jungle tree (onlyTrees)
+        const double WILLOW_WATER = -12.0; // a small-tree founder this near fresh water (the fresh field) is a willow
+        int[] founderType;                 // per founder slot: 0 bush, 1 small tree, 2 jungle tree, 3 willow, 4 fern, 5 monstera
         /// <summary>How grown each plant is (0..1): sprouts start at SPROUT and grow over GrowTicks; a sapling under the
         /// crown of a taller grown tree is suppressed (doesn't grow) until that tree dies. Saplings bear little, don't
         /// seed, hold their fruit low and stay out of the light competition. Null without lTrees.</summary>
@@ -51,13 +52,14 @@ namespace EvolutionReplay.Sim
         {
             if (k.bkind[b] == K_BUSH)
             {
+                if (founderType != null && founderType[b] >= 4) return founderType[b] == 5 ? TreeGenome.Monstera() : TreeGenome.Fern();
                 var bush = TreeGenome.Bush();
                 // food niches: thorn scrub on dry ground, as the old thorn plants grew (its thorns evolve from there)
                 if (cfg.niches && fresh[WCell(b)] < -32.0 && trng.NextDouble() < THORN_SCRUB)
                     bush.traits[0].spikiness = bush.traits[1].spikiness = 0.7;
                 return bush;
             }
-            if (founderType != null) return founderType[b] == 2 ? TreeGenome.JungleTree() : TreeGenome.SmallTree();
+            if (founderType != null) return founderType[b] == 2 ? TreeGenome.JungleTree() : founderType[b] == 3 ? TreeGenome.Willow() : TreeGenome.SmallTree();
             double warm = cellTemp[WCell(b)];
             return trng.NextDouble() < (warm > 0.6 ? 0.5 : 0.15) ? TreeGenome.JungleTree() : TreeGenome.SmallTree();
         }

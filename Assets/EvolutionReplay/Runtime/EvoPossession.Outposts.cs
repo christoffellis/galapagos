@@ -30,10 +30,10 @@ namespace EvolutionReplay
             if (Time.realtimeSinceStartup < popCountAt) return;
             popCountAt = Time.realtimeSinceStartup + 0.5f;
             ref var k = ref run.k;
-            int n = 0;
-            for (int j = 0; j < SimKernel.MAXN; j++) if (k.alive[j] && k.homeBound[j]) n++;
+            int n = 0, old = 0;
+            for (int j = 0; j < SimKernel.MAXN; j++) if (k.alive[j] && k.homeBound[j]) { n++; if (tribes.PlayerTribe && k.age[j] >= SimKernel.ELDER) old++; }
             TribePop = n;
-            k.homeFull = n >= TribeCap;
+            k.homeFull = n - old >= TribeCap;       // (a tribe's elders make room for its children, or a village all of an age would go all at once)
             VillageTick(run);
         }
 
@@ -91,7 +91,8 @@ namespace EvolutionReplay
             return k.homeOn && SimPlanet.Dist3(k.pos[slot * 3], k.pos[slot * 3 + 1], k.pos[slot * 3 + 2], k.homeX, k.homeY, k.homeZ) < NestAt;
         }
 
-        static readonly EvoIcons.Icon[] NestIcons = { EvoIcons.Icon.BuildPath, EvoIcons.Icon.BuildAxe, EvoIcons.Icon.BuildTorch };
-        static readonly string[] NestAbout = { "wear paths where you want them", "pick trees to fell, and clear the fallen wood", "place and move your torches from above" };
+        static readonly EvoIcons.Icon[] NestIcons = { EvoIcons.Icon.TownEdit, EvoIcons.Icon.BuildWorkshop };
+        static readonly string[] NestAbout = { "move buildings, lay paths, fell trees",
+                                               "work what your tribe has thrown into the nest, and find out what it can become" };
     }
 }

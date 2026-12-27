@@ -277,6 +277,8 @@ namespace EvolutionReplay
             y += 46 * u;
 
             if (GlassIconButton(new Rect(x, y, 240 * u, 62 * u), MenuIcons.Egg, startAsCreature ? "Hatch" : "Watch", EvoUI.Teal, u, true, 26)) BeginFromMenu();
+            if (GlassButton(new Rect(x + 256 * u, y, w - 256 * u, 62 * u), "Play together", tint, u)) Online.OpenTogether();
+            if (GlassButton(new Rect(x, y + 74 * u, w, 46 * u), "Your saved worlds", tint, u)) OpenWorlds();
             GUI.enabled = true;
 
         TopRight:

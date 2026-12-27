@@ -79,7 +79,7 @@ namespace EvolutionReplay.Sim
                     continue;
                 }
                 if (diet >= REVIVE_PLANT || k.age[i] < 100 || k.age[i] > REVIVE_MAX_AGE || k.preg[i] > 0 || k.nestOf[i] >= 0) continue;
-                if (k.ctrlOn && i == k.ctrlSlot && k.ids[i] == k.ctrlId) continue;     // never the player's own animal
+                if (k.IsPlayer(i)) continue;     // never a player's own animal
                 if (best < 0 || kidsArr[i] > kidsArr[best] || (kidsArr[i] == kidsArr[best] && score[i] > score[best])) best = i;
             }
             if (!sawHunter || best < 0) return;
@@ -108,6 +108,7 @@ namespace EvolutionReplay.Sim
             RewireHunter(k.brain, o);
             RewireHunter(k.gbrain, o);
             DerivedManaged(i);
+            MirrorAgain(i);
             k.energy[i] = Math.Max(k.energy[i], 0.7 * k.stats[i * NS + 3]);
             convertsF.Write((int)tick); convertsF.Write((int)k.ids[i]);
             converts++;

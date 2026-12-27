@@ -21,6 +21,7 @@ namespace EvolutionReplay
             var n = world.nests;
             if (n == null) return;
             bool live = liveRun != null;
+            StyleVisuals(n, HomeCulture(homeOn, homeU), live); n.colonyCulture = ColonyCulture;
             for (int c = 0; c < SimKernel.NCAMP; c++)
             {
                 n.campOn[c] = live && possess.campOn[c]; n.campP[c] = possess.campAt[c]; n.campBuildT[c] = possess.CampBuildT(c);
@@ -35,6 +36,7 @@ namespace EvolutionReplay
                 world.fire.torchTips.Clear(); world.fire.torchTips.AddRange(n.torchTips);
                 world.fire.torchTints.Clear(); world.fire.torchTints.AddRange(n.torchTipC);
                 world.fire.torchSizes.Clear(); world.fire.torchSizes.AddRange(n.torchTipS);
+                world.fire.doorGlow.Clear(); world.fire.doorGlow.AddRange(n.doorGlow);
             }
             int penC = live ? (possess.wallKind == SimKernel.CAMP_PEN ? possess.penTorchPick : possess.penTorch) : -1;
             n.penTorchOn = penC >= 0; n.penTorchC = penC >= 0 ? EvoPossession.TorchColor(penC) : default;
@@ -49,11 +51,15 @@ namespace EvolutionReplay
                 if ((wp - weirAtSeen).sqrMagnitude > 0.01f) { weirAtSeen = wp; n.weirDown = Downstream(wp); }
             }
             else { n.weirDown = Vector3.zero; weirAtSeen = Vector3.zero; }
-            n.hutP.Clear(); n.hutT.Clear(); n.hutC.Clear();
+            n.hutP.Clear(); n.hutT.Clear();
             if (live) for (int q = 0; q < possess.huts.Count; q++)
-                { n.hutP.Add(possess.huts[q]); n.hutT.Add(Time.realtimeSinceStartup - possess.hutMadeAt[q]); n.hutC.Add(HutLeaf(q, possess.huts[q])); }
+                { n.hutP.Add(possess.huts[q]); n.hutT.Add(Time.realtimeSinceStartup - possess.hutMadeAt[q]); }
+            n.campFace = live ? possess.campFace : null; n.hutFace = live ? possess.hutFace : null; n.outpostFace = live ? possess.outpostFace : null;
+            n.homeFace = live ? possess.nestFace : default; n.hearthFace = live ? possess.hearthFace : default; n.larderFace = live ? possess.larderFace : default;
+            n.middenFace = live ? possess.middenFace : default; n.woodFace = live ? possess.woodFace : default; possess.weirDownNow = n.weirDown;
             n.woodN = live && homeOn ? possess.felled.Count : 0;
-            if (n.woodN > 0) n.woodP = WoodpileAt(homeU, out n.woodFrom);
+            if (n.woodN > 0) { n.woodP = WoodKept(homeU, out n.woodFrom); possess.woodNow = n.woodP; possess.woodFromNow = n.woodFrom; if (possess.woodMoved is Vector3 wm) n.woodP = wm; }
+            possess.woodUp = n.woodN > 0; possess.middenUp = n.middenOn;
             CarryingTick();
             n.outpostP.Clear(); n.outpostT.Clear();
             if (live) for (int q = 0; q < possess.outposts.Count; q++) { n.outpostP.Add(possess.outposts[q]); n.outpostT.Add(Time.realtimeSinceStartup - possess.outpostMadeAt[q]); }
@@ -64,7 +70,7 @@ namespace EvolutionReplay
                 world.cover.woodFree.Clear(); world.cover.woodFree.AddRange(possess.woodCleared);
                 if (changed) foreach (var (p, r) in possess.woodCleared) world.cover.InvalidateNear(p, r + 2f);
             }
-            bool walling = liveView && possess.Active && possess.Walling;
+            bool walling = liveView && possess.Active && (possess.Walling || possess.Planning) && possess.wallKind >= 0;
             n.draftKind = walling ? possess.wallKind : -1; n.draft = possess.wallDraft; n.draftClosed = possess.wallDraftClosed;
             n.draftHoverOn = walling && wallHoverOn && (wallHoverWhy == null); n.draftHover = wallHover;
             if (n.draftHoverOn && possess.WallClosing(wallHover)) n.draftHover = possess.wallDraft[0];
@@ -98,8 +104,8 @@ namespace EvolutionReplay
             if (!homeOn) { n.middenOn = false; return; }
             if (middenPlaced && (middenHome - homeU).sqrMagnitude > 4f) { middenPlaced = false; middenFood = 0f; }    // a new home: a new midden
             if (middenFood < MiddenFrom) { n.middenOn = false; return; }
-            if (!middenPlaced) { middenAt = MiddenSpot(homeU); middenHome = homeU; middenPlaced = true; }
-            n.middenOn = true; n.middenP = middenAt;
+            if (!middenPlaced || (!possess.middenMoved.HasValue && possess.NearHutPublic(middenAt, 0.9f))) { middenAt = MiddenSpot(homeU); middenHome = homeU; middenPlaced = true; }
+            n.middenOn = true; possess.middenNow = middenAt; n.middenP = possess.middenMoved ?? middenAt; possess.middenUp = true;
             n.middenSize = Mathf.Lerp(0.45f, 1.25f, Mathf.Clamp01((middenFood - MiddenFrom) / MiddenFull));
         }
 
@@ -107,14 +113,21 @@ namespace EvolutionReplay
         Vector3 MiddenSpot(Vector3 homeU)
         {
             EvoPlanet.Frame(homeU, out var east, out var north, out _);
-            for (int q = 0; q < 12; q++)
+            for (int q = 0; q < 48; q++)
             {
                 float a = (200f + q * 67f) * Mathf.Deg2Rad;
-                var p = homeU + (east * Mathf.Cos(a) + north * Mathf.Sin(a)) * 9f;
+                var p = homeU + (east * Mathf.Cos(a) + north * Mathf.Sin(a)) * (9f + 2.5f * (q / 12));
                 if (world.SpotAt(p).wet) continue;
                 bool clear = !(possess.hearthOn && (possess.hearthAt - p).magnitude < 4f) && !(possess.larderOn && (possess.larderAt - p).magnitude < 3.5f);
                 for (int c = 0; c < SimKernel.NCAMP && clear; c++)
                     if (possess.campOn[c] && (possess.campAt[c] - p).magnitude < EvoPossession.CampSize[c] + 2f) clear = false;
+                if (possess.NearHutPublic(p, 1.9f)) clear = false;
+                foreach (var w in possess.walls)                    // (nor on a wall or fence that was drawn out)
+                    for (int c = 0; w != null && c < w.Count && clear; c++)
+                    {
+                        Vector3 a0 = w[c], ab = w[(c + 1) % w.Count] - a0;
+                        if ((a0 + ab * Mathf.Clamp01(Vector3.Dot(p - a0, ab) / Mathf.Max(1e-4f, ab.sqrMagnitude)) - p).magnitude < 2.2f) clear = false;
+                    }
                 if (clear) return p;
             }
             return homeU + east * 9f;
@@ -127,23 +140,35 @@ namespace EvolutionReplay
             for (int c = 0; c < SimKernel.NCAMP; c++)
                 if (possess.campOn[c] && c != SimKernel.CAMP_WEIR && c != SimKernel.CAMP_MARKER && !possess.Walled(c))
                     pads.Add(new EvoWorld.Pad(possess.campAt[c], EvoPossession.CampSize[c] * (c == SimKernel.CAMP_PEN ? 0.95f : 0.9f), 2.5f));
-            foreach (var h in possess.huts) pads.Add(new EvoWorld.Pad(h, 1.5f, 2.5f));
+            for (int q = 0; q < possess.huts.Count; q++) if (world.nests == null || !world.nests.Afloat(possess.huts[q])) pads.Add(new EvoWorld.Pad(possess.huts[q], HutPad(q), 2.5f));
+            if (world.nests != null && world.nests.middenOn) pads.Add(new EvoWorld.Pad(world.nests.middenP, 1.3f, 2f));
         }
 
-        /// <summary>Where the felled wood is stacked: beside the hearth (across from the home side), else beside the home.</summary>
-        // each leaf-thatched hut's leaves: the local woods' colour, looked up once per spot (again if the hut moves)
-        readonly List<Vector3> hutLeafAt = new List<Vector3>();
-        readonly List<Color> hutLeafC = new List<Color>();
-        static readonly Color HutLeafDefault = new Color(0.49f, 0.47f, 0.27f);
-        Color HutLeaf(int q, Vector3 p)
+        /// <summary>How far out a hut's ground is level: as far as a shaped one reaches (not while a shape's being dragged).</summary>
+        float HutPad(int q)
         {
-            while (hutLeafAt.Count <= q) { hutLeafAt.Add(Vector3.zero); hutLeafC.Add(HutLeafDefault); }
-            if ((hutLeafAt[q] - p).sqrMagnitude > 4f)
-            {
-                hutLeafAt[q] = p;
-                hutLeafC[q] = canopy != null ? canopy.LocalLeaf(p, tick, 30f, HutLeafDefault) : HutLeafDefault;
-            }
-            return hutLeafC[q];
+            if (possess.townHeld && q == possess.shaping && q < hutPads.Count) return hutPads[q]; float r = 1.5f; var own = possess.DesignOf(q);
+            if (own != null) foreach (var p in own.pieces) r = Mathf.Max(r, new Vector2(p.x, p.y).magnitude + (p.Oval ? Mathf.Max(p.w, p.d) : new Vector2(p.w, p.d).magnitude) * 0.5f + 0.1f);
+            while (hutPads.Count <= q) hutPads.Add(1.5f); return hutPads[q] = Mathf.Min(r, HutDesign.Reach + 0.3f);
+        }
+        readonly List<float> hutPads = new List<float>();
+
+        /// <summary>Where the felled wood is stacked: beside the hearth (across from the home side), else beside the home.</summary>
+        Vector3 woodKept, woodKeptFrom, woodKeptHome; bool woodKeptOn;
+        /// <summary>The woodpile stays where it was first put while nothing's set on it (WoodpileAt would shift it as huts move).</summary>
+        Vector3 WoodKept(Vector3 homeU, out Vector3 from)
+        {
+            if (!woodKeptOn || (woodKeptHome - homeU).sqrMagnitude > 1f || possess.NearHutPublic(woodKept, 1f) || (possess.hearthOn && (possess.hearthAt - woodKept).magnitude < 2.4f && !possess.townHeld))
+            { woodKept = WoodpileAt(homeU, out woodKeptFrom); woodKeptHome = homeU; woodKeptOn = true; }
+            from = woodKeptFrom; return woodKept;
+        }
+
+        /// <summary>Is a point on your tribe's land (the circles the territory line is drawn from)?</summary>
+        bool OnMyLand(Vector3 p)
+        {
+            int n = Mathf.RoundToInt(Shader.GetGlobalFloat(TerrNId));
+            for (int k = 0; k < n && k < TerrMax; k++) if (terrCol[k].w < 0.5f && ((Vector3)terr[k] - p.normalized * ((Vector3)terr[k]).magnitude).magnitude < terr[k].w) return true;
+            return false;
         }
 
         Vector3 WoodpileAt(Vector3 homeU, out Vector3 from)
@@ -210,15 +235,24 @@ namespace EvolutionReplay
         {
             if (Time.realtimeSinceStartup < carryAt || creatures == null) return;
             carryAt = Time.realtimeSinceStartup + 0.5f;
-            creatures.carrying.Clear();
+            creatures.carrying.Clear(); creatures.carryFish.Clear(); creatures.jobs.Clear(); var nests = world?.nests; if (nests != null) { nests.jobs = creatures.jobs; nests.paddlers.Clear(); }
             if (liveRun == null) return;
             ref var k = ref liveRun.k;
             if (!k.carry.IsCreated) return;
+            if (nests != null)
+            {   // the catch on the decks' lines: by what's in store of it
+                double meat = 0; int hi = (int)k.glob[5]; if (nests.fishing.Count > 0) for (int s = 0; s < hi; s++) if (k.storeFood[s] > 0.0 && k.storeMeat[s] != 0 && k.larderOn && SimPlanet.Dist3(k.storePos[s * 3], k.storePos[s * 3 + 1], k.storePos[s * 3 + 2], k.larderX, k.larderY, k.larderZ) < 12.0) meat += k.storeFood[s];
+                nests.driedFish = Mathf.Min(6, Mathf.CeilToInt((float)meat / 4f));
+            }
             crowdN = 0; crowdSum = Vector3.zero;
             var gather = k.homeOn ? (possess.hearthOn ? EvoPlanet.ToSim(possess.hearthAt) : new Vector3((float)k.homeX, (float)k.homeY, (float)k.homeZ)) : Vector3.zero;
             for (int j = 0; j < SimKernel.MAXN; j++)
             {
                 if (!k.alive[j]) continue;
+                int doing = k.VillagerDoing(j, out bool there);
+                if (doing != SimKernel.VK_NONE && there) creatures.jobs[k.ids[j]] = doing;
+                if ((doing == SimKernel.VK_FISH || doing == SimKernel.VK_LAND) && nests != null) nests.paddlers.Add((int)k.ids[j]);
+                if (doing == SimKernel.VK_LAND && k.carry[j] > 0.0) creatures.carryFish.Add(k.ids[j]);
                 if (k.carry[j] > 0.0) creatures.carrying[k.ids[j]] = k.genes[j * SimKernel.NG + 7] > 0.5;
                 if (k.homeOn && k.homeBound[j] && SimPlanet.Dist3(k.pos[j * 3], k.pos[j * 3 + 1], k.pos[j * 3 + 2], gather.x, gather.y, gather.z) < 14.0)
                 { crowdN++; crowdSum += EvoPlanet.ToUnity(new Vector3((float)k.pos[j * 3], (float)k.pos[j * 3 + 1], (float)k.pos[j * 3 + 2])); }
@@ -261,10 +295,11 @@ namespace EvolutionReplay
         /// home and everything you built; each neighbour's round its home (drawn only as a faint smell).</summary>
         void Territory(bool homeOn, Vector3 homeU)
         {
+            Shader.SetGlobalFloat("_EvoTerrInk", townView && possess.tribeColour != null ? 1f : 0f);
             int n = 0;
             if (liveRun != null && possess.Active && homeOn)
             {
-                Color c = possess.journal?.current != null ? possess.journal.current.colour : Color.white;
+                Color c = possess.tribeColour ?? (possess.journal?.current != null ? possess.journal.current.colour : Color.white);
                 var lc = (Vector4)c.linear; lc.w = 0f;
                 void Add(Vector3 p, float r) { if (n < TerrMax) { terr[n] = new Vector4(p.x, p.y, p.z, r); terrCol[n] = lc; n++; } }
                 int st = possess.journal?.current != null ? Mathf.Clamp(possess.journal.current.stage, 0, 3) : 0;
@@ -334,7 +369,7 @@ namespace EvolutionReplay
 
         /// <summary>One thing the walkways lead to: where, its path's half width (by how busy it is), the clearing round
         /// it (0: none), and how far out from its centre the path stops (a fence, a bed).</summary>
-        struct Stop { public Vector3 p; public float w, clear, stopR; public int wall; }
+        struct Stop { public Vector3 p; public float w, clear, stopR; public int wall; public bool served, hut, afloat; }
 
         /// <summary>Walkways worn the day things go up: a clearing round the home (the nest, the hearth), round each busy
         /// spot (hearth, larder, rack, workshop, granary, marker, each torch), and a curving path to each, as wide as its
@@ -342,6 +377,7 @@ namespace EvolutionReplay
         /// stop closer to home. Paths and clearings melt into one another in the shader (a smooth union).</summary>
         void CampPaths(bool on, Vector3 homeU)
         {
+            if (possess.townHeld) return;                    // (something's in hand: worn anew once it's put down)
             var m = world.cover.memory;
             var stops = new List<Stop>();
             int stage = 0;
@@ -367,21 +403,26 @@ namespace EvolutionReplay
                     }
                     stops.Add(st);
                 }
-                foreach (var t in possess.torches) stops.Add(new Stop { wall = -1, p = t, w = 0.32f, clear = 0.75f });
+                foreach (var t in possess.torches) if (!world.SpotAt(t).wet) stops.Add(new Stop { wall = -1, p = t, w = 0.32f, clear = 0.75f });
                 foreach (var o in possess.outposts) stops.Add(new Stop { wall = -1, p = o, w = 0.6f, clear = 2.4f });
-                foreach (var h in possess.huts)
-                {   // a hut: a path to its door (on the home side) and a little trodden yard before it
-                    var toHome = homeU - h; toHome -= h.normalized * Vector3.Dot(toHome, h.normalized);
-                    var door = h + (toHome.sqrMagnitude > 1e-4f ? toHome.normalized : Vector3.zero) * 1.9f;
-                    stops.Add(new Stop { wall = -1, p = door, w = 0.5f, clear = 0.95f });
+                for (int q = 0; q < possess.huts.Count; q++)
+                {   // a hut: a path to its door (on the home side, unless you turned it) and a little trodden yard before it
+                    var h = possess.huts[q]; var door = possess.DoorSpot(liveRun, q);
+                    bool af = world.nests != null && world.nests.Afloat(h); stops.Add(new Stop { wall = -1, p = door, w = 0.5f, clear = af ? 0f : 0.95f, hut = true, afloat = af });
                 }
             }
             // your own paths, and the one being laid (a smooth curve through its points)
             var own = new List<List<Vector3>>();
             if (on && liveRun != null && possess.Active)
             {
-                own.AddRange(possess.customPaths);
-                if (possess.wallKind == EvoPossession.PlanPath && possess.wallDraft.Count >= 2) own.Add(possess.wallDraft);
+                foreach (var l in possess.customPaths) own.Add(new List<Vector3>(l));
+                if (possess.wallKind == EvoPossession.PlanPath && possess.wallDraft.Count >= 2) own.Add(new List<Vector3>(possess.wallDraft));
+                foreach (var l in own)
+                    for (int end = 0; end < 2; end++)
+                    {   // one that ends by a hut goes on to its door, and is then the way there
+                        var e = end == 0 ? l[0] : l[l.Count - 1]; int at = -1; float bd = 3.5f; for (int q = 0; q < stops.Count; q++) if (stops[q].hut && (stops[q].p - e).magnitude < bd) { bd = (stops[q].p - e).magnitude; at = q; }
+                        if (at < 0) continue; var st = stops[at]; st.served = true; stops[at] = st; if (bd < 0.3f) continue; if (end == 0) l.Insert(0, st.p); else l.Add(st.p);
+                    }
             }
             int sig = on ? 17 + stage + Mathf.RoundToInt(homeU.x * 3f + 7f * homeU.z) + 1013 * possess.wallVersion : 0;
             foreach (var o in own) { sig = sig * 37 + o.Count; foreach (var l in o) sig = sig * 31 + Mathf.RoundToInt(l.x * 3f + 7f * l.z); }
@@ -399,24 +440,57 @@ namespace EvolutionReplay
                 reach = Mathf.Max(reach, (p - homeU).magnitude + r);
             }
             if (on && stops.Count > 0) Clear(homeU, 2.6f + 0.4f * stage);   // the trodden yard round the nest
-            for (int q = 0; q < stops.Count; q++)
+            const float OwnW = 0.7f;                             // (yours first: there's only room for PathMax pieces in all)
+            foreach (var o in own)
+            {   // Catmull-Rom through the points: up to 4 pieces a stretch
+                Vector3 P(int i) => o[Mathf.Clamp(i, 0, o.Count - 1)];
+                Vector3 prev = o[0];
+                for (int s = 0; s + 1 < o.Count; s++)
+                {
+                    int nj = Mathf.Clamp(Mathf.CeilToInt((o[s + 1] - o[s]).magnitude / 1.6f), 1, 4);
+                    for (int j = 1; j <= nj; j++)
+                    {
+                        float t = j / (float)nj, t2 = t * t, t3 = t2 * t;
+                        var pt = 0.5f * (2f * P(s) + (-P(s - 1) + P(s + 1)) * t + (2f * P(s - 1) - 5f * P(s) + 4f * P(s + 1) - P(s + 2)) * t2 + (-P(s - 1) + 3f * P(s) - 3f * P(s + 1) + P(s + 2)) * t3);
+                        if (segs >= PathMax) break;
+                        float w = OwnW * (0.88f + 0.24f * Mathf.PerlinNoise(pt.x * 0.5f, pt.z * 0.5f));
+                        m.paths.Add((prev, pt, w));
+                        pathA[segs] = new Vector4(prev.x, prev.y, prev.z, w); pathB[segs] = new Vector4(pt.x, pt.y, pt.z, 0f); segs++;
+                        reach = Mathf.Max(reach, (pt - homeU).magnitude + w);
+                        prev = pt;
+                    }
+                }
+                foreach (var q in o) world.cover.InvalidateNear(q, 4f);
+            }
+            m.ownPaths = segs;
+            // the rest share what room is left: in pieces of 2.5 m, or as much longer as it takes for all to have a way
+            bool Way(int q, out Vector3 from, out float fromW, out Vector3 to)
             {
-                var e = stops[q]; var from = homeU; float fromW = 0.9f;
-                Clear(e.p, e.clear);
+                var e = stops[q]; from = homeU; fromW = 0.9f;
+                if (e.afloat)
+                {   // out on the water: from the nearest hut that's nearer home
+                    foreach (var o in stops) if (o.hut && (o.p - homeU).magnitude < (e.p - homeU).magnitude - 0.5f && (o.p - e.p).magnitude < (from - e.p).magnitude) { from = o.p; fromW = o.w; }
+                    to = e.p; return !e.served && (to - from).magnitude >= 2f;
+                }
                 if ((e.p - homeU).magnitude > 12f)
                     for (int r = 0; r < q; r++)   // a far one: off the nearest stop that's closer to home
                         if ((stops[r].p - homeU).magnitude < (e.p - homeU).magnitude - 3f && (stops[r].p - e.p).magnitude < (from - e.p).magnitude)
                         { from = stops[r].p; fromW = stops[r].w; }
-                var to = e.p;
+                to = e.p;
                 if (e.wall >= 0) to = possess.WallEntry(e.wall, from);          // a laid wall: to its gate, or its nearest point
                 else if (e.stopR > 0f) to = e.p + (from - e.p).normalized * e.stopR;   // to its gate or its edge, not through it
-                float len = (to - from).magnitude;
-                if (len < 2f) continue;
+                return !e.served && (to - from).magnitude >= 2f;
+            }
+            static int Pieces(float len, float piece) => Mathf.Clamp(Mathf.CeilToInt(len / piece), piece > 4f ? 2 : 3, 8);
+            float piece = 2.5f; for (; piece < 12f; piece += 0.5f) { int all = segs; for (int q = 0; q < stops.Count; q++) if (Way(q, out var f0, out _, out var t0)) all += Pieces((t0 - f0).magnitude, piece); if (all <= PathMax) break; }
+            for (int q = 0; q < stops.Count; q++)
+            {
+                var e = stops[q]; Clear(e.p, e.clear); if (!Way(q, out var from, out float fromW, out var to)) continue; float len = (to - from).magnitude;
                 // a meandering line: a broad bow plus a smaller S-wiggle, both fading to nothing at the ends
                 float h1 = Mathf.PerlinNoise(e.p.x * 0.37f + 3.1f, e.p.z * 0.41f), h2 = Mathf.PerlinNoise(e.p.z * 0.29f, e.p.x * 0.33f + 7.7f);
-                float bow = (h1 - 0.5f) * 0.45f * len, wig = (h2 - 0.5f) * 0.28f * len, ph = h1 * 6.283f;
+                float bend = e.afloat ? 0.4f : 1f, bow = (h1 - 0.5f) * 0.45f * len * bend, wig = (h2 - 0.5f) * 0.28f * len * bend, ph = h1 * 6.283f;
                 var side = Vector3.Cross(to - from, (from + to) * 0.5f).normalized;
-                int n = Mathf.Clamp(Mathf.CeilToInt(len / 2.5f), 3, 8);
+                int n = Pieces(len, piece);
                 if (segs + n > PathMax) break;
                 Vector3 prev = from;
                 for (int k = 1; k <= n; k++)
@@ -432,25 +506,6 @@ namespace EvolutionReplay
                 }
                 world.cover.InvalidateNear((from + to) * 0.5f, len * 0.5f + Mathf.Abs(bow) + 3f);
             }
-            const float OwnW = 0.7f;
-            foreach (var o in own)
-            {   // Catmull-Rom through the points: 4 pieces a stretch
-                Vector3 P(int i) => o[Mathf.Clamp(i, 0, o.Count - 1)];
-                Vector3 prev = o[0];
-                for (int s = 0; s + 1 < o.Count; s++)
-                    for (int j = 1; j <= 4; j++)
-                    {
-                        float t = j / 4f, t2 = t * t, t3 = t2 * t;
-                        var pt = 0.5f * (2f * P(s) + (-P(s - 1) + P(s + 1)) * t + (2f * P(s - 1) - 5f * P(s) + 4f * P(s + 1) - P(s + 2)) * t2 + (-P(s - 1) + 3f * P(s) - 3f * P(s + 1) + P(s + 2)) * t3);
-                        if (segs >= PathMax) break;
-                        float w = OwnW * (0.88f + 0.24f * Mathf.PerlinNoise(pt.x * 0.5f, pt.z * 0.5f));
-                        m.paths.Add((prev, pt, w));
-                        pathA[segs] = new Vector4(prev.x, prev.y, prev.z, w); pathB[segs] = new Vector4(pt.x, pt.y, pt.z, 0f); segs++;
-                        reach = Mathf.Max(reach, (pt - homeU).magnitude + w);
-                        prev = pt;
-                    }
-                foreach (var q in o) world.cover.InvalidateNear(q, 4f);
-            }
             foreach (var (p, r) in m.clearings) world.cover.InvalidateNear(p, r + 2f);
             Shader.SetGlobalFloat(PathNId, segs); Shader.SetGlobalFloat(PathCNId, nc);
             Shader.SetGlobalVector(PathBoundId, new Vector4(homeU.x, homeU.y, homeU.z, reach + 2f));
@@ -463,6 +518,7 @@ namespace EvolutionReplay
         int CampClearSig()
         {
             if (liveRun == null) return 0;
+            if (possess.townHeld) return campClearSig;
             int sig = (possess.hearthOn ? 1 : 0) + (possess.larderOn ? 2 : 0);
             if (possess.hearthOn) sig = sig * 31 + Mathf.RoundToInt(possess.hearthAt.x * 3f + 7f * possess.hearthAt.z);
             if (possess.larderOn) sig = sig * 31 + Mathf.RoundToInt(possess.larderAt.x * 3f + 7f * possess.larderAt.z);
@@ -497,15 +553,12 @@ namespace EvolutionReplay
         /// <summary>A neighbouring tribe's camp: what it has built by now (how long it's been settled, how many it is).</summary>
         EvoNests.TribeCamp TribeCampOf(EvoTribes.Tribe t, Vector3 hU, int stage, long tick)
         {
-            long settled = tick - System.Math.Max(t.born, t.settledAt);
-            int mask = EvoNests.LarderBit;
-            if (settled > 1000) mask |= 1 << SimKernel.CAMP_WINDBREAK;
-            if (settled > 4000) mask |= 1 << SimKernel.CAMP_RACK;
-            if (t.gen > 0 || settled > 6000) mask |= 1 << SimKernel.CAMP_MARKER;
-            if (settled > 9000) mask |= 1 << SimKernel.CAMP_WORKSHOP;
-            if (settled > 12000 && t.pop >= 16) mask |= 1 << SimKernel.CAMP_GRANARY;
+            long settled = EvoTribes.Settled(t, tick);
+            int mask = EvoNests.LarderBit | EvoTribes.CampMask(t, tick);
             float midden = settled > 2000 ? Mathf.Lerp(0.45f, 1.2f, Mathf.Clamp01((settled - 2000) / 20000f)) : 0f;
-            return new EvoNests.TribeCamp { p = hU, stage = stage, mask = mask, fill = Mathf.Clamp01((float)t.food / 40f), midden = midden };
+            bool lit = EvoTribes.CampFire(t, tick, out var fire);
+            return new EvoNests.TribeCamp { p = hU, lit = lit, fire = fire, stage = stage, mask = mask, fill = Mathf.Clamp01((float)t.food / 40f), midden = midden,
+                                            huts = EvoTribes.CampHuts(t, tick), culture = TribeCulture(t, hU) };
         }
     }
 }
