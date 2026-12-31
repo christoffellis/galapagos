@@ -6,11 +6,13 @@
     {
       "id": "language",
       "title": "The Tribal Language System",
-      "abstract": "A design for giving each tribe its own language, grown from the things its creatures need to tell each other. The simulation feeds the language, and for now the language never changes the simulation. The design has been prototyped in Python and is not yet in the game.",
+      "abstract": "Different creatures have developed ways to communicate with one another many times over the course of earth evolution.
+
+This project attempts to reconstruct a selected way to doing language evolution, and implementing it in a larger evolutionary simulation called Galapagos.",
       "sources": [
         {
           "id": "system",
-          "path": "Assets/EvolutionReplay/LANGUAGE.md"
+          "path": "Assets/EvolutionReplay/LANGUAGE-writeup.md"
         }
       ]
     }
