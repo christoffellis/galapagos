@@ -34,3 +34,6 @@
 # Binary-serialized Unity assets
 /Assets/New?Terrain.asset -text
 /ProjectSettings/XRSettings.asset -text
+
+# Doc images stay out of LFS, so the Docs workflow can read them
+/docs/images/*.png -filter -diff -merge -text

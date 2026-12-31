@@ -6,9 +6,9 @@
     python docs/build.py creature-sim/sim     one page on its own
     python docs/build.py --list               every document and page id
 
-Needs pandoc, latexmk, XeLaTeX and the DejaVu fonts. Output goes to docs/_build/pdf/.
+Needs pandoc, latexmk, XeLaTeX and the DejaVu and Noto CJK fonts. Output goes to docs/_build/pdf/.
 """
-import argparse, json, os, re, subprocess, sys
+import argparse, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 DOCS = Path(__file__).resolve().parent
@@ -118,6 +118,12 @@ def compile_pdf(name, body):
     preamble = (DOCS / "preamble.tex").read_text(encoding="utf-8")
     (tex_dir / f"{name}.tex").write_text(
         preamble + "\\begin{document}\n" + body + "\\end{document}\n", encoding="utf-8")
+    # TeX won't read outside its own folder, so bring the images to it
+    for image in re.findall(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}", body):
+        if not (ROOT / image).is_file():
+            sys.exit(f"{name}: image {image} does not exist")
+        (tex_dir / image).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / image, tex_dir / image)
     r = subprocess.run(
         ["latexmk", "-xelatex", "-interaction=nonstopmode", "-halt-on-error", f"{name}.tex"],
         cwd=tex_dir, capture_output=True, text=True, errors="replace")

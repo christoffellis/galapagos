@@ -16,10 +16,11 @@ edit it there, not the generated LaTeX. Abstracts are in `manifest.json` and int
 On Ubuntu:
 
 ```
-sudo apt-get install pandoc latexmk texlive-xetex texlive-latex-extra fonts-dejavu
+sudo apt-get install pandoc latexmk texlive-xetex texlive-latex-extra fonts-dejavu fonts-noto-cjk
 python3 docs/build.py                    # all five PDFs
 python3 docs/build.py tribal             # one document
 python3 docs/build.py tribal/buildings   # one page on its own
+python3 docs/build.py tribal/language    # the language system on its own
 python3 docs/build.py --list             # every id
 ```
 

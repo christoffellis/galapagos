@@ -10,6 +10,11 @@ local function resolve(target)
   return table.concat(parts, "/")
 end
 
+function Image(el)
+  if not el.src:match("^%a[%w+.-]*:") then el.src = resolve(el.src) end
+  return el
+end
+
 function Link(el)
   if el.target:match("^#") then return el.content end
   if not el.target:match("^%a[%w+.-]*:") then el.target = base .. resolve(el.target) end
@@ -51,4 +56,23 @@ function Table(tbl)
   end
   for i = 1, #tbl.colspecs do tbl.colspecs[i] = {tbl.colspecs[i][1], weight[i] / total} end
   return tbl
+end
+
+-- The main font has no Chinese characters: switch font for them.
+function Str(el)
+  local out, run, cjk, found = {}, {}, false, false
+  local function flush()
+    if #run == 0 then return end
+    local text = table.concat(run)
+    out[#out + 1] = cjk and pandoc.RawInline("latex", "{\\cjk " .. text .. "}") or pandoc.Str(text)
+    run = {}
+  end
+  for _, c in utf8.codes(el.text) do
+    local is = c >= 0x3000 and c <= 0x9FFF
+    if is ~= cjk then flush(); cjk = is end
+    found = found or is
+    run[#run + 1] = utf8.char(c)
+  end
+  flush()
+  if found then return out end
 end

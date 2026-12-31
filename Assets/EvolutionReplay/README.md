@@ -17,6 +17,7 @@ This page is an index. Read only the doc for the area you're working on.
 | Palette, authored models, colours | [docs/art.md](docs/art.md), then [Inspo/STYLE.md](Inspo/STYLE.md) (the look) and [Resources/EvoModels/README.md](Resources/EvoModels/README.md) (the object-gen models) | `EvoPalette.cs`, `EvoParts.cs`, `EvoMaterials.cs` |
 | Playing: controls, possession, bloodline, homes, pillars, quests, build menu | [docs/game.md](docs/game.md) | `EvoPossession*.cs`, `EvoLineage.cs`, `EvoJournal.cs`, `EvoQuests.cs`, `EvoGameHud.cs` |
 | The tribal stage: tribes with evolved minds, orders, knowledge, lean season | [TRIBAL.md](TRIBAL.md) | `Runtime/Tribal/EvoTribes.cs`, `EvoPossession.Tribe.cs`, `Editor/TribeLab.cs` |
+| The tribal language system (design, not yet built) | [LANGUAGE.md](LANGUAGE.md) | |
 | Playing together: host/join, the network, the mirrored sim | [Runtime/Net/README.md](Runtime/Net/README.md) | `Runtime/Net/EvoNet.cs`, `EvoReplayDirector.Net.cs`, `Sim/SimRun.Mirror.cs` |
 | Saved worlds: the file, what's in it and what isn't | the top of `Sim/SaveCodec.cs` and `Sim/SimRun.Save.cs` | `Sim/SimRun.Save.cs`, `ReplayData.Save.cs`, `EvoPossession.Save.cs`, `EvoReplayDirector.Save.cs`, `Editor/SaveCheck.cs` |
 | The tide pool (water first step) | [Pond/README.md](Pond/README.md) | `Pond/Runtime/` |

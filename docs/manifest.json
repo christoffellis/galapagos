@@ -36,7 +36,8 @@
       "abstract": "The tribal stage moves change from genes to culture. The body still evolves slowly, while what a people knows and does changes quickly. The player leads a tribe from inside one body, and neighbouring tribes are led by minds that are never trained or designed: they change only by selection between tribes.",
       "intro": "intro/tribal.md",
       "sources": [
-        {"id": "stage", "path": "Assets/EvolutionReplay/TRIBAL.md", "split": true}
+        {"id": "stage", "path": "Assets/EvolutionReplay/TRIBAL.md", "split": true},
+        {"id": "language", "path": "Assets/EvolutionReplay/LANGUAGE.md"}
       ]
     },
     {
