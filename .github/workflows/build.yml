@@ -1,6 +1,6 @@
 name: Build
 
-# Builds the player for Windows, Mac and Linux with GameCI, all on Linux runners.
+# Builds the player for Windows, Mac and Linux with GameCI, all on Linux runners, plus the PDF docs (docs.yml).
 # Only the Windows build is tested; Mac and Linux are exported as-is and named "- Untested".
 #
 # Versions (semver from Conventional Commits, first release 1.0.0):
@@ -234,9 +234,38 @@ jobs:
             butler push "$dir/build" "$GAME:$CHANNEL-previous-$n" --userversion "${tag#v}" --if-changed
           done
 
+  docs:
+    name: Docs
+    needs: version
+    uses: ./.github/workflows/docs.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  # The PDFs go to their own itch.io channel, "docs" (latest only).
+  docs-itch:
+    name: Docs to itch.io
+    needs: [version, docs]
+    if: vars.ITCH_GAME != '' && (needs.version.outputs.release == 'true' || inputs.itch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Galapagos-Docs
+          path: pdf
+      - name: Upload to itch.io
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+          GAME: ${{ vars.ITCH_GAME }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          curl -sSfL -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          unzip -q butler.zip -d "$RUNNER_TEMP/butler" && chmod +x "$RUNNER_TEMP/butler/butler"
+          "$RUNNER_TEMP/butler/butler" push pdf "$GAME:docs" --userversion "$VERSION" --if-changed
+
   release:
     name: Release
-    needs: [version, build]
+    needs: [version, build, docs]
     if: needs.version.outputs.release == 'true' && !cancelled() && needs.build.result != 'cancelled'
     runs-on: ubuntu-latest
     permissions:
@@ -258,6 +287,7 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body: |
+            **Documentation:** the `Galapagos-Docs-*.pdf` files.
             **Windows** is the supported build.
             **Mac** and **Linux** (`-Untested`) are exported automatically but have not been tested and are unsupported.
             The Mac build is not signed: right-click the app and choose Open, or run `xattr -cr Galapagos.app`.

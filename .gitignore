@@ -55,3 +55,7 @@ crashlytics-build.properties
 *.zip
 *.bak
 *.orig
+
+# Generated PDF docs
+/docs/_build/
+__pycache__/

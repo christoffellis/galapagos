@@ -1,0 +1,27 @@
+\documentclass[11pt,a4paper,oneside,openany]{report}
+\usepackage{fontspec}
+\setmainfont{DejaVu Serif}[Scale=0.9]
+\setsansfont{DejaVu Sans}[Scale=0.9]
+\setmonofont{DejaVu Sans Mono}[Scale=0.82]
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor,graphicx}
+\usepackage{longtable,booktabs,array,calc}
+\usepackage{etoolbox}
+\usepackage{fancyvrb,fvextra}
+\RecustomVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere,fontsize=\small}
+\usepackage{enumitem}
+\setlistdepth{6}
+\providecommand{\st}[1]{#1}
+\providecommand{\sout}[1]{#1}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+\usepackage[parfill]{parskip}
+\setlength{\emergencystretch}{3em}
+\AtBeginEnvironment{longtable}{\footnotesize\raggedright}
+\setcounter{secnumdepth}{2}
+\setcounter{tocdepth}{1}
+% Commands pandoc expects
+\providecommand{\tightlist}{\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}}
+\newcounter{none}
+\providecommand{\pandocbounded}[1]{#1}

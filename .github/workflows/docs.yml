@@ -1,0 +1,50 @@
+name: Docs
+
+# Builds the PDFs from the Markdown (see docs/README.md). The Build workflow calls this for releases.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ''
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Ids to export, e.g. "tribal pond/nutrients" (empty = all documents)'
+        type: string
+        default: ''
+  push:
+    branches: [docs]
+  pull_request:
+    paths: ['**.md', 'docs/**', '.github/workflows/docs.yml']
+
+jobs:
+  pdf:
+    name: PDF
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+
+      - name: Install LaTeX and pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pandoc latexmk texlive-xetex texlive-latex-recommended \
+            texlive-latex-extra texlive-fonts-recommended lmodern fonts-dejavu
+
+      - name: Build the PDFs
+        env:
+          TARGETS: ${{ inputs.targets }}
+          DOC_VERSION: ${{ inputs.version || github.sha }}
+        run: |
+          read -ra targets <<< "$TARGETS"
+          python3 docs/build.py "${targets[@]}"
+
+      - name: Upload PDFs
+        uses: actions/upload-artifact@v7
+        with:
+          name: Galapagos-Docs
+          path: docs/_build/pdf/*.pdf
+          if-no-files-found: error
