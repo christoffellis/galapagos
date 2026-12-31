@@ -64,21 +64,19 @@ Body traits filter the sound pool, then each tribe picks its favourites from wha
 
 ## Language rules and numbers
 
-These are starting values to tune, not tested optimums.
-
 | Rule | How it works | Value |
 | --- | --- | --- |
-| Speakers | Each keeps its own words and order habits | 8 per tribe |
-| Tellings | Speaker and listener picked at random | 2n(n−1) per night: 112 for 8 speakers |
-| New word | Invented when the speaker has none | 3 syllables, unique |
+| Speakers | Each keeps its own words and order habits | Amount of creatures per tribe |
+| Tellings | Speaker and listener picked at random | 10n per night: 80 for 8 speakers |
+| New word | Invented when the speaker has none | 2-5 syllables, unique |
 | Agreement | A listener who doesn’t know the word is shown, and adopts it | every telling |
 | Word order | Used order strengthens, others fade; strong ones are favoured | fade 0.97, weight cubed |
 | Implied place | Left out when history makes it predictable | over 85%, after 20 sightings |
-| Wear | A busy word may lose its last syllable, if still unique | over 24 uses a night, 8% chance |
+| Wear | A busy word may lose least vocal sound, if still unique | over 24 uses a night, 8% chance |
 
 ### Contact between tribes
 
-These come from the two-tribe prototype and are not yet in the orchestrator one.
+Below is from a dry run before implementing in the Galapagos simulation. These values will not be scripted in the sim, and instead be at random when a tribe finds interaction appropriate.
 
 | Setting | Value |
 | --- | --- |
