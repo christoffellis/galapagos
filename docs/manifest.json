@@ -6,9 +6,7 @@
     {
       "id": "language",
       "title": "The Tribal Language System",
-      "abstract": "Different creatures have developed ways to communicate with one another many times over the course of earth evolution.
-
-This project attempts to reconstruct a selected way to doing language evolution, and implementing it in a larger evolutionary simulation called Galapagos.",
+      "abstract": "Different creatures have developed ways to communicate with one another many times over the course of earth evolution.\n\nThis project attempts to reconstruct a selected way to doing language evolution, and implementing it in a larger evolutionary simulation called Galapagos.",
       "sources": [
         {
           "id": "system",
