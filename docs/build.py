@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build the Galapagos PDFs from the Markdown listed in manifest.json.
 
-    python docs/build.py                      the four documents and the complete work
-    python docs/build.py tribal pond          just these documents
-    python docs/build.py creature-sim/sim     one page on its own
+    python docs/build.py                      every document in the manifest
+    python docs/build.py language             just this document
+    python docs/build.py language/system      one page on its own
     python docs/build.py --list               every document and page id
 
 Needs pandoc, latexmk, XeLaTeX and the DejaVu and Noto CJK fonts. Output goes to docs/_build/pdf/.
@@ -105,9 +105,11 @@ def title_page(title, subtitle, author, version):
 
 
 def front(doc, repo):
-    """Abstract and introduction of one document."""
-    intro = (DOCS / doc["intro"]).read_text(encoding="utf-8")
-    intro_tex = to_latex(intro, "docs/intro", repo).replace(r"\chapter{", r"\chapter*{")
+    """Abstract and introduction (if it has one) of one document."""
+    intro_tex = ""
+    if doc.get("intro"):
+        intro = (DOCS / doc["intro"]).read_text(encoding="utf-8")
+        intro_tex = to_latex(intro, "docs/intro", repo).replace(r"\chapter{", r"\chapter*{")
     return r"\chapter*{Abstract}" + "\n" + to_latex(doc["abstract"], "docs", repo) + intro_tex
 
 
@@ -148,7 +150,7 @@ def main():
 
     man = json.loads((DOCS / "manifest.json").read_text(encoding="utf-8"))
     docs = {d["id"]: d for d in man["docs"]}
-    complete, repo, author = man["complete"], man["repo"], man["author"]
+    complete, repo, author = man.get("complete"), man["repo"], man["author"]
     version = f"Version {args.version}"
 
     if args.list:
@@ -156,12 +158,13 @@ def main():
             print(d["id"])
             for p in load_pages(d):
                 print(f"  {d['id']}/{p['id']}")
-        print(complete["id"])
+        if complete:
+            print(complete["id"])
         return
 
-    for target in args.targets or [*docs, complete["id"]]:
+    for target in args.targets or [*docs, *([complete["id"]] if complete else [])]:
         doc_id, _, page_id = target.partition("/")
-        if target == complete["id"]:
+        if complete and target == complete["id"]:
             body = title_page(man["title"], complete["subtitle"], author, version) + "\\tableofcontents\n"
             for i in complete["docs"]:
                 d = docs[i]

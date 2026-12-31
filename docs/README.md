@@ -3,13 +3,11 @@
 `build.py` turns the Markdown listed in `manifest.json` into PDFs. The Markdown next to the code stays the source:
 edit it there, not the generated LaTeX. Abstracts are in `manifest.json` and introductions in `intro/`.
 
-| Document | Id |
-|---|---|
-| Creature evolution sim | `creature-sim` |
-| Tribal stage | `tribal` |
-| Pond sim | `pond` |
-| PlanetForge | `planetforge` |
-| All four together | `complete` |
+Only the **tribal language system** (`language`) is published for now.
+
+`manifest.full.json` is the parked list of everything else (`creature-sim`, `tribal`, `pond`, `planetforge` and the
+combined `complete`). It isn't read by the build. When those are ready, copy its entries back into `manifest.json`,
+and keep `language` out or in as you like (it is also a page of `tribal` there).
 
 ## Build
 
@@ -17,10 +15,9 @@ On Ubuntu:
 
 ```
 sudo apt-get install pandoc latexmk texlive-xetex texlive-latex-extra fonts-dejavu fonts-noto-cjk
-python3 docs/build.py                    # all five PDFs
-python3 docs/build.py tribal             # one document
-python3 docs/build.py tribal/buildings   # one page on its own
-python3 docs/build.py tribal/language    # the language system on its own
+python3 docs/build.py                    # everything in the manifest
+python3 docs/build.py language           # one document
+python3 docs/build.py language/system    # one page on its own
 python3 docs/build.py --list             # every id
 ```
 
@@ -31,7 +28,7 @@ PDFs go to `docs/_build/pdf/`.
 - The **Docs** workflow builds on pushes to the `docs` branch and on pull requests that touch the docs. The PDFs are
   an artifact of the run.
 - To export single pages there, use **Actions > Docs > Run workflow** and give the ids.
-- The **Build** workflow calls it too: every release gets the five PDFs, and itch.io gets them in the `docs` channel.
+- The **Build** workflow calls it too: every release gets the PDFs, and itch.io gets them in the `docs` channel.
 
 ## Adding a sub-project
 
@@ -47,4 +44,4 @@ Write its Markdown (one `#` title, `##` sections), then add an entry to `docs` i
 }
 ```
 
-`split` makes each `##` section its own page. Add the id to `complete.docs` to include it in the combined PDF.
+`split` makes each `##` section its own page. With a `complete` entry (see `manifest.full.json`), add the id to `complete.docs` to include it in the combined PDF.

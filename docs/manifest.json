@@ -2,60 +2,16 @@
   "title": "Galapagos",
   "author": "Christo Kruger",
   "repo": "https://github.com/christoffellis/galapagos",
-  "complete": {
-    "id": "complete",
-    "subtitle": "The complete work",
-    "docs": ["creature-sim", "tribal", "pond", "planetforge"]
-  },
   "docs": [
     {
-      "id": "creature-sim",
-      "title": "The Creature Evolution Simulation",
-      "abstract": "An evolution simulation and game built in Unity, in which creatures evolve on a small living planet. Each creature runs a small inherited neural network and can learn within its own life, without that learning being passed on in its genes. This document covers the simulation rules and the experiments behind them, the planet and its plants, procedurally built bodies, the art direction, the playable game and the engineering around it.",
-      "intro": "intro/creature-sim.md",
+      "id": "language",
+      "title": "The Tribal Language System",
+      "abstract": "A design for giving each tribe its own language, grown from the things its creatures need to tell each other. The simulation feeds the language, and for now the language never changes the simulation. The design has been prototyped in Python and is not yet in the game.",
       "sources": [
-        {"id": "setup", "path": "Assets/EvolutionReplay/README.md", "title": "Project overview and setup"},
-        {"id": "sim", "path": "Assets/EvolutionReplay/docs/sim.md"},
-        {"id": "world", "path": "Assets/EvolutionReplay/docs/world.md"},
-        {"id": "trees", "path": "Assets/EvolutionReplay/docs/trees.md"},
-        {"id": "bodies", "path": "Assets/EvolutionReplay/docs/bodies.md"},
-        {"id": "game", "path": "Assets/EvolutionReplay/docs/game.md"},
-        {"id": "multiplayer", "path": "Assets/EvolutionReplay/Runtime/Net/README.md"},
-        {"id": "art", "path": "Assets/EvolutionReplay/docs/art.md"},
-        {"id": "style", "path": "Assets/EvolutionReplay/Inspo/STYLE.md", "title": "Visual style"},
-        {"id": "models", "path": "Assets/EvolutionReplay/Resources/EvoModels/README.md"},
-        {"id": "builds", "path": "Assets/EvolutionReplay/docs/builds.md"},
-        {"id": "platforms", "path": "README.md", "title": "Releases and platforms"},
-        {"id": "files", "path": "Assets/EvolutionReplay/docs/files.md", "title": "Source file map"},
-        {"id": "credits", "path": "EvoModels_Archive/CREDITS.md", "title": "Credits"}
-      ]
-    },
-    {
-      "id": "tribal",
-      "title": "The Tribal Stage",
-      "abstract": "The tribal stage moves change from genes to culture. The body still evolves slowly, while what a people knows and does changes quickly. The player leads a tribe from inside one body, and neighbouring tribes are led by minds that are never trained or designed: they change only by selection between tribes.",
-      "intro": "intro/tribal.md",
-      "sources": [
-        {"id": "stage", "path": "Assets/EvolutionReplay/TRIBAL.md", "split": true},
-        {"id": "language", "path": "Assets/EvolutionReplay/LANGUAGE.md"}
-      ]
-    },
-    {
-      "id": "pond",
-      "title": "The Pond Simulation",
-      "abstract": "The first water step of the creature simulation: small creatures in a shallow three-dimensional tide pool that eat, fight, pay nutrient upkeep for their body parts and breed sexually, with species able to split.",
-      "intro": "intro/pond.md",
-      "sources": [
-        {"id": "pool", "path": "Assets/EvolutionReplay/Pond/README.md", "split": true}
-      ]
-    },
-    {
-      "id": "planetforge",
-      "title": "PlanetForge",
-      "abstract": "Planets defined by formulas, built from particles and simulated on the GPU, with gravity, bonds that break and fuse, friction, cohesion, heat, melting and boiling.",
-      "intro": "intro/planetforge.md",
-      "sources": [
-        {"id": "forge", "path": "Assets/PlanetForge/README.md", "split": true}
+        {
+          "id": "system",
+          "path": "Assets/EvolutionReplay/LANGUAGE.md"
+        }
       ]
     }
   ]
