@@ -1,0 +1,50 @@
+name: Pages
+
+# Publishes the docs listed in docs/manifest.json as a website (see docs/README.md).
+on:
+  push:
+    branches: [docs]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  docs:
+    name: Docs
+    uses: ./.github/workflows/docs.yml
+
+  deploy:
+    name: Publish site
+    needs: docs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: Galapagos-Docs
+          path: docs/_build/pdf
+      - name: Build the site
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pandoc
+          python3 docs/build.py --site --version "$GITHUB_SHA"
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/_build/site
+      - id: deploy
+        uses: actions/deploy-pages@v5

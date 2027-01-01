@@ -27,6 +27,7 @@ local special = {["\\"]="\\textbackslash{}", ["{"]="\\{", ["}"]="\\}", ["$"]="\\
   ["-"]="-{}", ["<"]="\\textless{}", [">"]="\\textgreater{}"}
 
 function Code(el)
+  if FORMAT ~= "latex" then return nil end
   local out = {}
   for _, c in utf8.codes(el.text) do
     local ch = utf8.char(c)
@@ -60,6 +61,7 @@ end
 
 -- The main font has no Chinese characters: switch font for them.
 function Str(el)
+  if FORMAT ~= "latex" then return nil end
   local out, run, cjk, found = {}, {}, false, false
   local function flush()
     if #run == 0 then return end

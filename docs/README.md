@@ -25,8 +25,9 @@ PDFs go to `docs/_build/pdf/`.
 
 ## In GitHub Actions
 
-- The **Docs** workflow builds on pushes to the `docs` branch and on pull requests that touch the docs. The PDFs are
-  an artifact of the run.
+- The **Pages** workflow runs on pushes to the `docs` branch. It builds the PDFs and publishes the website, with the
+  PDFs as downloads, at <https://christoffellis.github.io/galapagos/>.
+- The **Docs** workflow builds the PDFs on pull requests that touch the docs. They are an artifact of the run.
 - To export single pages there, use **Actions > Docs > Run workflow** and give the ids.
 - The **Build** workflow calls it too: every release gets the PDFs, and itch.io gets them in the `docs` channel.
 

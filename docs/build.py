@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Build the Galapagos PDFs from the Markdown listed in manifest.json.
+"""Build the Galapagos PDFs and website from the Markdown listed in manifest.json.
 
     python docs/build.py                      every document in the manifest
     python docs/build.py language             just this document
     python docs/build.py language/system      one page on its own
     python docs/build.py --list               every document and page id
+    python docs/build.py --site               the web version, in docs/_build/site/
 
 Needs pandoc, latexmk, XeLaTeX and the DejaVu and Noto CJK fonts. Output goes to docs/_build/pdf/.
 """
-import argparse, json, os, re, shutil, subprocess, sys
+import argparse, html, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 DOCS = Path(__file__).resolve().parent
@@ -87,15 +88,77 @@ def load_pages(doc):
     return pages
 
 
-def to_latex(md, folder, repo):
+def pandoc(md, folder, repo, args, reader="gfm-gfm_auto_identifiers+attributes"):
     env = dict(os.environ, DOC_DIR=folder, DOC_BASE=f"{repo}/blob/{git_ref()}/")
     r = subprocess.run(
-        ["pandoc", "-f", "gfm-gfm_auto_identifiers+attributes", "-t", "latex", "--top-level-division=chapter",
-         "--no-highlight", "--lua-filter", str(DOCS / "filters.lua")],
+        ["pandoc", "-f", reader, *args, "--no-highlight", "--lua-filter", str(DOCS / "filters.lua")],
         input=md, capture_output=True, text=True, env=env)
     if r.returncode:
         sys.exit(r.stderr)
     return r.stdout
+
+
+def to_latex(md, folder, repo):
+    return pandoc(md, folder, repo, ["-t", "latex", "--top-level-division=chapter"])
+
+
+STYLE = """
+:root{color-scheme:light dark}
+body{font:17px/1.6 system-ui,sans-serif;max-width:46rem;margin:0 auto;padding:1.5rem 1rem 5rem;overflow-wrap:break-word}
+h1,h2,h3,h4{line-height:1.25;margin-top:2em}
+img{max-width:100%;height:auto;background:#fff}
+table{display:block;overflow-x:auto;border-collapse:collapse;font-size:.9em}
+th,td{border:1px solid #8886;padding:.35em .6em;text-align:left;vertical-align:top}
+pre{overflow-x:auto;padding:.8em;background:#8881;border-radius:6px}
+code{font-size:.9em}
+nav ul{list-style:none;padding-left:0}
+nav .sub{padding-left:1.2em}
+"""
+
+
+def html_page(title, body):
+    return ("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+            f"<title>{html.escape(title)}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n")
+
+
+def build_site(man, docs, version):
+    """A web version of every document in the manifest, with its PDF if that has been built."""
+    site, repo = BUILD / "site", man["repo"]
+    shutil.rmtree(site, ignore_errors=True)
+    site.mkdir(parents=True)
+    links = []
+    for d in docs.values():
+        pages = load_pages(d)
+        body = "".join(pandoc(p["md"], p["dir"], repo, ["-t", "html5", f"--id-prefix={p['id']}-"], "gfm+attributes")
+                       for p in pages)
+        for image in re.findall(r'<img\s[^>]*?src="([^"]+)"', body):
+            if re.match(r"[a-z]+:", image):
+                continue
+            if not (ROOT / image).is_file():
+                sys.exit(f"{d['id']}: image {image} does not exist")
+            (site / image).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / image, site / image)
+        toc = "".join(f'<li class="{"sub" if level == "2" else ""}"><a href="#{i}">{re.sub("<[^>]+>", "", text)}</a></li>'
+                      for level, i, text in re.findall(r'<h([12])[^>]*\sid="([^"]+)"[^>]*>(.*?)</h\1>', body, re.S))
+        pdf = BUILD / "pdf" / f"Galapagos-Docs-{d['id']}.pdf"
+        download = ""
+        if pdf.is_file():
+            shutil.copyfile(pdf, site / pdf.name)
+            download = f'<p><a href="{pdf.name}">Download as PDF</a></p>'
+        intro = pandoc(d["abstract"], "docs", repo, ["-t", "html5"])
+        if d.get("intro"):
+            intro += pandoc((DOCS / d["intro"]).read_text(encoding="utf-8"), "docs/intro", repo,
+                            ["-t", "html5", "--id-prefix=intro-"])
+        title = html.escape(d["title"])
+        (site / f"{d['id']}.html").write_text(html_page(d["title"],
+            f'<p><a href="index.html">{html.escape(man["title"])}</a></p>\n<h1>{title}</h1>\n'
+            f"{download}{intro}\n<nav><ul>{toc}</ul></nav>\n{body}"), encoding="utf-8")
+        links.append(f'<li><a href="{d["id"]}.html">{title}</a></li>')
+    (site / "index.html").write_text(html_page(man["title"],
+        f'<h1>{html.escape(man["title"])}</h1>\n<p>{html.escape(man["author"])}</p>\n<ul>{"".join(links)}</ul>\n'
+        f"<p><small>Version {html.escape(version[:12])}</small></p>"), encoding="utf-8")
+    print(site.relative_to(ROOT))
 
 
 def title_page(title, subtitle, author, version):
@@ -145,6 +208,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("targets", nargs="*", help="document ids, 'complete', or document/page")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--site", action="store_true", help="build the web version instead of PDFs")
     ap.add_argument("--version", default=os.environ.get("DOC_VERSION") or "draft")
     args = ap.parse_args()
 
@@ -160,6 +224,10 @@ def main():
                 print(f"  {d['id']}/{p['id']}")
         if complete:
             print(complete["id"])
+        return
+
+    if args.site:
+        build_site(man, docs, args.version)
         return
 
     for target in args.targets or [*docs, *([complete["id"]] if complete else [])]:

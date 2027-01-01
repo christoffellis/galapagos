@@ -13,8 +13,6 @@ on:
         description: 'Ids to export, e.g. "tribal pond/nutrients" (empty = all documents)'
         type: string
         default: ''
-  push:
-    branches: [docs]
   pull_request:
     paths: ['**.md', 'docs/**', '.github/workflows/docs.yml']
 
