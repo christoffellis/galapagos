@@ -102,18 +102,60 @@ def to_latex(md, folder, repo):
     return pandoc(md, folder, repo, ["-t", "latex", "--top-level-division=chapter"])
 
 
-STYLE = """
+# The web version is styled like a LaTeX report, with the same Latin Modern fonts LaTeX uses.
+FONT_DIR = Path("/usr/share/texmf/fonts/opentype/public/lm")   # Ubuntu package fonts-lmodern
+FONTS = [("LM Roman", "lmroman10-regular", 400, "normal"), ("LM Roman", "lmroman10-italic", 400, "italic"),
+         ("LM Roman", "lmroman10-bold", 700, "normal"), ("LM Roman", "lmroman10-bolditalic", 700, "italic"),
+         ("LM Mono", "lmmono10-regular", 400, "normal")]
+
+STYLE = "".join(f'@font-face{{font-family:"{family}";src:url("fonts/{file}.otf");font-weight:{weight};font-style:{style};font-display:swap}}'
+                for family, file, weight, style in FONTS) + """
 :root{color-scheme:light dark}
-body{font:17px/1.6 system-ui,sans-serif;max-width:46rem;margin:0 auto;padding:1.5rem 1rem 5rem;overflow-wrap:break-word}
-h1,h2,h3,h4{line-height:1.25;margin-top:2em}
-img{max-width:100%;height:auto;background:#fff}
-table{display:block;overflow-x:auto;border-collapse:collapse;font-size:.9em}
-th,td{border:1px solid #8886;padding:.35em .6em;text-align:left;vertical-align:top}
-pre{overflow-x:auto;padding:.8em;background:#8881;border-radius:6px}
-code{font-size:.9em}
+body{font:1.15rem/1.5 "LM Roman",serif;max-width:40rem;margin:0 auto;padding:1.5rem 1.2rem 5rem;overflow-wrap:break-word}
+p,li{text-align:justify;hyphens:auto}
+a{color:inherit;text-decoration-color:#8888}
+h1,h2,h3,h4{line-height:1.25;margin:2em 0 .8em}
+h1{font-size:1.8rem}h2{font-size:1.4rem}h3{font-size:1.2rem}h4{font-size:1rem}
+.num{margin-right:.8em}
+header{text-align:center;margin:3rem 0}
+header h1{font-size:2rem;font-weight:400;margin:0 0 1rem}
+header p{text-align:center;margin:.4rem 0}
+.home{font-size:.9rem}
+.abstract{margin:0 1.5rem;font-size:.95em}
+.abstract h2,nav h2{font-size:1.1rem}
+.abstract h2{text-align:center}
+img{display:block;margin:1.5em auto;max-width:100%;height:auto;background:#fff}
+table{display:block;width:fit-content;max-width:100%;margin:1.5em auto;overflow-x:auto;border-collapse:collapse;font-size:.85em;border-top:2px solid;border-bottom:2px solid}
+thead{border-bottom:1px solid}
+th,td{padding:.25em .7em;text-align:left;vertical-align:top}
+pre{overflow-x:auto;margin:1.5em 0;line-height:1.35}
+code{font-family:"LM Mono",monospace;font-size:.92em}
 nav ul{list-style:none;padding-left:0}
-nav .sub{padding-left:1.2em}
+nav li{text-align:left}
+nav .level1{font-weight:700;margin-top:.8em}
+nav .level2{padding-left:1.5em}
+@media (max-width:30rem){body{font-size:1.05rem}.abstract{margin:0}}
 """
+
+
+def number_headings(body):
+    """Number chapters and sections as the PDF does. Returns the new body and the contents entries."""
+    counts, entries = [0, 0, 0], []
+
+    def number(m):
+        level, attrs, text = int(m.group(1)), m.group(2), m.group(3)
+        label = ""
+        if "unnumbered" not in attrs:
+            counts[level - 1] += 1
+            counts[level:] = [0] * (3 - level)
+            label = f'<span class="num">{".".join(map(str, counts[:level]))}</span>'
+        ident = re.search(r'\sid="([^"]+)"', attrs)
+        if ident and level < 3:
+            plain = re.sub("<[^>]+>", "", text)
+            entries.append(f'<li class="level{level}"><a href="#{ident.group(1)}">{label}{plain}</a></li>')
+        return f"<h{level}{attrs}>{label}{text}</h{level}>"
+
+    return re.sub(r"<h([123])([^>]*)>(.*?)</h\1>", number, body, flags=re.S), "".join(entries)
 
 
 def html_page(title, body):
@@ -126,7 +168,11 @@ def build_site(man, docs, version):
     """A web version of every document in the manifest, with its PDF if that has been built."""
     site, repo = BUILD / "site", man["repo"]
     shutil.rmtree(site, ignore_errors=True)
-    site.mkdir(parents=True)
+    (site / "fonts").mkdir(parents=True)
+    for _, file, _, _ in FONTS:
+        if not (FONT_DIR / f"{file}.otf").is_file():
+            sys.exit("the site needs the Latin Modern fonts (apt-get install fonts-lmodern)")
+        shutil.copyfile(FONT_DIR / f"{file}.otf", site / "fonts" / f"{file}.otf")
     links = []
     for d in docs.values():
         pages = load_pages(d)
@@ -139,8 +185,7 @@ def build_site(man, docs, version):
                 sys.exit(f"{d['id']}: image {image} does not exist")
             (site / image).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / image, site / image)
-        toc = "".join(f'<li class="{"sub" if level == "2" else ""}"><a href="#{i}">{re.sub("<[^>]+>", "", text)}</a></li>'
-                      for level, i, text in re.findall(r'<h([12])[^>]*\sid="([^"]+)"[^>]*>(.*?)</h\1>', body, re.S))
+        body, toc = number_headings(body)
         pdf = BUILD / "pdf" / f"Galapagos-Docs-{d['id']}.pdf"
         download = ""
         if pdf.is_file():
@@ -150,14 +195,16 @@ def build_site(man, docs, version):
         if d.get("intro"):
             intro += pandoc((DOCS / d["intro"]).read_text(encoding="utf-8"), "docs/intro", repo,
                             ["-t", "html5", "--id-prefix=intro-"])
-        title = html.escape(d["title"])
+        title, author = html.escape(d["title"]), html.escape(man["author"])
         (site / f"{d['id']}.html").write_text(html_page(d["title"],
-            f'<p><a href="index.html">{html.escape(man["title"])}</a></p>\n<h1>{title}</h1>\n'
-            f"{download}{intro}\n<nav><ul>{toc}</ul></nav>\n{body}"), encoding="utf-8")
+            f'<a class="home" href="index.html">{html.escape(man["title"])}</a>\n'
+            f'<header><h1>{title}</h1><p>{author}</p>{download}</header>\n'
+            f'<section class="abstract"><h2>Abstract</h2>{intro}</section>\n'
+            f"<nav><h2>Contents</h2><ul>{toc}</ul></nav>\n<main>{body}</main>"), encoding="utf-8")
         links.append(f'<li><a href="{d["id"]}.html">{title}</a></li>')
     (site / "index.html").write_text(html_page(man["title"],
-        f'<h1>{html.escape(man["title"])}</h1>\n<p>{html.escape(man["author"])}</p>\n<ul>{"".join(links)}</ul>\n'
-        f"<p><small>Version {html.escape(version[:12])}</small></p>"), encoding="utf-8")
+        f'<header><h1>{html.escape(man["title"])}</h1><p>{html.escape(man["author"])}</p></header>\n'
+        f'<ul>{"".join(links)}</ul>\n<p><small>Version {html.escape(version[:12])}</small></p>'), encoding="utf-8")
     print(site.relative_to(ROOT))
 
 
